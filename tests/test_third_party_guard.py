@@ -94,6 +94,44 @@ class ThirdPartyGuardTest(unittest.TestCase):
                        "&& sed -i '1i <script src=\"https://cdn.example.com/app.js\"></script>' public/index.html",
         }))
 
+    def test_static_es_import_and_reexport_from_foreign_url_are_denied(self):
+        # Так в CRM мимо хука прошёл Firebase SDK с gstatic.
+        cases = {
+            "firebase.js": "import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.13.0/firebase-app.js';",
+            "multiline.ts": "import {\n  getMessaging,\n  getToken,\n} from \"https://www.gstatic.com/firebasejs/10.13.0/firebase-messaging.js\";",
+            "side-effect.mjs": "import 'https://cdn.example.com/polyfill.js';",
+            "reexport.js": "export { getAuth } from 'https://www.gstatic.com/firebasejs/10.13.0/firebase-auth.js';",
+            "reexport-all.js": "export * from '//cdn.example.com/lib.mjs';",
+            "page.html": '<script type="module">\nimport { h } from "https://esm.sh/preact@10";\n</script>',
+        }
+        for name, content in cases.items():
+            with self.subTest(file=name):
+                decision = self.run_hook("Write", {
+                    "file_path": os.path.join(self.cwd, name), "content": content + "\n",
+                })
+                self.assertDenied(decision)
+                self.assertIn("ES-импорт", decision["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_import_scripts_in_service_worker_is_denied(self):
+        for line in (
+            "importScripts('https://www.gstatic.com/firebasejs/10.13.0/firebase-app-compat.js');",
+            "importScripts('/sw/local.js', \"https://www.gstatic.com/firebasejs/10.13.0/firebase-messaging-compat.js\");",
+        ):
+            with self.subTest(line=line):
+                decision = self.run_hook("Write", {
+                    "file_path": os.path.join(self.cwd, "public/firebase-messaging-sw.js"), "content": line + "\n",
+                })
+                self.assertDenied(decision)
+                self.assertIn("importScripts", decision["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_denial_points_to_package_manager_not_manual_copy(self):
+        text = self.run_hook("Write", {
+            "file_path": os.path.join(self.cwd, "index.scss"), "content": GOOGLE_IMPORT,
+        })["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("@fontsource", text)
+        self.assertIn("npm i", text)
+        self.assertNotIn("в статику", text)
+
     # Что пропускается
 
     def test_edit_that_removes_google_import_passes(self):
@@ -133,6 +171,20 @@ class ThirdPartyGuardTest(unittest.TestCase):
         ])
         self.assertIsNone(self.run_hook("Write", {
             "file_path": os.path.join(self.cwd, "page.php"), "content": content,
+        }))
+
+    def test_local_and_package_imports_pass(self):
+        content = "\n".join([
+            "import { initializeApp } from 'firebase/app';",
+            "import Chart from \"chart.js/auto\";",
+            "export { getAuth } from './auth.js';",
+            "import * as XLSX from 'xlsx';",
+            "importScripts('/sw/firebase-app-compat.js');",
+            "const docs = 'see https://firebase.google.com/docs for import from details';",
+            "// import from https://example.com is described in README",
+        ])
+        self.assertIsNone(self.run_hook("Write", {
+            "file_path": os.path.join(self.cwd, "src/push.js"), "content": content,
         }))
 
     def test_files_browser_never_gets_are_not_checked(self):

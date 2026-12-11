@@ -56,6 +56,12 @@ PATTERNS = [
         r'''^\s*["']((?:https?:)?//[^"']+\.(?:css|js)(?:\?[^"']*)?)["']\s*,?\s*$''', re.I | re.M)),
     ('src из кода', re.compile(r'\.src\s*=\s*' + _URL, re.I)),
     ('import() с чужого адреса', re.compile(r'import\(\s*' + _URL, re.I)),
+    # Статический ES-модуль: import … from 'https://…', import 'https://…', export … from 'https://…'.
+    # Между ключевым словом и from — имена и скобки, без кавычек и точки с запятой; перенос строк можно.
+    ('ES-импорт с чужого адреса', re.compile(
+        r'''(?:^|[^\w$.])(?:import|export)\b(?:[^;"'`]*?\bfrom)?\s*["'`]((?:https?:)?//[^"'`\s]+)''', re.M)),
+    # Service worker: importScripts('/local.js', 'https://…') — чужим может быть любой аргумент.
+    ('importScripts()', re.compile(r'''importScripts\([^)]*?["'`]((?:https?:)?//[^"'`\s]+)''')),
     ('new Image()/new Audio()', re.compile(r'new\s+(?:Image|Audio)\(\s*' + _URL, re.I)),
 ]
 
@@ -103,12 +109,18 @@ def introduced(old, new, allow_hosts=()):
     return result
 
 
-def load_config(cwd):
+def read_config(cwd):
+    """Исключения проекта из .claude/third-party-guard.json; их же читает package_manager_guard."""
     try:
         with open(os.path.join(cwd, '.claude', 'third-party-guard.json'), encoding='utf-8') as fh:
             data = json.load(fh)
     except (OSError, ValueError):
-        return set(), []
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def load_config(cwd):
+    data = read_config(cwd)
     hosts = {str(h).lower() for h in data.get('allow_hosts', []) if h}
     return hosts, [str(p) for p in data.get('ignore_paths', []) if p]
 
@@ -163,8 +175,11 @@ def reason(tool_name, found):
         'Ничего не грузится с чужих хостов: ни шрифты (Google Fonts), ни стили, ни скрипты (CDN), '
         'ни картинки, ни медиа. Каждый такой запрос сообщает чужому серверу IP, браузер и время '
         'входа пользователя и домен системы.\n'
-        'Что делать: положи файл в проект (шрифт — woff2 с @font-face по относительному пути, '
-        'библиотеку — в статику или npm-зависимостью в бандл) либо обойдись системным шрифтом. '
+        'Что делать: поставь пакет через пакетный менеджер и отдавай со своего сервера или из бандла: '
+        'шрифт — @fontsource/* через npm (в Yii2 — npm-asset/fontsource--* через composer), '
+        'библиотеку — npm i или composer require. Если нужной версии нет в реестре — '
+        'npm i <адрес архива .tgz>. Файл, скачанный curl или скопированный руками, не годится. '
+        'Можно обойтись системным шрифтом. '
         'Обходить проверку через Bash или другой инструмент нельзя. Если подключение нужно '
         'по договорённости, спроси пользователя: исключение вносит он сам в '
         '.claude/third-party-guard.json (allow_hosts).'
