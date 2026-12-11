@@ -1,25 +1,15 @@
 """Хук review-kit: сторонний код попадает в репозиторий только через пакетный менеджер."""
 
-import importlib.util
-import io
 import json
 import os
-import sys
-import tempfile
+import shutil
 import unittest
-from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-HOOKS_DIR = ROOT / "plugins/review-kit/hooks"
-HOOK = HOOKS_DIR / "package_manager_guard.py"
-HOOKS_JSON = HOOKS_DIR / "hooks.json"
+from hook_testcase import HOOKS_DIR, HookTestCase, hook_commands, load_hook
 
-sys.path.insert(0, str(HOOKS_DIR))
-spec = importlib.util.spec_from_file_location("package_manager_guard", HOOK)
-guard = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(guard)
+guard = load_hook("package_manager_guard")
 
 JQUERY = "https://code.jquery.com/jquery-3.7.1.min.js"
 MINIFIED_JS = ";".join(
@@ -28,41 +18,8 @@ MINIFIED_JS = ";".join(
 MINIFIED_CSS = "".join(f".c{i}{{margin:{i}px;padding:0;color:#{i:03x}}}" for i in range(60))
 
 
-class PackageManagerGuardTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.cwd = os.path.realpath(self.tmp.name)
-        self.outside = tempfile.TemporaryDirectory()
-
-    def tearDown(self):
-        self.tmp.cleanup()
-        self.outside.cleanup()
-
-    def run_hook(self, tool_name, tool_input, env=None):
-        payload = json.dumps({"tool_name": tool_name, "tool_input": tool_input, "cwd": self.cwd})
-        out = io.StringIO()
-        environment = {"CLAUDE_PROJECT_DIR": self.cwd, "THIRD_PARTY_GUARD": "", "PACKAGE_MANAGER_GUARD": ""}
-        environment.update(env or {})
-        with mock.patch.dict(os.environ, environment, clear=False), \
-                mock.patch("sys.stdin", io.StringIO(payload)), redirect_stdout(out):
-            guard.main()
-        return json.loads(out.getvalue()) if out.getvalue().strip() else None
-
-    def bash(self, command):
-        return self.run_hook("Bash", {"command": command})
-
-    def write(self, relative, content):
-        return self.run_hook("Write", {"file_path": os.path.join(self.cwd, relative), "content": content})
-
-    def assertDenied(self, decision):
-        self.assertIsNotNone(decision, "хук пропустил сторонний код в обход пакетного менеджера")
-        self.assertEqual("deny", decision["hookSpecificOutput"]["permissionDecision"])
-
-    def put(self, relative, content=""):
-        path = Path(self.cwd, relative)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
-        return str(path)
+class PackageManagerGuardTest(HookTestCase):
+    guard = guard
 
     # Bash: скачивание
 
@@ -70,14 +27,14 @@ class PackageManagerGuardTest(unittest.TestCase):
         for command in (
             f"curl -o public/js/jquery.min.js {JQUERY}",
             f"curl -sSLo public/js/jquery.js {JQUERY}",
-            f"curl --output=www/css/bootstrap.css https://cdn.example.com/bootstrap.css",
+            "curl --output=www/css/bootstrap.css https://cdn.example.com/bootstrap.css",
             f"cd public/js && curl -LO {JQUERY}",
             f"curl -L --output-dir public/js -O {JQUERY}",
             f"curl -fsSL {JQUERY} > public/js/jquery.js",
             f"curl -s {JQUERY} | tee public/js/jquery.js >/dev/null",
             f"wget {JQUERY} -O public/js/jquery.js",
             f"wget -qO public/js/jquery.js {JQUERY}",
-            f"wget -P public/fonts https://cdn.example.com/inter/Inter.woff2",
+            "wget -P public/fonts https://cdn.example.com/inter/Inter.woff2",
             f"mkdir -p public/js && \\\n  curl -L {JQUERY} \\\n  -o public/js/jquery.js",
             "curl -o public/js/xlsx.full.min.js.map https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js.map",
         ):
@@ -253,11 +210,311 @@ class PackageManagerGuardTest(unittest.TestCase):
             with self.subTest(env=env):
                 self.assertIsNone(self.run_hook("Bash", {"command": f"curl -o public/js/jq.js {JQUERY}"}, env=env))
 
+    # Регрессии полного ревью PR #8
+
+    def test_multiedit_pasting_minified_bundle_is_denied(self):
+        self.assertDenied(self.run_hook("MultiEdit", {
+            "file_path": os.path.join(self.cwd, "public/js/app.js"),
+            "edits": [{"old_string": "// a", "new_string": "// b"},
+                      {"old_string": "// libs", "new_string": "// libs\n" + MINIFIED_JS}],
+        }))
+
+    def test_wget_to_stdout_is_not_a_file_in_project(self):
+        for command in (
+            f"wget -qO- {JQUERY} | sha256sum",
+            f"wget -O- {JQUERY} | head -c 200",
+            f"wget -O - {JQUERY} | wc -c",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+        self.assertDenied(self.bash(f"wget -qO- {JQUERY} > public/js/jquery.js"))
+
+    def test_multiline_quoted_argument_is_not_split_into_commands(self):
+        for command in (
+            'git commit -m "fix: guard\n\ncurl -o public/js/a.js https://cdn.example.com/a.js\nwas denied"',
+            "gh pr create --draft --title t --body 'Шаги:\ncp node_modules/jquery/dist/jquery.js public/js/\n'",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+        self.assertDenied(self.bash(f"echo 'one\ntwo'\ncurl -o public/js/jquery.js {JQUERY}"))
+
+    def test_renaming_node_modules_itself_passes(self):
+        for command in ("mv node_modules node_modules.bak", "mv node_modules.bak node_modules"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+        self.put("node_modules/flatpickr/dist/flatpickr.js")
+        self.assertDenied(self.bash("mv node_modules/flatpickr/dist public/flatpickr"))
+
+    def test_copy_to_remote_host_passes(self):
+        for command in (
+            "rsync -a node_modules/chart.js/dist/ deploy@web1:/var/www/chart/",
+            "rsync -avz -e 'ssh -p 2222' node_modules/chart.js/dist/ web1:/srv/static/",
+            "rsync -a node_modules/chart.js/dist/ rsync://mirror.example.com/static/",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+    def test_own_minification_through_redirect_passes(self):
+        for command in (
+            "npx esbuild src/app.js --minify > public/js/app.min.js",
+            "npx terser src/app.js -c -m > public/js/app.min.js",
+            "npx cleancss src/site.css > public/css/site.min.css",
+            "git show HEAD~1:public/js/app.min.js > public/js/app.min.js",
+            "cat public/js/a.min.js public/js/b.min.js > public/js/all.min.js",
+            "npx terser src/app.js | tee public/js/app.min.js",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+        for command in (
+            "echo '!function(){}();' > public/js/lib.min.js",
+            "printf '%s' '!function(){}();' | tee public/js/lib.min.js",
+            "tee public/js/lib.min.js <<'EOF'\n!function(){}();\nEOF",
+        ):
+            with self.subTest(command=command):
+                decision = self.bash(command)
+                self.assertDenied(decision)
+                self.assertIn("lib.min.js", self.reason(decision))
+
+    def test_own_or_unversioned_headers_are_not_foreign_banners(self):
+        for content in (
+            "/**\n * @license MIT\n * Copyright (c) 2026 Someone Else\n */\nexport const x = 1;\n",
+            "// see @license-check v1.2 rule\nexport const x = 1;\n",
+            "// @license MIT 2.0\nexport const x = 1;\n",
+            "const pattern = '@license v1.0';\nexport default pattern;\n",
+        ):
+            with self.subTest(content=content):
+                self.assertIsNone(self.write("src/widget.js", content))
+
+    def test_project_name_is_matched_as_whole_long_word(self):
+        self.put("package.json", json.dumps({"name": "@acme/form", "author": "app"}))
+        for content in (
+            "/*! Formidable v2.1.0 | (c) Formidable Labs */\nvar F = {};\n",
+            "/*! Mapbox GL JS v3.0.0 | (c) Mapbox | mapped apps */\nvar M = {};\n",
+        ):
+            with self.subTest(content=content):
+                self.assertDenied(self.write("public/js/lib.js", content))
+        self.assertIsNone(self.write("src/form.js", "/*! form v1.0.0 (c) 2026 */\nexport const x = 1;\n"))
+
+    def test_banner_message_shows_version_line_and_compares_whole_comment(self):
+        old = "/**\n * Chart.js v4.4.0\n * @license\n * (c) 2023 Chart.js Contributors\n */\nexport default {};\n"
+        new = old.replace("v4.4.0", "v4.5.0")
+        decision = self.write("src/vendor-lib/chart.js", new)
+        self.assertDenied(decision)
+        self.assertIn("Chart.js v4.5.0", self.reason(decision))
+        self.assertNotIn("/**", self.reason(decision))
+        path = self.put("src/vendor-lib/chart.js", old)
+        self.assertDenied(self.run_hook("Write", {"file_path": path, "content": new}))
+
+    def test_data_line_with_nulls_is_not_minified_code(self):
+        rows = ", ".join(f"[{i}, null, null, undefined, null]" for i in range(200))
+        self.assertIsNone(self.write("src/table.js", f"export const ROWS = [{rows}];\n"))
+
+    def test_broken_config_values_do_not_open_or_crash_the_hook(self):
+        for config in ({"allow_vendored_paths": None}, {"allow_vendored_paths": "**"},
+                       {"allow_vendored_paths": [None, 5, {"x": 1}]}, ["www/**"]):
+            with self.subTest(config=config):
+                self.put(".claude/third-party-guard.json", json.dumps(config))
+                self.assertDenied(self.bash(f"curl -o public/js/jquery.js {JQUERY}"))
+        for raw in ("{not json", "", "null"):
+            with self.subTest(raw=raw):
+                self.put(".claude/third-party-guard.json", raw)
+                self.assertDenied(self.bash(f"curl -o public/js/jquery.js {JQUERY}"))
+        self.put(".claude/third-party-guard.json", "{}")
+        for manifest in ({"authors": 5}, {"authors": "x"}, {"name": None, "author": 7}):
+            with self.subTest(manifest=manifest):
+                self.put("composer.json", json.dumps(manifest))
+                self.assertDenied(self.write("public/js/x.js", "/*! Lib v1.0.0 (c) Lib */\nvar a;\n"))
+
+    def test_hook_error_asks_human_instead_of_passing(self):
+        with mock.patch.object(guard, "check", side_effect=RuntimeError("boom")):
+            decision = self.bash("true")
+        self.assertAsks(decision)
+        self.assertIn("RuntimeError", self.reason(decision))
+        self.assertIn("проверь действие вручную", self.reason(decision))
+
+    def test_copy_from_temp_or_downloads_into_project_is_denied(self):
+        tmp = self.outside.name
+        for command in (
+            f"curl -o {tmp}/jquery.js {JQUERY} && cp {tmp}/jquery.js public/js/",
+            f"mv {tmp}/jquery.js public/js/jquery.js",
+            f"cp -r {tmp}/lib public/lib",
+            f"cp {tmp}/lib/* public/lib/",
+            f"tar xzf {tmp}/lib.tgz -C public/lib",
+            f"unzip {tmp}/fonts.zip -d public/fonts",
+            "cp ~/Downloads/chart.min.js public/js/",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+        self.assertIsNone(self.bash(f"cp {tmp}/notes.txt docs/"))
+
+    def test_copy_from_sibling_repository_passes(self):
+        # Соседний репозиторий — не временный каталог; в тестах оба лежат в /tmp, поэтому /tmp не считаем временным.
+        sibling = self.outside.name
+        with mock.patch.object(guard, "temp_roots", return_value={"/nonexistent-temp"}):
+            for command in (
+                f"cp {sibling}/src/util.js src/util.js",
+                f"cd {sibling} && cp -r src/components {self.cwd}/src/",
+            ):
+                with self.subTest(command=command):
+                    self.assertIsNone(self.bash(command))
+
+    def test_extraction_counts_only_archive_downloaded_in_same_command(self):
+        tmp = self.outside.name
+        for command in (
+            f"curl -fsS https://api.github.com/repos/x/y -o {tmp}/info.json && tar xzf fixtures/sample.tgz -C build/",
+            "npm pack && tar -xzf my-app-1.0.0.tgz -C build/",
+            "npm pack --dry-run jquery && tar -xzf jquery-3.7.1.tgz -C public/js",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+        for command in (
+            "curl -Lo lib.tgz https://example.com/lib.tgz && tar xzf lib.tgz -C public/lib",
+            "npm pack jquery --pack-destination build && tar -xzf build/jquery-3.7.1.tgz -C public/js",
+            "wget -qO- https://example.com/lib.tgz | tar -xz -C public/lib",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+
+    def test_recursive_or_glob_copy_from_vendor_is_denied(self):
+        self.put("composer.json", "{}")
+        for command in (
+            "cp -r vendor/acme/widget/dist public/widget",
+            "rsync -a vendor/acme/widget/dist/ public/widget/",
+            "cp vendor/acme/widget/dist/* public/widget/",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+        for command in (
+            "cp vendor/acme/widget/config/*.php config/",
+            "cp -r vendor/laravel/framework/stubs/model.stub stubs/",
+            "cp vendor/acme/widget/phpstan.neon phpstan.neon",
+            "cp -r vendor/acme/widget/dist vendor/acme/widget-copy",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+    def test_allowlisted_directory_matches_as_copy_target(self):
+        self.put(".claude/third-party-guard.json", json.dumps({"allow_vendored_paths": ["www/js_library/**"]}))
+        os.makedirs(os.path.join(self.cwd, "www/js_library"))
+        for command in ("cp node_modules/jquery/dist/jquery.js www/js_library",
+                        "cp node_modules/jquery/dist/jquery.js www/js_library/"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+    def test_config_is_looked_up_from_edited_file_and_shell_cwd(self):
+        repo = Path(self.cwd, "crm")
+        (repo / ".git").mkdir(parents=True)
+        self.put("crm/.claude/third-party-guard.json", json.dumps({"allow_vendored_paths": ["www/js_library/**"]}))
+        self.assertIsNone(self.write("crm/www/js_library/jquery.min.js", MINIFIED_JS))
+        self.assertIsNone(self.bash(f"curl -o www/js_library/jquery.js {JQUERY}", cwd=str(repo)))
+        self.assertDenied(self.write("crm/public/js/jquery.min.js", MINIFIED_JS))
+
+    def test_only_project_part_of_path_decides_vendor_dir(self):
+        site = Path(self.cwd, "node_modules", "site")
+        (site / ".git").mkdir(parents=True)
+        self.assertDenied(self.run_hook("Write", {"file_path": str(site / "public/js/lib.min.js"), "content": "x"},
+                                        env={"CLAUDE_PROJECT_DIR": str(site)}))
+
+    def test_copy_force_flag_does_not_hide_source(self):
+        for command in ("cp -f node_modules/jquery/dist/jquery.js public/js/",
+                        "cp -t public/js -f node_modules/jquery/dist/jquery.js",
+                        "rsync -t node_modules/jquery/dist/jquery.js public/js/"):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+
+    def test_wrapped_and_nested_commands_are_unpacked(self):
+        for command in (
+            f"timeout 60 curl -o public/js/jquery.js {JQUERY}",
+            f"timeout -s KILL 1m wget -O public/js/jquery.js {JQUERY}",
+            f"sudo -u www-data curl -o public/js/jquery.js {JQUERY}",
+            f"nice -n 10 curl -o public/js/jquery.js {JQUERY}",
+            f"time curl -o public/js/jquery.js {JQUERY}",
+            f"for i in 1; do curl -o public/js/jquery.js {JQUERY}; done",
+            f"if true; then wget -O public/js/jquery.js {JQUERY}; fi",
+            f"{{ curl -o public/js/jquery.js {JQUERY}; }}",
+            f"! curl -o public/js/jquery.js {JQUERY}",
+            f"bash -c 'curl -o public/js/jquery.js {JQUERY}'",
+            f"sh -lc \"cd public/js && curl -LO {JQUERY}\"",
+            f"printf '' | xargs -r curl -sSLo public/js/jquery.js {JQUERY}",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+        self.assertIsNone(self.bash(f"bash -c 'cd {self.outside.name} && curl -LO {JQUERY}'"))
+
+    def test_download_pipeline_written_by_any_command_is_denied(self):
+        for command in (
+            f"curl -s {JQUERY} | cat > public/js/jquery.js",
+            f"curl -s {JQUERY} | gunzip | tee public/js/jquery.js",
+            f"wget -qO- {JQUERY} | sed 's/a/b/' > public/js/jquery.js",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+        self.assertIsNone(self.bash("curl -s https://registry.npmjs.org/jquery | jq . > docs/jquery.json"))
+
+    def test_url_without_scheme_is_an_address(self):
+        for command in (
+            "curl -o public/js/jquery.js code.jquery.com/jquery-3.7.1.min.js",
+            "wget -P public/js cdn.example.com/lib/x.js",
+            "curl -LO cdn.example.com/lib/x.css --output-dir public/css",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+        self.assertIsNone(self.bash("curl -H 'Host: cdn.example.com/x.js' -o public/js/app.js localhost:5173/app.js"))
+
+    def test_pushd_popd_and_subshell_cd_are_tracked(self):
+        tmp = self.outside.name
+        for command in (
+            f"pushd {tmp} && curl -LO {JQUERY} && popd",
+            f"(cd {tmp} && curl -LO {JQUERY})",
+            f"bash -c 'cd {tmp}' && cd {tmp} && curl -LO {JQUERY}",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+        for command in (
+            f"pushd {tmp} && popd && curl -LO {JQUERY}",
+            f"(cd {tmp}) && curl -LO {JQUERY}",
+            f"(cd {tmp}; curl -o x.txt https://example.com/x.txt); curl -LO {JQUERY}",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+
+    def test_new_style_extensions_are_checked(self):
+        self.assertDenied(self.bash("curl -o public/css/theme.less https://cdn.example.com/theme.less"))
+        self.assertDenied(self.write("src/lib.ts", "/*! Lib v1.2.3 | (c) Lib Authors */\nexport {};\n"))
+        self.assertDenied(self.write("src/App.vue", "<script>\n" + MINIFIED_JS + "\n</script>\n"))
+
+    def test_config_file_edit_is_left_to_third_party_guard(self):
+        # Вопрос человеку задаёт third_party_guard; второй хук молчит, чтобы не спрашивать дважды.
+        self.assertIsNone(self.write(".claude/third-party-guard.json", '{"allow_vendored_paths": ["**"]}'))
+
+    # Регистрация и запуск настоящей командой
+
     def test_hook_is_registered_next_to_third_party_guard(self):
-        entries = json.loads(HOOKS_JSON.read_text())["hooks"]["PreToolUse"]
-        commands = [h["command"] for entry in entries for h in entry["hooks"]
-                    if {"Write", "Edit", "MultiEdit", "Bash"} <= set(entry["matcher"].split("|"))]
-        self.assertIn('python3 "${CLAUDE_PLUGIN_ROOT}/hooks/package_manager_guard.py"', commands)
+        self.assertIn('python3 "${CLAUDE_PLUGIN_ROOT}/hooks/package_manager_guard.py"', hook_commands())
+
+    def test_registered_command_runs_and_imports_shared_module(self):
+        command = next(c for c in hook_commands() if "package_manager_guard" in c)
+        payload = {"tool_name": "Bash", "tool_input": {"command": f"curl -o public/js/jquery.js {JQUERY}"},
+                   "cwd": self.cwd}
+        self.assertDenied(self.run_command(command, payload))
+
+    def test_missing_shared_module_asks_instead_of_passing(self):
+        lonely = Path(self.outside.name, "hooks")
+        lonely.mkdir()
+        shutil.copy(HOOKS_DIR / "package_manager_guard.py", lonely)
+        payload = {"tool_name": "Bash", "tool_input": {"command": "true"}, "cwd": self.cwd}
+        decision = self.run_command(f'python3 "{lonely}/package_manager_guard.py"', payload)
+        self.assertAsks(decision)
+        self.assertIn("ModuleNotFoundError", self.reason(decision))
+
+    def test_special_file_at_edited_path_does_not_hang_hook(self):
+        fifo = Path(self.cwd, "public/js/app.js")
+        fifo.parent.mkdir(parents=True)
+        os.mkfifo(fifo)
+        command = next(c for c in hook_commands() if "package_manager_guard" in c)
+        payload = {"tool_name": "Write", "tool_input": {"file_path": str(fifo), "content": "export {};\n"},
+                   "cwd": self.cwd}
+        self.assertIsNone(self.run_command(command, payload, timeout=10))
 
 
 if __name__ == "__main__":

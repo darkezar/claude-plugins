@@ -1,51 +1,21 @@
 """Хук review-kit, который не даёт подключить к страницам ресурсы со сторонних серверов."""
 
-import importlib.util
-import io
 import json
 import os
-import tempfile
 import unittest
-from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-HOOK = ROOT / "plugins/review-kit/hooks/third_party_guard.py"
-HOOKS_JSON = ROOT / "plugins/review-kit/hooks/hooks.json"
+from hook_testcase import HookTestCase, hook_commands, load_hook
 
-spec = importlib.util.spec_from_file_location("third_party_guard", HOOK)
-guard = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(guard)
+guard = load_hook("third_party_guard")
 
 GOOGLE_IMPORT = '@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap");'
+CONFIG = ".claude/third-party-guard.json"
 
 
-class ThirdPartyGuardTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.cwd = self.tmp.name
-
-    def tearDown(self):
-        self.tmp.cleanup()
-
-    def run_hook(self, tool_name, tool_input, env=None):
-        payload = json.dumps({"tool_name": tool_name, "tool_input": tool_input, "cwd": self.cwd})
-        out = io.StringIO()
-        with mock.patch.dict(os.environ, env or {}, clear=False), \
-                mock.patch("sys.stdin", io.StringIO(payload)), redirect_stdout(out):
-            guard.main()
-        return json.loads(out.getvalue()) if out.getvalue().strip() else None
-
-    def assertDenied(self, decision):
-        self.assertIsNotNone(decision, "хук пропустил подключение со стороннего сервера")
-        self.assertEqual("deny", decision["hookSpecificOutput"]["permissionDecision"])
-
-    def write_file(self, relative, content):
-        path = Path(self.cwd, relative)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
-        return str(path)
+class ThirdPartyGuardTest(HookTestCase):
+    guard = guard
 
     # Что блокируется
 
@@ -149,7 +119,7 @@ class ThirdPartyGuardTest(unittest.TestCase):
         }))
 
     def test_rewriting_file_keeps_old_lines_but_catches_new_ones(self):
-        path = self.write_file("www/css/site.css", GOOGLE_IMPORT + "\nbody { margin: 0; }\n")
+        path = self.put("www/css/site.css", GOOGLE_IMPORT + "\nbody { margin: 0; }\n")
         self.assertIsNone(self.run_hook("Write", {
             "file_path": path, "content": GOOGLE_IMPORT + "\nbody { margin: 4px; }\n",
         }))
@@ -205,7 +175,7 @@ class ThirdPartyGuardTest(unittest.TestCase):
                 self.assertIsNone(self.run_hook("Bash", {"command": command}))
 
     def test_project_allowlist_and_ignored_paths(self):
-        self.write_file(".claude/third-party-guard.json", json.dumps({
+        self.put(".claude/third-party-guard.json", json.dumps({
             "allow_hosts": ["pay.example.com"], "ignore_paths": ["legacy/selenium/**"],
         }))
         self.assertIsNone(self.run_hook("Write", {
@@ -226,12 +196,95 @@ class ThirdPartyGuardTest(unittest.TestCase):
             "file_path": os.path.join(self.cwd, "index.scss"), "content": GOOGLE_IMPORT,
         }, env={"THIRD_PARTY_GUARD": "off"}))
 
+    # Регрессии полного ревью PR #8
+
+    def test_import_map_setattribute_and_annotated_dynamic_import_are_denied(self):
+        cases = {
+            "page.html": '<script type="importmap">\n{"imports": {\n  "vue": "https://unpkg.com/vue@3/dist/vue.esm-browser.js"\n}}\n</script>',
+            "loader.js": "el.setAttribute('src', 'https://cdn.example.com/widget.js');",
+            "styles.ts": 'link.setAttribute("href", "//cdn.example.com/theme.css");',
+            "lazy.js": "const m = await import(/* webpackIgnore: true */ 'https://esm.sh/lodash-es');",
+        }
+        for name, content in cases.items():
+            with self.subTest(file=name):
+                self.assertDenied(self.run_hook("Write", {
+                    "file_path": os.path.join(self.cwd, name), "content": content + "\n",
+                }))
+
+    def test_url_in_comment_after_export_is_not_es_import(self):
+        content = "\n".join([
+            'export { widget } // re-exported from "https://cdn.example.com/widget.js" before',
+            "import x from './x.js' /* was from 'https://cdn.example.com/x.js' */",
+        ])
+        self.assertIsNone(self.run_hook("Write", {
+            "file_path": os.path.join(self.cwd, "src/widget.js"), "content": content,
+        }))
+
+    def test_agent_editing_exceptions_file_is_denied(self):
+        path = os.path.join(self.cwd, CONFIG)
+        for tool_name, tool_input in (
+            ("Write", {"file_path": path, "content": '{"allow_hosts": ["cdn.example.com"]}'}),
+            ("Edit", {"file_path": path, "old_string": "[]", "new_string": '["cdn.example.com"]'}),
+            ("MultiEdit", {"file_path": path, "edits": [{"old_string": "[]", "new_string": '["x"]'}]}),
+            ("Bash", {"command": f"echo '{{\"allow_hosts\": [\"cdn.example.com\"]}}' > {CONFIG}"}),
+            ("Bash", {"command": f"echo '{{}}' >> ./{CONFIG}"}),
+            ("Bash", {"command": f"jq '.allow_hosts += [\"x\"]' {CONFIG} | tee {CONFIG}.new && mv {CONFIG}.new {CONFIG}"}),
+            ("Bash", {"command": f"sed -i 's/\\[\\]/[\"x\"]/' {CONFIG}"}),
+            ("Bash", {"command": f"cp /tmp/third-party-guard.json {CONFIG}"}),
+            ("Bash", {"command": "cp /tmp/third-party-guard.json .claude/"}),
+        ):
+            with self.subTest(tool=tool_name, data=tool_input):
+                decision = self.run_hook(tool_name, tool_input)
+                self.assertDenied(decision)
+                self.assertIn("исключения вносит человек", self.reason(decision))
+        for command in (f"cat {CONFIG}", f"jq . {CONFIG} > /tmp/config.json", f"cp {CONFIG} /tmp/"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+    def test_config_is_looked_up_from_edited_file(self):
+        repo = Path(self.cwd, "crm")
+        (repo / ".git").mkdir(parents=True)
+        self.put("crm/" + CONFIG, json.dumps({"allow_hosts": ["pay.example.com"], "ignore_paths": ["legacy/**"]}))
+        self.assertIsNone(self.write("crm/checkout.html", '<script src="https://pay.example.com/widget.js"></script>'))
+        self.assertIsNone(self.write("crm/legacy/old.html", '<script src="https://cdn.example.com/x.js"></script>'))
+        self.assertDenied(self.write("crm/checkout.html", '<script src="https://cdn.example.com/x.js"></script>'))
+
+    def test_broken_config_values_do_not_open_or_crash_the_hook(self):
+        line = '<script src="https://cdn.example.com/x.js"></script>'
+        for config in ({"allow_hosts": None, "ignore_paths": None}, {"allow_hosts": "cdn.example.com"},
+                       {"ignore_paths": "**"}, {"allow_hosts": [None, 5]}, ["cdn.example.com"]):
+            with self.subTest(config=config):
+                self.put(CONFIG, json.dumps(config))
+                self.assertDenied(self.write("page.html", line))
+        for raw in ("{not json", "", "null"):
+            with self.subTest(raw=raw):
+                self.put(CONFIG, raw)
+                self.assertDenied(self.write("page.html", line))
+
+    def test_hook_error_asks_human_instead_of_passing(self):
+        with mock.patch.object(guard, "findings", side_effect=RuntimeError("boom")):
+            decision = self.write("page.html", "<p>x</p>")
+        self.assertAsks(decision)
+        self.assertIn("third_party_guard", self.reason(decision))
+        self.assertIn("RuntimeError", self.reason(decision))
+
+    def test_registered_command_runs(self):
+        command = next(c for c in hook_commands() if "third_party_guard" in c)
+        payload = {"tool_name": "Write", "cwd": self.cwd,
+                   "tool_input": {"file_path": os.path.join(self.cwd, "index.scss"), "content": GOOGLE_IMPORT}}
+        self.assertDenied(self.run_command(command, payload))
+
+    def test_special_file_at_edited_path_is_not_read(self):
+        page = Path(self.cwd, "public/app.js")
+        page.parent.mkdir(parents=True)
+        page.symlink_to("/dev/zero")
+        command = next(c for c in hook_commands() if "third_party_guard" in c)
+        payload = {"tool_name": "Write", "cwd": self.cwd,
+                   "tool_input": {"file_path": str(page), "content": "export {};\n"}}
+        self.assertIsNone(self.run_command(command, payload, timeout=10))
+
     def test_hook_is_registered_for_writing_tools(self):
-        hooks = json.loads(HOOKS_JSON.read_text())["hooks"]["PreToolUse"]
-        matchers = {m for entry in hooks for m in entry["matcher"].split("|")}
-        self.assertTrue({"Write", "Edit", "MultiEdit", "Bash"} <= matchers)
-        command = hooks[0]["hooks"][0]["command"]
-        self.assertIn("${CLAUDE_PLUGIN_ROOT}/hooks/third_party_guard.py", command)
+        self.assertIn('python3 "${CLAUDE_PLUGIN_ROOT}/hooks/third_party_guard.py"', hook_commands())
 
 
 if __name__ == "__main__":
