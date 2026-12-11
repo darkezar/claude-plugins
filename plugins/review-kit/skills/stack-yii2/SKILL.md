@@ -52,6 +52,13 @@ php yii migrate/history                 # состояние миграций
 - SSRF: серверный HTTP-запрос по URL из ввода без allowlist.
 - Секреты: только `config/*-local.php` / `.env`; `cookieValidationKey` не в git.
 - Логи: `Yii::info`/`Yii::error` с паролями, токенами, PII.
+- Ассеты: библиотеки и шрифты — через composer и asset-packagist (`npm-asset/*`, `bower-asset/*`,
+  шрифт — `npm-asset/fontsource--inter`), подключение — `AssetBundle` с
+  `$sourcePath = '@npm/<пакет>/dist'` (или `@bower/…`), а не `$basePath`/`$baseUrl` на файлы
+  в `web/`. Ручные копии в `web/js`, `www/js_library` и `registerJsFile()` на них, адрес CDN
+  в `$js`/`$css` — КРИТИЧНО (общий раздел «Зависимости»). Проверь, что asset-packagist есть
+  в `repositories` composer.json, а алиасы `@npm`/`@bower` указывают на `vendor/npm-asset` и
+  `vendor/bower-asset`.
 
 ### Авторизация и доступ
 - `AccessControl` в `behaviors()`: правила покрывают **все** экшены, а не часть; `'roles' => ['@']`
