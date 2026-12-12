@@ -48,6 +48,9 @@ php artisan test                 # feature/unit тесты
 - Секреты: только `.env`, ключи без значений в `.env.example`; ничего в коде, миграциях, сидах.
 - Логи: `Log::` / `dd()` / `dump()` с токенами, паролями, платёжными данными, PII.
 - Десериализация: `unserialize()` над недоверенными данными.
+- Фронтенд-библиотеки и шрифты — через npm и Vite (`@vite`, `@fontsource/*`), а не копией
+  в `public/js`, `public/vendor`, `public/fonts` и не CDN в Blade. `php artisan vendor:publish`
+  публикует ассеты composer-пакета — это законный путь; ручной `cp vendor/… public/` — нет.
 
 ### Авторизация и доступ
 - Каждый роут за `auth:sanctum` / `auth:api` / `auth` — проверь `routes/*.php` и группы middleware.

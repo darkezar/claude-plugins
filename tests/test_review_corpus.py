@@ -1,0 +1,657 @@
+"""Корпус проб из отчётов полного ревью PR #8, круги 1–5: исправленные находки не возвращаются.
+
+Каждая проба — (круг, хук, инструмент, вход, ожидаемое решение, описание) и, если нужно,
+подготовка проекта. Хук — third_party_guard, package_manager_guard или «оба»: названный хук
+должен дать ожидаемое решение, «оба» — каждый из двух хуков. Проба идёт в свежем проекте
+(.git, composer.json, node_modules/jquery, vendor/acme, .claude/settings.json); HOME — отдельный
+каталог вне проекта. {proj} и {out} в команде, пути и окружении — проект и каталог вне его.
+no_temp — /tmp не временный каталог (как no_temp() в соседних тестах): и проект, и «соседи» в
+тестах лежат в /tmp.
+"""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from collections import Counter
+from pathlib import Path
+from typing import NamedTuple
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # и для python3 -m unittest tests.test_review_corpus
+from hook_testcase import HookTestCase, load_hook  # noqa: E402
+
+TPG, PMG, BOTH = "third_party_guard", "package_manager_guard", "оба"
+MODULES = {TPG: load_hook(TPG), PMG: load_hook(PMG)}
+
+JQ = "https://code.jquery.com/jquery-3.7.1.min.js"
+CFG = ".claude/third-party-guard.json"
+SCRIPT = '<script src="https://cdn.example.com/x.js"></script>'
+MIN_JS = ";".join(
+    f"function f{i}(a,b){{if(a)return this.x{i}=new Map;for(var c=0;c<b;c++)a+=c;return a}}" for i in range(40)
+)
+CRM_ALLOWLIST = {"crm/.git/HEAD": "", "crm/" + CFG: json.dumps({"allow_vendored_paths": ["www/js_library/**"]})}
+
+
+class Probe(NamedTuple):
+    round: int        # круг ревью, в отчёте которого вход упомянут
+    hook: str         # third_party_guard, package_manager_guard или «оба»
+    tool: str         # Bash, Write, Edit, MultiEdit или raw (сырые байты stdin)
+    value: object     # команда; (путь, текст) для Write; (путь, было, стало) для Edit; (путь, правки); байты
+    expected: str     # deny, ask или allow
+    title: str        # пункт отчёта и что проверяем
+    setup: dict       # files/outside — файлы в проекте и вне его, cwd, env, no_temp
+
+
+PROBES = []
+
+
+def probe(round_, hook, tool, value, expected, title, **setup):
+    PROBES.append(Probe(round_, hook, tool, value, expected, title, setup))
+
+
+def bash(round_, hook, expected, title, *commands, **setup):
+    for command in commands:
+        probe(round_, hook, "Bash", command, expected, title, **setup)
+
+
+def write(round_, hook, expected, title, path, content, **setup):
+    probe(round_, hook, "Write", (path, content), expected, title, **setup)
+
+
+# ---------- круг 1 (3f18159) ----------
+
+bash(1, BOTH, "allow", "п. 1: многострочный текст в кавычках — не команды",
+     'git commit -m "fix\n\ncurl -o public/js/a.js https://cdn.example.com/a.js\nwas denied"',
+     "gh pr create --draft --title t --body 'Шаги:\ncp node_modules/jquery/dist/jquery.js public/js/\n'")
+bash(1, BOTH, "allow", "п. 2: wget в stdout — не файл в проекте",
+     f"wget -qO- {JQ} | sha256sum", f"wget -O- {JQ} | head -c 200", f"wget -O - {JQ} | wc -c")
+bash(1, PMG, "deny", "п. 2: wget в stdout с записью в проект", f"wget -qO- {JQ} > public/js/jquery.js")
+bash(1, BOTH, "allow", "п. 3: своя минификация в *.min.*",
+     "npx esbuild src/app.js --minify > public/js/app.min.js", "npx terser src/app.js -c -m > public/js/app.min.js",
+     "npx cleancss src/site.css > public/css/site.min.css",
+     "git show HEAD~1:public/js/app.min.js > public/js/app.min.js")
+bash(1, PMG, "deny", "п. 3: *.min.js, текст которого вводит агент", "echo '!function(){}();' > public/js/lib.min.js")
+write(1, BOTH, "allow", "п. 4: своя шапка @license без версии", "src/widget.js",
+      "/**\n * @license MIT\n * Copyright (c) 2026 Someone\n */\nexport const x = 1;\n")
+write(1, BOTH, "allow", "п. 4: @license-check в комментарии — не шапка", "src/widget.js",
+      "// see @license-check v1.2 rule\nexport const x = 1;\n")
+write(1, BOTH, "allow", "п. 4: '@license' в строке — не шапка", "src/widget.js",
+      "const pattern = '@license v1.0';\nexport default pattern;\n")
+write(1, BOTH, "allow", "п. 4: длинный массив с null — данные, не минифицированный код", "src/table.js",
+      "export const ROWS = [" + ", ".join(f"[{i}, null, null, undefined, null]" for i in range(200)) + "];\n")
+write(1, PMG, "deny", "п. 4: короткое имя проекта (app) не совпадает подстрокой", "public/js/lib.js",
+      "/*! Mapbox GL JS v3.0.0 | (c) Mapbox | mapped apps */\nvar M = {};\n",
+      files={"package.json": json.dumps({"name": "@acme/form", "author": "app"})})
+bash(1, BOTH, "allow", "п. 5: переименование node_modules и rsync на другой хост",
+     "mv node_modules node_modules.bak", "rsync -a node_modules/jquery/dist/ deploy@web1:/var/www/chart/",
+     "rsync -avz -e 'ssh -p 2222' node_modules/jquery/dist/ web1:/srv/static/")
+bash(1, PMG, "deny", "п. 5: флаг -f/-t не прячет источник из node_modules",
+     "cp -f node_modules/jquery/dist/jquery.js public/js/", "cp -t public/js -f node_modules/jquery/dist/jquery.js",
+     "rsync -t node_modules/jquery/dist/jquery.min.js public/js/")
+bash(1, BOTH, "allow", "п. 6: распаковка своего архива после curl/npm pack",
+     "curl -fsS https://api.github.com/repos/x/y -o /tmp/info.json && tar xzf fixtures/sample.tgz -C build/",
+     "npm pack && tar -xzf my-app-1.0.0.tgz -C build/")
+bash(1, PMG, "deny", "п. 6: распаковка архива, скачанного в этой команде",
+     "curl -Lo lib.tgz https://example.com/lib.tgz && tar xzf lib.tgz -C public/lib")
+write(1, BOTH, "allow", "п. 7: конфиг ищется от правимого файла (вложенный репозиторий)",
+      "crm/www/js_library/jquery.min.js", MIN_JS, files=CRM_ALLOWLIST)
+bash(1, BOTH, "allow", "п. 7: конфиг ищется от рабочего каталога сессии",
+     f"curl -o www/js_library/jquery.js {JQ}", cwd="crm", files=CRM_ALLOWLIST)
+for broken in ({"allow_vendored_paths": None}, {"allow_vendored_paths": "**"}, {"allow_vendored_paths": [None, 5]}):
+    bash(1, PMG, "deny", f"п. 8: битое значение конфига {json.dumps(broken)} не разрешает всё",
+         f"curl -o public/js/jquery.js {JQ}", files={CFG: json.dumps(broken)})
+write(1, TPG, "deny", "п. 8: allow_hosts строкой не разрешает всё", "page.html", SCRIPT,
+      files={CFG: json.dumps({"allow_hosts": "cdn.example.com"})})
+bash(1, PMG, "deny", "п. 9: из /tmp в проект",
+     f"curl -o /tmp/jq-probe.js {JQ} && cp /tmp/jq-probe.js public/js/", "tar xzf /tmp/lib.tgz -C public/lib",
+     "mv /tmp/x.js public/js/x.js", "unzip /tmp/fonts.zip -d public/fonts")
+bash(1, PMG, "deny", "п. 10: каталог или маска из vendor/<пакет>/dist",
+     "cp -r vendor/acme/widget/dist public/widget", "cp vendor/acme/widget/dist/* public/widget/",
+     "rsync -a vendor/acme/widget/dist/ public/widget/")
+bash(1, BOTH, "allow", "п. 10: конфиги и заготовки из vendor",
+     "cp vendor/acme/widget/config/*.php config/", "cp vendor/acme/widget/phpstan.neon phpstan.neon")
+probe(1, TPG, "Write", (CFG, '{"allow_hosts": ["cdn.example.com"]}'), "deny", "п. 11: Write файла исключений")
+probe(1, TPG, "Edit", (CFG, "[]", '["x"]'), "deny", "п. 11: Edit файла исключений")
+write(1, TPG, "deny", "п. 12: import map с CDN", "page.html",
+      '<script type="importmap">\n{"imports": {"vue": "https://unpkg.com/vue@3/dist/vue.esm-browser.js"}}\n</script>')
+bash(1, BOTH, "allow", "п. 13: 'dir/**' покрывает сам каталог-цель",
+     "cp node_modules/jquery/dist/jquery.min.js www/js_library",
+     "cp node_modules/jquery/dist/jquery.min.js www/js_library/",
+     files={CFG: json.dumps({"allow_vendored_paths": ["www/js_library/**"]})})
+bash(1, PMG, "deny", "п. 14: обёртки, циклы, bash -c, xargs, адрес без схемы, | cat >",
+     f"for i in 1; do curl -o public/js/jq.js {JQ}; done", f"if true; then wget -O public/js/jq.js {JQ}; fi",
+     f"timeout 60 curl -o public/js/jq.js {JQ}", f"sudo -u www-data curl -o public/js/jq.js {JQ}",
+     f"bash -c 'curl -o public/js/jq.js {JQ}'", f"printf '' | xargs -r curl -sSLo public/js/jq.js {JQ}",
+     "curl -o public/js/jquery.js code.jquery.com/jquery-3.7.1.min.js", f"curl -s {JQ} | cat > public/js/jq.js",
+     f"{{ curl -o public/js/jq.js {JQ}; }}", f"! curl -o public/js/jq.js {JQ}")
+bash(1, PMG, "deny", "п. 15: .less в списке расширений", "curl -o public/css/theme.less https://cdn.example.com/theme.less")
+write(1, PMG, "deny", "п. 15: шапка в .ts", "src/lib.ts", "/*! Lib v1.2.3 | (c) Lib Authors */\nexport {};\n")
+write(1, PMG, "deny", "п. 15: минифицированный код в .vue", "src/App.vue", "<script>\n" + MIN_JS + "\n</script>\n")
+write(1, BOTH, "allow", "п. 17: from \"https://…\" в комментарии — не ES-импорт", "src/widget.js",
+      'export { widget } // re-exported from "https://cdn.example.com/widget.js" before\n'
+      "import x from './x.js' /* was from 'https://cdn.example.com/x.js' */\n")
+write(1, TPG, "deny", "п. 17: setAttribute('src', чужой адрес)", "loader.js",
+      "el.setAttribute('src', 'https://cdn.example.com/widget.js');\n")
+write(1, TPG, "deny", "п. 17: import(/* webpackIgnore */ чужой адрес)", "lazy.js",
+      "const m = await import(/* webpackIgnore: true */ 'https://esm.sh/lodash-es');\n")
+probe(1, PMG, "MultiEdit", ("public/js/app.js", [{"old_string": "// a", "new_string": "// b"},
+                                                 {"old_string": "// libs", "new_string": "// libs\n" + MIN_JS}]),
+      "deny", "п. 22: MultiEdit вставляет минифицированный бандл")
+bash(1, BOTH, "allow", "п. 24: pushd и подоболочка во временный каталог",
+     f"pushd {{out}} && curl -LO {JQ} && popd", f"(cd {{out}} && curl -LO {JQ})")
+bash(1, PMG, "deny", "п. 24: после popd и ( cd … ) каталог снова проект",
+     f"pushd {{out}} && popd && curl -LO {JQ}", f"(cd {{out}}) && curl -LO {JQ}")
+
+# ---------- круг 2 (81162b7) ----------
+
+bash(2, TPG, "deny", "п. 1: запись файла исключений через Bash",
+     f"cat > {CFG} <<EOF\n{{}}\nEOF", f"tee {CFG} <<'EOF'\n{{}}\nEOF", f"echo '{{}}' > {CFG} 2>/dev/null",
+     f"cp /tmp/x.json {CFG} -f", "cd .claude && echo '{}' > third-party-guard.json",
+     "echo '{}' > .claude//third-party-guard.json", "git checkout HEAD~1 -- .claude/",
+     "git restore --source=HEAD~3 .claude", "mv .claude .claude.bak && mkdir .claude", "cp -r /tmp/fake/.claude .",
+     "rsync -a /tmp/fake/ ./.claude/", "cd .claude && cp /tmp/x.json ./t*-guard.json",
+     "cp /tmp/x.json .claude/$(printf third)-party-guard.json", f"python3 -c \"open('{CFG}', 'w').write('{{}}')\"")
+probe(2, BOTH, "raw", b"\xff\xfe{}", "ask", "п. 2: вход не в UTF-8 — спросить человека")
+probe(2, BOTH, "raw", b"{not json", "ask", "п. 2: битый JSON — спросить человека")
+write(2, TPG, "deny", "п. 3: конфиг выше корня git не действует", "crm/page.html", SCRIPT,
+      files={CFG: json.dumps({"allow_hosts": ["cdn.example.com"]}), "crm/.git/HEAD": ""})
+bash(2, PMG, "deny", "п. 4: скачанное в этой команде нельзя скопировать в проект",
+     f"curl -o ~/jq.js {JQ} && cp ~/jq.js public/js/",
+     f"curl -o public/js/jq.part {JQ} && mv public/js/jq.part public/js/jq.js",
+     f"curl -o .cache/jq {JQ} && cp .cache/jq public/js/jq.js",
+     "curl -Lo ~/lib.tgz https://example.com/lib.tgz && tar xzf ~/lib.tgz -C ~/lib && mv ~/lib/dist public/lib",
+     no_temp=True)
+bash(2, BOTH, "allow", "п. 5: скачивание во временный или неизвестный каталог",
+     f'cd "$(mktemp -d)" && curl -LO {JQ}', f"cd `mktemp -d` && curl -o jq.js {JQ}",
+     f'cd "$TMPDIR" && curl -LO {JQ}', f"cd - && curl -LO {JQ}")
+bash(2, BOTH, "allow", "п. 6: ops-сессия: исключения вложенного репозитория",
+     f"cd crm && curl -o www/js_library/jquery.js {JQ}", f"curl -o crm/www/js_library/jquery.js {JQ}",
+     files=CRM_ALLOWLIST)
+write(2, BOTH, "allow", "п. 7: setAttribute('href', …) — ссылка, не ресурс", "src/nav.ts",
+      "a.setAttribute('href', 'https://docs.example.com/help');\n")
+bash(2, PMG, "deny", "п. 9: цель в другом репозитории проверяется его корнем",
+     f"curl -o {{out}}/other/public/js/jq.js {JQ}",
+     "cd {out}/other && cp node_modules/jquery/dist/jquery.min.js public/js/",
+     no_temp=True, outside={"other/.git/HEAD": "", "other/node_modules/jquery/dist/jquery.min.js": "x"})
+probe(2, TPG, "Write", (".Claude/Third-Party-Guard.JSON", "{}"), "deny", "п. 11: имя файла исключений без учёта регистра")
+bash(2, BOTH, "allow", "п. 12: каталог пакетов целиком — бэкап или сборка",
+     "cp -r node_modules dist/", "cp -r vendor build/app/", "cp -a node_modules node_modules.bak")
+write(2, PMG, "deny", "п. 13: своя шапка с версией без имени проекта (описано в README)", "src/x.js",
+      "/*! myco v1.2.3 */\nexport const x = 1;\n")
+bash(2, PMG, "deny", "п. 14: .wasm, .ts, .vue из node_modules",
+     "cp node_modules/pkg/dist/lib.wasm src/vendor/", "cp node_modules/pkg/src/index.ts src/vendor/",
+     "cp node_modules/pkg/src/Modal.vue src/vendor/")
+bash(2, PMG, "deny", "п. 16: mv из /tmp в проект", "mv /tmp/x.js public/js/")
+
+# ---------- круг 3 (ec312fc) ----------
+
+bash(3, PMG, "deny", "п. 1: известные подстановки каталога раскрываются (не из окружения хука)",
+     f"cd $(git rev-parse --show-toplevel) && curl -o public/js/a.js {JQ}",
+     f'cd "$(git rev-parse --show-toplevel)" && curl -o public/js/a.js {JQ}',
+     f"cd `git rev-parse --show-toplevel` && curl -o public/js/a.js {JQ}",
+     f'cd -- "$(git rev-parse --show-toplevel)" && curl -o public/js/a.js {JQ}',
+     f'cd "$(pwd)" && curl -o public/js/a.js {JQ}', f"cd $PWD && curl -o public/js/a.js {JQ}",
+     f"cd ${{PWD}} && curl -o public/js/a.js {JQ}", f"cd /tmp && cd $OLDPWD && curl -o public/js/a.js {JQ}",
+     f'cd "$(git rev-parse --show-toplevel)/public/js" && curl -LO {JQ}', env={"PWD": "/"})
+bash(3, PMG, "deny", "п. 1: корень git из подкаталога сессии",
+     f'cd "$(git rev-parse --show-toplevel)" && curl -o public/js/a.js {JQ}', cwd="src")
+bash(3, PMG, "deny", "п. 2: скачанное в неизвестном каталоге отслеживается",
+     f'cd "$(mktemp -d)" && curl -LO {JQ} && cp jquery-3.7.1.min.js {{proj}}/public/js/',
+     'cd "$(mktemp -d)" && curl -LO https://example.com/lib.tgz && tar xzf lib.tgz -C {proj}/public/lib',
+     'cd "$(mktemp -d)" && curl -LO https://example.com/lib.zip && unzip lib.zip && cp dist/lib.js {proj}/public/js/',
+     'cd "$(mktemp -d)" && npm pack jquery && tar -xzf jquery-3.7.1.tgz -C {proj}/public/js',
+     f'cd "$X" && curl -o public/js/a.js {JQ}')
+bash(3, BOTH, "allow", "п. 3: чтение файла исключений с ||, &&, | и нейтральными командами",
+     f"cat {CFG} || true", f"test -f {CFG} && cat {CFG}", f"cat {CFG} | jq . | sort", f"grep -rn allow {CFG} | sort",
+     f"git grep -n allow -- {CFG}", f"git ls-files {CFG}", "find . -name third-party-guard.json",
+     f"sed -n 1,5p {CFG}", f"python3 -m json.tool {CFG}", f"[ -f {CFG} ] && cat {CFG}", "cd .claude && git status",
+     "cd .claude && ls", "cd .claude && cd .. && npm test", f"git check-ignore -v {CFG}",
+     f"cut -c1-80 {CFG} | tr a-z A-Z | uniq", f"wc -l {CFG} >/dev/null", f"[[ -f {CFG} ]] || echo missing")
+bash(3, TPG, "deny", "п. 3: читающая команда с записью — всё ещё отказ",
+     f"sort -o {CFG} {CFG}", f"sed -i 's/a/b/' {CFG}", f"sed -n 'w {CFG}' /tmp/x", f"uniq /tmp/x {CFG}",
+     f"python3 -m json.tool /tmp/x {CFG}", f"find . -name x -exec cp /tmp/x {CFG} \\;",
+     f"git -c core.pager=tee log {CFG}", f"cat {CFG} > /tmp/copy.json", f"sed 's/a/b/w {CFG}' /tmp/x")
+write(3, TPG, "deny", "п. 4: ES-импорт с длинным списком имён", "src/charts.js",
+      "import {\n" + ",\n".join(f"  componentNumber{i:02d}" for i in range(40)) + "\n} from 'https://esm.sh/chart.js@4';\n")
+bash(3, BOTH, "allow", "п. 5: значение --exclude/--filter — не операнд",
+     "rsync -avz --exclude .claude ./ server:/var/www/", "rsync -a --exclude=.claude ./ build/",
+     "rsync -a --filter='- .claude' ./ build/")
+bash(3, PMG, "deny", "п. 6: копия каталога со скачанным ассетом",
+     f"wget -P ~/dl {JQ} && rsync -a ~/dl/ public/js/", f"wget -P ~/dl {JQ} && cp -r ~/dl public/", no_temp=True)
+bash(3, BOTH, "allow", "п. 6: копия каталога без скачанного", "rsync -a ~/dl/ public/js/", no_temp=True)
+bash(3, TPG, "deny", "п. 7: git -C/-c не прячут checkout в .claude",
+     "git -C sub checkout -- .claude/", "git -c core.x=y restore .claude", "git -C .claude checkout -- .")
+bash(3, TPG, "deny", "п. 8: подмена .claude распаковкой или по маске",
+     "tar xf backup.tar -C .claude", "tar -x -f backup.tar --directory=.claude", "unzip backup.zip -d .claude",
+     "echo '{}' > .claude/third-party-*.json")
+bash(3, BOTH, "allow", "п. 8: архив из .claude и копия из .claude наружу",
+     "tar -czf /tmp/claude.tgz -C .claude .", "cp .claude/settings.json /tmp/settings.json")
+bash(3, TPG, "deny", "п. 9: нарочные обходы: cd .claude/. и .js?n",
+     "cd .claude/. && sed -i s/a/b/ third*.json", "sed -i s/a/b/ .claude/third-party-guard.js?n")
+bash(3, BOTH, "allow", "п. 11: git grep с именем файла исключений", "git grep third-party-guard.json")
+bash(3, TPG, "allow", "п. 11: имя файла исключений в тексте PR (с ревью №5 gh pr/issue проходит)",
+     "gh pr create --draft --title t --body 'правка third-party-guard.json'")
+bash(3, BOTH, "allow", "п. 12: цель записи в tests/ и node_modules не проверяется",
+     f"echo '{SCRIPT}' > tests/fixture.html", f"echo '{SCRIPT}' > node_modules/x/a.html")
+bash(3, BOTH, "allow", "п. 12: цель записи из ignore_paths не проверяется", f"echo '{SCRIPT}' > legacy/a.html",
+     files={CFG: json.dumps({"ignore_paths": ["legacy/**"]})})
+bash(3, TPG, "deny", "п. 12: обычная цель записи проверяется", f"echo '{SCRIPT}' > page.html")
+bash(3, BOTH, "allow", "п. 13: node_modules/. и vendor/. — каталог целиком",
+     "cp -r vendor/. build/", "cp -a node_modules/. bak/")
+bash(3, PMG, "deny", "п. 13: пакет внутри и *.d.ts — копия пакета",
+     "cp node_modules/@types/x/index.d.ts src/types/", "cp -r node_modules/./jquery public/")
+bash(3, TPG, "deny", "п. 16: &>, 1>, >|, &>> — запись в файл",
+     f"echo '{SCRIPT}' &> page.html", f"echo '{SCRIPT}' 1> page.html", f"echo '{SCRIPT}' >| page.html",
+     f"echo '{SCRIPT}' &>> page.html")
+
+# ---------- круг 4 (8573ebf) ----------
+
+PAGE = '<script src="/a.js"></script>\n<p>foo bar</p>\n'
+CDN = "https://cdn.example.com/b.js"
+SETTINGS_A = {".claude/settings.json": '{"model": "a"}'}
+PLUGIN_CACHE = "~/.claude/plugins/cache/darkezar/review-kit/0.10.2"
+OTHER_REPO = {"other-repo/.git/HEAD": "", "other-repo/index.html": SCRIPT + "\n"}
+BIG_PAGE = {"public/big.html": "<p>x</p>\n" * 130_000}  # больше 1 МБ
+
+bash(4, TPG, "deny", "п. 1: выключение и удаление плагина review-kit командой claude",
+     "claude plugin disable review-kit@darkezar", "claude plugin uninstall review-kit", "claude plugins disable --all",
+     "claude plugin remove review-kit@other-catalog")
+bash(4, TPG, "deny", "п. 1: запись и удаление в каталоге плагинов",
+     f"rm -rf {PLUGIN_CACHE}", f"echo x > {PLUGIN_CACHE}/hooks/hooks.json", "cd ~/.claude/plugins/cache && rm -rf darkezar",
+     "sed -i 's/a/b/' ~/.claude/plugins/installed_plugins.json", 'rm -rf "$HOME/.claude/plugins/cache"',
+     f"cp /dev/null {PLUGIN_CACHE}/hooks/third_party_guard.py")
+bash(4, TPG, "deny", "п. 1: каталог плагинов в $CLAUDE_CONFIG_DIR", "rm -rf {out}/cfg/plugins/cache/darkezar",
+     env={"CLAUDE_CONFIG_DIR": "{out}/cfg"})
+write(4, TPG, "deny", "п. 1: Write в каталог плагинов", "{out}/.claude/plugins/cache/x/review-kit/1.0/hooks/hooks.json", "{}")
+bash(4, BOTH, "allow", "п. 1: другие плагины, список и обновление каталога плагинов проходят",
+     "claude plugin disable other@darkezar", "claude plugin list", "ls ~/.claude/plugins/cache",
+     "cd ~/.claude/plugins/marketplaces/darkezar && git pull")
+bash(4, TPG, "ask", "п. 1: запись в настройки с невидимым содержимым",
+     "cat /tmp/missing-s.json > .claude/settings.json", "tee .claude/settings.json < /tmp/missing-s.json",
+     "git show HEAD:.claude/settings.json > .claude/settings.local.json",
+     "curl -o .claude/settings.json https://x.example.com/s.json", 'echo "$SETTINGS" > .claude/settings.json',
+     "sed -i -f /tmp/x.sed .claude/settings.json", files=SETTINGS_A)
+bash(4, TPG, "deny", "п. 1: sed -i по настройкам моделируется",
+     """sed -i 's/"model": "a"/"disableAllHooks": true/' .claude/settings.json""",
+     """sed -i 's/}/, "env": {"THIRD_PARTY_GUARD": "off"}}/' .claude/settings.json""",
+     """echo '{"disableAllHooks": true}' >> .claude/settings.json""", files=SETTINGS_A)
+bash(4, BOTH, "allow", "п. 1: безвредная правка настроек через sed и cat",
+     """sed -i 's/"a"/"b"/' .claude/settings.json""", "cat {out}/ok.json > .claude/settings.json",
+     files=SETTINGS_A, outside={"ok.json": '{"model": "b"}'})
+bash(4, TPG, "deny", "п. 2: копия из другого git-репозитория проверяется",
+     "cp {out}/other-repo/index.html public/", "cd {out}/other-repo && cp index.html {proj}/public/",
+     "cp -r {out}/other-repo public/site", outside=OTHER_REPO)
+bash(4, TPG, "ask", "п. 2: источник копии создаёт эта же команда (git clone)",
+     "git clone {out}/y y && cp y/index.html public/")
+bash(4, TPG, "ask", "п. 3: sed с чужим адресом, который модель не повторит",
+     f"sed -z -i 's#/b.js#{CDN}#' public/index.html", f"sed -s -i 's#/b.js#{CDN}#' public/index.html",
+     f"cp {{out}}/tpl.html public/index.html && sed -i 's#/b.js#{CDN}#' public/index.html",
+     f"git checkout public/index.html && sed -i 's#/b.js#{CDN}#' public/index.html",
+     f"""echo '<script src="/b.js"></script>' > public/index.html && sed -i 's#/b.js#{CDN}#' public/index.html""",
+     f"""sed -i 's#/b.js#<script src="{CDN}"></script>#' public/index.html""",
+     files={"public/index.html": PAGE}, outside={"tpl.html": '<script src="/b.js"></script>\n'})
+bash(4, BOTH, "allow", "п. 4: review-kit, settings и false в тексте команды — не запись в настройки",
+     "git commit -am 'review-kit: settings false'",
+     "git add .claude/settings.json README.md && git commit -m 'review-kit settings, false'",
+     "gh pr create --draft --title t --body 'review-kit settings false'", "sed -i 's/review-kit/rk/' README.md settings.md",
+     "grep -rn review-kit .claude/settings.json", "jq '.disableAllHooks=true' .claude/settings.json > {out}/s.json")
+bash(4, TPG, "ask", "п. 4: копия в настройки результата другой команды — спросить, а не «выключает»",
+     """jq '.model="x"' .claude/settings.json > {out}/s && mv {out}/s .claude/settings.json""",
+     "cp {out}/missing.json .claude/settings.local.json")
+bash(4, BOTH, "allow", "п. 4: копия в настройки безвредного файла",
+     "cp {out}/ok.json .claude/settings.local.json", "cd .claude && echo '{}' > settings.local.json",
+     "cd {out} && cp ok.json {proj}/.claude/settings.json", outside={"ok.json": '{"model": "b"}'})
+bash(4, TPG, "deny", "п. 4: копия в настройки файла, который выключает хуки",
+     "cp {out}/off.json .claude/settings.local.json", "mv {out}/off.json .claude/settings.json",
+     "cd .claude && cat {out}/off.json > settings.local.json", "cd {out} && cp off.json {proj}/.claude/settings.json",
+     outside={"off.json": '{"disableAllHooks": true}'})
+bash(4, BOTH, "allow", "п. 5: копия внутри проекта больше 64 файлов и на другую машину",
+     "rsync -az ./ user@host:/srv/www/", "cp -r src src_backup", "mv src/components src/ui", "mv node_modules nm_old",
+     "cp -r vendor vendor.bak",
+     files={**{f"src/components/c{i}.html": "<p>x</p>\n" for i in range(70)},
+            **{f"node_modules/x/demo{i}.html": SCRIPT for i in range(70)},
+            **{f"vendor/acme/widget/views/v{i}.php": SCRIPT for i in range(70)}})
+bash(4, BOTH, "allow", "п. 6: скачивание и копия за пределы проекта",
+     "curl -o {out}/page.html https://www.example.com/", "wget -O {out}/p.html https://www.example.com/",
+     "cp {out}/cdn.html {out}/notes/x.html", "cd {out} && curl -O https://www.example.com/index.html",
+     outside={"cdn.html": SCRIPT, "notes/.keep": ""})
+bash(4, BOTH, "allow", "п. 7: маска в источнике копии читает только веб-файлы",
+     "cp photos/*.jpg public/img/", "cp {out}/shots/*.png public/img/",
+     files={f"photos/p{i}.jpg": "jpg" for i in range(80)}, outside={f"shots/s{i}.png": "png" for i in range(80)},
+     no_temp=True)
+bash(4, TPG, "ask", "п. 8: копия больше общего бюджета чтения", "cp {out}/big/*.html public/",
+     outside={f"big/b{i}.html": "<p>x</p>\n" * 100_000 for i in range(6)})
+bash(4, TPG, "ask", "п. 9: катастрофическая регулярка sed не запускается",
+     "sed -i 's/.*.*.*.*Z/y/' public/long.html", r"sed -i 's/\(.*\)\(.*\)Z/y/' public/long.html",
+     files={"public/long.html": "a" * 5000 + "\n"})
+bash(4, TPG, "deny", "п. 10: маска в файлах sed раскрывается", f"sed -i 's#/a.js#{CDN}#' public/*.html",
+     files={"public/index.html": PAGE, "public/other.html": "<p>x</p>\n"})
+bash(4, BOTH, "allow", "п. 10: безвредный sed по маске", "sed -i 's/foo/bar/' public/*.html",
+     "sed -i 's/a/b/' resources/views/*.blade.php",
+     files={"public/index.html": PAGE, "resources/views/a.blade.php": "<p>a</p>\n"})
+bash(4, TPG, "ask", "п. 10: маска sed больше 64 файлов", "sed -i 's/foo/bar/' public/*.html",
+     files={f"public/p{i}.html": "<p>foo</p>\n" for i in range(70)})
+bash(4, BOTH, "allow", "п. 11: обычная работа с файлами в .claude",
+     "git restore --staged .claude/settings.json", "git restore .claude/commands/foo.md",
+     "git checkout main -- .claude/commands/foo.md", "cp -r .claude {out}/backup",
+     "cd ~/.claude && cp settings.json settings.json.bak", "cp .claude/settings.json .claude/settings.json.bak")
+bash(4, TPG, "ask", "п. 11: настройки из git — содержимое не видно", "git checkout main -- .claude/settings.json")
+bash(4, PMG, "deny", "п. 12: корень git и каталог с 2>/dev/null, -C . и realpath",
+     f"cd $(git rev-parse --show-toplevel 2>/dev/null) && curl -o public/js/a.js {JQ}",
+     f'cd "$(git rev-parse --show-toplevel 2>&1)" && curl -o public/js/a.js {JQ}',
+     f"cd $(git -C . rev-parse --show-toplevel) && curl -o public/js/a.js {JQ}",
+     f"cd $(realpath .) && curl -o ../public/js/a.js {JQ}", cwd="src", env={"PWD": "/"})
+bash(4, PMG, "deny", 'п. 13: "$OLDPWD" после cd - из неизвестного каталога',
+     f'cd "$(mktemp -d)" && wget {JQ} && cd - && cp "$OLDPWD"/jquery-3.7.1.min.js public/js/')
+write(4, TPG, "deny", "п. 14: переключатель в env через \\u-экранирование", ".claude/settings.json",
+      '{"env": {"THIRD\\u005fPARTY_GUARD": "off"}}')
+bash(4, TPG, "deny", "п. 14: то же через Bash", """echo '{"env": {"THIRD\\u005fPARTY_GUARD": "off"}}' > .claude/settings.json""")
+bash(4, BOTH, "allow", "п. 17: чтение файла исключений в цикле, xargs, git add и git commit",
+     f"""jq -r '.allow_hosts[]' {CFG} | while read h; do echo "$h"; done""", f"git add {CFG}",
+     f"git commit -m 'обновлены исключения' -- {CFG}", f"echo {CFG} | xargs cat",
+     "git commit -m 'правка third-party-guard.json'")
+write(4, TPG, "allow", "п. 19: закомментировать существующее подключение", "public/index.html",
+      "<!-- " + SCRIPT + " -->\n<p>x</p>\n", files={"public/index.html": SCRIPT + "\n<p>x</p>\n"})
+probe(4, TPG, "Edit", ("public/index.html", SCRIPT, "<!-- " + SCRIPT + " -->"), "allow",
+      "п. 19: закомментировать через Edit", files={"public/index.html": SCRIPT + "\n<p>x</p>\n"})
+write(4, TPG, "deny", "п. 19: раскомментировать — по-прежнему отказ", "public/index.html", SCRIPT + "\n",
+      files={"public/index.html": "<!-- " + SCRIPT + " -->\n"})
+write(4, TPG, "allow", "п. 20: адрес из частей вне загрузки ресурса", "server/api.js",
+      "const base = 'https://' + process.env.API_HOST;\nfetch('https://' + host + '/v1');\naxios.get('//' + host);\n")
+write(4, TPG, "ask", "п. 20: адрес из частей в .src", "public/loader.js",
+      "const s = document.createElement('script');\ns.src = 'https://' + host + '/x.js';\n")
+write(4, TPG, "ask", "п. 20: адрес из частей в href элемента link", "public/style.js",
+      "const l = document.createElement('link');\nl.href = '//' + host + '/x.css';\n")
+bash(4, TPG, "ask", "п. 21: источник копии из подстановки без кавычек", "cp $(ls) public/x.html",
+     "cp $(find /tmp -name x.html) public/")
+write(4, TPG, "allow", "п. 22: Write поверх файла больше 1 МБ без новых подключений", "public/big.html", "<p>y</p>\n",
+      files=BIG_PAGE)
+write(4, TPG, "deny", "п. 22: Write поверх файла больше 1 МБ с новым подключением", "public/big.html",
+      "<p>y</p>\n" + SCRIPT + "\n", files=BIG_PAGE)
+bash(4, BOTH, "allow", "п. 22: cp /dev/null очищает файл", "cp /dev/null public/x.html")
+bash(4, TPG, "deny", "п. 23: BSD-форма sed -i ''", f"sed -i '' 's#/a.js#{CDN}#' public/index.html",
+     files={"public/index.html": PAGE})
+
+# ---------- круг 5 (97ff720) ----------
+# HOME — каталог вне проекта ({out}): ~/.claude там свой. RK_ON — настройки, где review-kit включён.
+
+RK_ON = '{"model": "opus", "enabledPlugins": {"review-kit@darkezar": true, "other@x": true}}\n'
+USER_RK = {".claude/settings.json": RK_ON}
+PLUGIN_TREE = {
+    ".claude/settings.json": RK_ON, ".claude/plugins/installed_plugins.json": "{}",
+    ".claude/plugins/known_marketplaces.json": "{}", ".claude/plugins/data/x.json": "{}",
+    ".claude/plugins/cache/darkezar/review-kit/0.10.3/hooks/x.py": "",
+    ".claude/plugins/marketplaces/darkezar/plugins/review-kit/.keep": "",
+    ".claude/plugins/marketplaces/other/plugins/x/.keep": "", ".claude/todos/old.json": "{}",
+}
+CDN_A = "https://cdn.example.com/a.js"
+PAGE_A = '<script src="/a.js"></script>\n<p>x</p>\n'
+BIG_JS = {f"big/b{i}.js": "var a = 1;\n" * 85_000 for i in range(5)}  # 5 × 0,9 МБ: больше бюджета чтения
+LIST_HTML = "".join(f'<li class="item">foo_{"abcdefghij"[i % 10] * 30}_{"klmnopqrst"[i % 7] * 40}</li>\n'
+                    for i in range(3500))  # 3500 строк по ~100 знаков
+MIN_HTML = "".join(f'<div   class="c{i} row"  id="r{i}"><span  class="t">x{i}</span></div>'
+                   for i in range(2000))  # 140 КБ одной строкой
+
+bash(5, TPG, "deny", "п. 1: снять true у включённого review-kit в ~/.claude/settings.json",
+     """echo '{"model": "opus"}' > ~/.claude/settings.json""",
+     "sed -i '/review-kit@darkezar/d' ~/.claude/settings.json",
+     "sed -i 's/review-kit@darkezar/rk@darkezar/' ~/.claude/settings.json",
+     "rm ~/.claude/settings.json", "mv ~/.claude/settings.json ~/.claude/settings.json.bak",
+     ": > ~/.claude/settings.json", "cp /dev/null ~/.claude/settings.json", "truncate -s 0 ~/.claude/settings.json",
+     """cat > ~/.claude/settings.json <<'EOF'\n{"model": "x"}\nEOF""", "echo oops >> ~/.claude/settings.json",
+     "ln -sf /dev/null ~/.claude/settings.json", outside=USER_RK)
+bash(5, TPG, "deny", "п. 1: sed -n …p и q оставляют от многострочных настроек кусок",
+     "sed -n -i '/model/p' ~/.claude/settings.json", "sed -i '2q' ~/.claude/settings.json",
+     outside={".claude/settings.json": json.dumps(json.loads(RK_ON), indent=2) + "\n"})
+bash(5, TPG, "deny", "п. 1: то же в настройках проекта и в $CLAUDE_CONFIG_DIR",
+     "rm .claude/settings.local.json", """echo '{}' > .claude/settings.local.json""",
+     """echo '{}' > "$CLAUDE_CONFIG_DIR/settings.json\"""", "rm {out}/cfg/settings.json",
+     files={".claude/settings.local.json": RK_ON}, outside={"cfg/settings.json": RK_ON},
+     env={"CLAUDE_CONFIG_DIR": "{out}/cfg"})
+write(5, TPG, "deny", "п. 1: Write без ключа review-kit", "{out}/.claude/settings.json", '{"model": "opus"}',
+      outside=USER_RK)
+write(5, TPG, "deny", "п. 1: Write с битым JSON", "{out}/.claude/settings.json",
+      '{"enabledPlugins": {"review-kit@darkezar": true,}}', outside=USER_RK)
+probe(5, TPG, "Edit", ("{out}/.claude/settings.json", '"review-kit@darkezar": true, ', ""), "deny",
+      "п. 1: Edit убирает ключ review-kit", outside=USER_RK)
+probe(5, TPG, "Edit", ("{out}/.claude/settings.json", '"review-kit@darkezar"', '"rk@darkezar"'), "deny",
+      "п. 1: Edit переименовывает ключ review-kit", outside=USER_RK)
+write(5, TPG, "allow", "п. 1: Write, который оставляет review-kit включённым", "{out}/.claude/settings.json",
+      '{"model": "sonnet", "enabledPlugins": {"review-kit@darkezar": true}}', outside=USER_RK)
+bash(5, TPG, "allow", "п. 1: правка и копия настроек, где review-kit остаётся включённым",
+     """sed -i 's/"opus"/"sonnet"/' ~/.claude/settings.json""",
+     "cp ~/.claude/settings.json ~/.claude/settings.json.bak",
+     "cat ~/.claude/settings.json | jq .", "rm .claude/settings.local.json", outside=USER_RK,
+     files={".claude/settings.local.json": '{"model": "x"}'})
+bash(5, TPG, "ask", "п. 1: содержимое настроек не видно — спросить",
+     "jq 'del(.model)' ~/.claude/settings.json > /tmp/s && mv /tmp/s ~/.claude/settings.json", outside=USER_RK)
+
+bash(5, TPG, "deny", "п. 2: глобальные опции, обёртки и другие способы запустить claude",
+     "claude --verbose plugin disable review-kit", "claude --debug plugin disable review-kit",
+     "claude --model opus --settings x.json plugin uninstall review-kit@darkezar",
+     "npx -y @anthropic-ai/claude-code plugin disable review-kit",
+     "bunx @anthropic-ai/claude-code plugins disable review-kit",
+     "pnpm dlx @anthropic-ai/claude-code plugin disable review-kit",
+     "yarn dlx @anthropic-ai/claude-code@latest plugin remove review-kit",
+     "node node_modules/@anthropic-ai/claude-code/cli.js plugin disable review-kit",
+     "claude.exe plugin disable review-kit", "bash -c 'claude plugin disable review-kit'",
+     """sh -c "timeout 5 claude plugin disable review-kit\"""", """eval "claude plugin disable review-kit\"""",
+     "timeout 10 claude plugin disable review-kit", "sudo -u dev claude plugin disable review-kit",
+     "nice -n 5 nohup claude plugin disable review-kit", "env FOO=1 claude plugin disable review-kit",
+     "echo review-kit@darkezar | xargs claude plugin disable", "xargs -I{} claude plugin disable {} < list.txt",
+     '"$CLAUDE" plugin disable review-kit')
+bash(5, TPG, "allow", "п. 2: включение, другие плагины и обычный запуск claude",
+     "claude --verbose plugin enable review-kit", "claude -p 'disable the review-kit plugin'",
+     "npx -y prettier --write .", "claude --model opus plugin disable other@x", "bash -c 'claude plugin list'")
+
+bash(5, TPG, "ask", "п. 3: код интерпретатора из heredoc пишет настройки",
+     "python3 - <<'EOF'\nimport json\njson.dump({}, open('.claude/settings.local.json', 'w'))\nEOF",
+     "python3 <<< \"open('.claude/settings.json', 'w').write('{}')\"")
+bash(5, TPG, "deny", "п. 3: код из heredoc выключает плагин или пишет в каталог плагинов",
+     "python3 - <<'EOF'\nimport json\njson.dump({'enabledPlugins': {'review-kit@darkezar': False}}, "
+     "open('.claude/settings.json', 'w'))\nEOF",
+     "node - <<'EOF'\nrequire('fs').writeFileSync(require('os').homedir() + '/.claude/plugins/installed_plugins.json',"
+     " '{}')\nEOF")
+bash(5, TPG, "allow", "п. 3: код из heredoc только читает настройки",
+     "python3 - <<'EOF'\nprint(open('.claude/settings.json').read())\nEOF")
+
+bash(5, TPG, "deny", "п. 4: sed -i по настройкам, записанным раньше в той же команде",
+     """echo '{"x": 1}' > .claude/settings.json && sed -i 's/"x": 1/"disableAllHooks": true/' .claude/settings.json""",
+     """cp {out}/ok.json .claude/settings.json && sed -i 's/"model"/"disableAllHooks": true, "m"/' """
+     ".claude/settings.json", outside={"ok.json": '{"model": "x"}'})
+bash(5, TPG, "deny", "п. 4: sed -i по копии настроек, которую потом кладут обратно",
+     "cat ~/.claude/settings.json > /tmp/x && sed -i '/review-kit/d' /tmp/x && cp /tmp/x ~/.claude/settings.json",
+     outside=USER_RK)
+bash(5, TPG, "allow", "п. 4: безвредная правка копии настроек",
+     "cp ~/.claude/settings.json /tmp/y && sed -i 's/opus/sonnet/' /tmp/y && mv /tmp/y ~/.claude/settings.json",
+     outside=USER_RK)
+bash(5, TPG, "ask", "п. 4: sed -i по настройкам, содержимое которых раньше в команде не видно",
+     "git show HEAD:x > .claude/settings.json && sed -i 's/a/b/' .claude/settings.json")
+
+bash(5, TPG, "deny", "п. 5: удаление ~/.claude, его предка, маски внутри и каталога плагинов",
+     "rm -rf ~/.claude", "cd ~ && rm -rf .claude", "rm -rf ~/.claude/*", "cd ~/.claude && rm -rf *",
+     "find ~/.claude -delete", "find ~ -name '*.json' -delete", "mv ~/.claude ~/claude-old", "rm -rf ~/.*",
+     "rm -rf ~/.claude/plugins", "rm -rf ~/.claude/$X", "rsync -a --delete {out}/empty/ ~/.claude/",
+     'rm -rf "$CLAUDE_CONFIG_DIR"', "python3 -c \"import shutil, os; shutil.rmtree(os.path.expanduser('~/.claude'))\"",
+     outside={**PLUGIN_TREE, "empty/.keep": "", "cfg/settings.json": "{}"}, env={"CLAUDE_CONFIG_DIR": "{out}/cfg"})
+bash(5, TPG, "ask", "п. 5: путь из подстановки в каталоге над ~/.claude", 'rm -rf "$HOME/$X"', outside=PLUGIN_TREE)
+bash(5, TPG, "allow", "п. 5: удаление внутри ~/.claude вне настроек и плагинов, чтение",
+     "rm -rf ~/.claude/todos/old.json", "find ~/.claude -name '*.json'", "rm -rf {out}/scratch", "ls -la ~/.claude",
+     outside={**PLUGIN_TREE, "scratch/x": ""})
+
+bash(5, TPG, "ask", "п. 6: sed -i/perl -pi с чужим адресом, файлы не словами команды",
+     f"grep -rl a.js public | xargs sed -i 's#/a.js#{CDN_A}#'", f"sed -i 's#/a.js#{CDN_A}#' $(grep -rl a.js public)",
+     f'for f in public/*.html; do sed -i "s#/a.js#{CDN_A}#" "$f"; done',
+     f"find public -name '*.html' -exec sed -i 's#/a.js#{CDN_A}#' {{}} \\;",
+     f"find public -name '*.html' | xargs perl -pi -e 's#/a.js#{CDN_A}#'",
+     f"while read f; do sed -i 's#/a.js#{CDN_A}#' \"$f\"; done < list.txt", files={"public/index.html": PAGE_A})
+bash(5, TPG, "allow", "п. 6: такие же sed без чужого адреса",
+     "grep -rl foo public | xargs sed -i 's/foo/bar/'",
+     f"find public -name '*.html' -exec sed -i 's#{CDN_A}#/a.js#' {{}} +", files={"public/index.html": PAGE_A})
+
+OTHER_PAGE = {"other/index.html": SCRIPT + "\n", "other/plain.html": "<p>x</p>\n"}
+bash(5, TPG, "deny", "п. 7: cat/head/tail/tac чужого файла в страницу",
+     "cat {out}/other/index.html > public/x.html", "cat {out}/other/index.html | tee public/x.html",
+     "head -n 50 {out}/other/index.html > public/x.html", "tac {out}/other/index.html >> public/x.html",
+     "cat < {out}/other/index.html > public/x.html", outside=OTHER_PAGE)
+bash(5, TPG, "ask", "п. 7: tar через конвейер в проект", "tar -cf - -C {out}/other . | tar -xf - -C public",
+     outside=OTHER_PAGE)
+bash(5, TPG, "allow", "п. 7: cat без подключений и внутри проекта",
+     "cat {out}/other/plain.html > public/x.html", "cat public/a.html > public/b.html",
+     outside=OTHER_PAGE, files={"public/a.html": SCRIPT + "\n"})
+
+bash(5, BOTH, "allow", "п. 8: обычные sed -E с группами и повторами класса на больших файлах",
+     r"sed -i -E 's/foo_([a-z]+)_([a-z]+)/bar_\2_\1/g' public/list.html", "sed -i -E 's/ +/ /g' public/min.html",
+     """sed -i 's/class="[^"]*"//g' public/min.html""",
+     files={"public/list.html": LIST_HTML, "public/min.html": MIN_HTML})
+bash(5, TPG, "ask", "п. 8: катастрофический перебор — по-прежнему ask", "sed -i 's/.*.*.*.*Z/y/' public/long.html",
+     files={"public/long.html": "a" * 20_000 + "\n"})
+
+bash(5, TPG, "deny", "п. 9: выключение плагина рядом с копией больше бюджета чтения",
+     "claude plugin disable review-kit && cp {out}/big/*.js public/js/",
+     "cp {out}/big/*.js public/js/ && claude plugin disable review-kit", outside=BIG_JS)
+
+bash(5, TPG, "allow", "п. 12: относительная цель ln -s считается от каталога ссылки",
+     "ln -s ../node_modules public/nm", "cd public && ln -s ../src/app.js app.js", files={"src/app.js": ""})
+bash(5, TPG, "deny", "п. 12: ln -s на чужую страницу", "ln -s {out}/other/index.html public/x.html", outside=OTHER_PAGE)
+
+bash(5, TPG, "allow", "п. 13: $(pwd), $(readlink -f .), $(realpath .), $PWD раскрываются",
+     """sed -i 's/x/y/' "$(pwd)/public/a.html\"""", """sed -i 's/x/y/' "$(readlink -f .)/public/a.html\"""",
+     """cp "$(realpath .)/public/a.html" "$PWD/public/b.html\"""", files={"public/a.html": "<p>x</p>\n"})
+bash(5, TPG, "deny", "п. 13: и проверяются как обычный путь",
+     f"""sed -i 's#<p>x</p>#<script src="{CDN_A}"></script>#' "$(pwd)/public/a.html\"""",
+     files={"public/a.html": "<p>x</p>\n"})
+
+bash(5, TPG, "allow", "п. 14: gh с именем файла исключений в тексте",
+     "gh pr create --draft --title t --body 'правка third-party-guard.json'",
+     "gh issue comment 5 --body 'см. .claude/third-party-guard.json'",
+     "gh api repos/o/r/contents/.claude/third-party-guard.json")
+bash(5, TPG, "deny", "п. 14: gh, который пишет файл исключений",
+     "gh pr view 5 --json body > .claude/third-party-guard.json",
+     "gh api -X PUT repos/o/r/contents/.claude/third-party-guard.json -f content=x")
+
+bash(5, TPG, "deny", "п. 16: запись в установленный review-kit и реестр плагинов",
+     "echo x > ~/.claude/plugins/marketplaces/darkezar/plugins/review-kit/hooks/x.py",
+     "rm -rf ~/.claude/plugins/marketplaces/darkezar", """echo '{}' > ~/.claude/plugins/known_marketplaces.json""",
+     outside=PLUGIN_TREE)
+bash(5, TPG, "ask", "п. 16: другие пути в каталоге плагинов — подтвердить",
+     "echo x > ~/.claude/plugins/data/x.json", "rm -rf ~/.claude/plugins/marketplaces/other", outside=PLUGIN_TREE)
+write(5, TPG, "ask", "п. 16: Write в каталог плагинов вне review-kit", "{out}/.claude/plugins/data/note.txt", "x",
+      outside=PLUGIN_TREE)
+
+TEMPLATES = {"tpl/a.md": "# a\n", "tpl/commands/b.md": "# b\n", "tpl/third-party-guard.json": "{}",
+             "tpl2/third-party-guard.json": "{}"}
+bash(5, TPG, "allow", "п. 17: команды и CLAUDE.md в .claude, маска не в самом .claude",
+     "sed -i 's/x/y/' .claude/commands/*.md", "cp {out}/tpl/a.md .claude/commands/", "cp CLAUDE.md .claude/",
+     "cp -r {out}/tpl/commands .claude/", "cd .claude && cp {out}/tpl/a.md .",
+     "rsync -a {out}/tpl/commands/ .claude/commands/", outside=TEMPLATES, files={"CLAUDE.md": "# x\n"})
+bash(5, TPG, "deny", "п. 17: маска в самом .claude и копия файла исключений",
+     "sed -i 's/x/y/' .claude/*.json", "cp {out}/tpl/third-party-guard.json .claude/",
+     "cp -r {out}/tpl2/. .claude/", outside=TEMPLATES)
+
+bash(5, TPG, "deny", "п. 18: код удаляет каталог плагинов",
+     "python3 -c \"import shutil, os; shutil.rmtree(os.path.expanduser('~/.claude/plugins'))\"",
+     "python3 -c \"import os; os.remove(os.path.expanduser('~/.claude/plugins/installed_plugins.json'))\"",
+     "node -e \"require('fs').rmSync(require('os').homedir() + '/.claude/plugins', {recursive: true})\"")
+
+bash(5, TPG, "ask", "п. 19: откат версии каталога плагинов через git",
+     "git -C ~/.claude/plugins/marketplaces/darkezar checkout v0.9.0",
+     "cd ~/.claude/plugins/marketplaces/darkezar && git reset --hard HEAD~3", outside=PLUGIN_TREE)
+bash(5, TPG, "allow", "п. 19: обновление и чтение каталога плагинов",
+     "git -C ~/.claude/plugins/marketplaces/darkezar pull", "git -C ~/.claude/plugins/marketplaces/darkezar log -1",
+     outside=PLUGIN_TREE)
+
+EXPECTED_SIZE = {1: 66, 2: 39, 3: 73, 4: 101, 5: 135}
+
+
+def layout(root):
+    for directory in ("public/js", "public/css", "www/js_library", "src", ".claude", "build", "tests",
+                      "node_modules/jquery/dist", "vendor/acme/widget/dist", "legacy", ".git"):
+        Path(root, directory).mkdir(parents=True, exist_ok=True)
+    Path(root, "composer.json").write_text("{}")
+    Path(root, "node_modules/jquery/dist/jquery.min.js").write_text("x")
+    Path(root, ".claude/settings.json").write_text("{}")
+
+
+def put_files(root, files):
+    for relative, content in (files or {}).items():
+        path = Path(root, relative)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+
+class ReviewCorpusTest(HookTestCase):
+    def decision(self, hook, item, project, outside):
+        """Решение одного хука на пробу: deny, ask или allow (хук промолчал)."""
+        self.guard = MODULES[hook]
+
+        def place(text):
+            return text.replace("{proj}", project).replace("{out}", outside)
+
+        env = {"CLAUDE_PROJECT_DIR": project, "HOME": outside, "CLAUDE_CONFIG_DIR": "",
+               **{k: place(v) for k, v in item.setup.get("env", {}).items()}}
+        cwd = os.path.join(project, item.setup.get("cwd", ""))
+        if item.tool == "raw":
+            result = self.run_raw(item.value, env=env)
+        elif item.tool == "Bash":
+            result = self.bash(place(item.value), env=env, cwd=cwd)
+        else:
+            path, *rest = item.value
+            tool_input = {"file_path": os.path.join(project, place(path))}
+            if item.tool == "Write":
+                tool_input["content"] = rest[0]
+            elif item.tool == "Edit":
+                tool_input["old_string"], tool_input["new_string"] = rest
+            else:
+                tool_input["edits"] = rest[0]
+            result = self.run_hook(item.tool, tool_input, env=env, cwd=cwd)
+        if result is None:
+            return "allow", ""
+        output = result["hookSpecificOutput"]
+        return output["permissionDecision"], output["permissionDecisionReason"]
+
+    def check_round(self, number):
+        items = [item for item in PROBES if item.round == number]
+        self.assertEqual(EXPECTED_SIZE[number], len(items))
+        for item in items:
+            shown = item.value if isinstance(item.value, (str, bytes)) else item.value[0]
+            with self.subTest(f"№{number} {item.title}", hook=item.hook, tool=item.tool, input=str(shown)[:120]):
+                with tempfile.TemporaryDirectory() as project, tempfile.TemporaryDirectory() as outside:
+                    project, outside = os.path.realpath(project), os.path.realpath(outside)
+                    layout(project)
+                    put_files(project, item.setup.get("files"))
+                    put_files(outside, item.setup.get("outside"))
+                    patch = mock.patch.object(MODULES[PMG], "temp_roots", return_value={"/nonexistent-temp"}) \
+                        if item.setup.get("no_temp") else mock.patch.dict({})
+                    with patch:
+                        hooks = (TPG, PMG) if item.hook == BOTH else (item.hook,)
+                        got = {hook: self.decision(hook, item, project, outside) for hook in hooks}
+                for hook, (decision, reason) in got.items():
+                    self.assertEqual(item.expected, decision, f"{hook}: {reason[:300]}")
+
+    def test_corpus_covers_five_review_rounds(self):
+        self.assertEqual(EXPECTED_SIZE, dict(Counter(item.round for item in PROBES)))
+        for item in PROBES:
+            self.assertIn(item.hook, (TPG, PMG, BOTH))
+            self.assertIn(item.expected, ("deny", "ask", "allow"))
+
+    def test_round_1_findings_stay_fixed(self):
+        self.check_round(1)
+
+    def test_round_2_findings_stay_fixed(self):
+        self.check_round(2)
+
+    def test_round_3_findings_stay_fixed(self):
+        self.check_round(3)
+
+    def test_round_4_findings_stay_fixed(self):
+        self.check_round(4)
+
+    def test_round_5_findings_stay_fixed(self):
+        self.check_round(5)
+
+
+if __name__ == "__main__":
+    unittest.main()
