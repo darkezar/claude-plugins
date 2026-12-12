@@ -11,20 +11,25 @@ Bash проверяется, когда команда пишет в файл в
 
 Исключения проекта — `.claude/third-party-guard.json`:
   {"allow_hosts": ["pay.example.com"], "ignore_paths": ["legacy/selenium/**"]}
-Файл ищется вверх от правимого файла (для Bash — от рабочего каталога), иначе берётся
-корень git, CLAUDE_PROJECT_DIR или рабочий каталог. Исключения вносит человек, а не агент:
-правку этого файла хук отдаёт на подтверждение.
+Корень проекта и файл ищутся одним проходом вверх от правимого файла (для Bash — от каждого
+файла, в который пишет команда): первый каталог, где есть этот файл или .git, и есть корень.
+Конфиг выше корня git не действует; если не нашлось ни того ни другого, корень —
+CLAUDE_PROJECT_DIR или рабочий каталог. Исключения вносит человек, а не агент: правку этого
+файла (Write, Edit, MultiEdit и любую Bash-команду с его именем, кроме чтения) хук отклоняет.
 
 Модуль общий с package_manager_guard: корень проекта, конфиг, чтение файлов, каркас хука.
-Если проверка упала, хук не пропускает действие молча, а просит человека проверить его.
+Если проверка упала или вход не разобрался, хук не пропускает действие молча, а просит
+человека проверить его.
 
 Переменные окружения:
   THIRD_PARTY_GUARD=off   выключить проверку
 """
+import bisect
 import fnmatch
 import json
 import os
 import re
+import shlex
 import sys
 
 HOOK_NAME = 'third_party_guard'
@@ -44,61 +49,82 @@ IGNORED_PATHS = (
     '*/tests/*', '*/test/*', '*/__tests__/*', '*.test.*', '*.spec.*',
 )
 
-_URL = r'''\{?\s*["'`]?((?:https?:)?//[^\s"'`)>}]+)'''
+# Все повторы ограничены: на искусственном вводе (тысячи «import» или «<link» без конца)
+# неограниченные повторы дают квадратичный перебор, и хук не укладывается в таймаут.
+_WS = r'\s{0,40}'
+_URL = r'''\{?''' + _WS + r'''["'`]?((?:https?:)?//[^\s"'`)>}]+)'''
 _QUOTED_URL = r'''["'`]((?:https?:)?//[^"'`\s]+)'''
+# Внутри тега нет «<»: так поиск атрибута не уходит дальше следующего тега.
+_TAG_BODY = r'[^<>]{0,4000}'
 # <link>, который ничего не загружает: ссылка на страницу, а не ресурс.
 NAVIGATION_RELS = {'canonical', 'alternate', 'author', 'license', 'me', 'next', 'prev', 'search',
                    'help', 'bookmark', 'external', 'nofollow', 'noopener', 'noreferrer', 'tag'}
-LINK_TAG = re.compile(r'<link\b[^>]*>', re.I)
+LINK_TAG = re.compile(r'<link\b' + _TAG_BODY + '>', re.I)
 LINK_HREF = re.compile(r'\shref=' + _URL, re.I)
-LINK_REL = re.compile(r'''\srel=\{?\s*["'`]?([^"'`}>]+)''', re.I)
-IMPORT_MAP = re.compile(r'''<script\b[^>]*\stype=["']?importmap\b[^>]*>([\s\S]*?)(?:</script|$)''', re.I)
+LINK_REL = re.compile(r'''\srel=\{?\s{0,40}["'`]?([^"'`}>]+)''', re.I)
+# Тело import map — до следующего «<» (JSON внутри его не содержит) и не длиннее 50 000 знаков.
+IMPORT_MAP = re.compile(
+    r'''<script\b[^<>]{0,4000}?\stype=["']?importmap\b''' + _TAG_BODY + r'''>([^<]{0,50000})''', re.I)
 ANY_URL = re.compile(r'''(?:https?:)?//[^\s"'`)>}]+''')
 PATTERNS = [
     ('Google Fonts', re.compile(r'((?:https?:)?//fonts\.(?:googleapis|gstatic)\.com[^\s"\'`)>]*)', re.I)),
-    ('@import стилей', re.compile(r'@import\s+(?:url\(\s*)?' + _URL, re.I)),
-    ('<script>', re.compile(r'<script\b[^>]*\ssrc=' + _URL, re.I)),
-    ('атрибут src', re.compile(r'^\s*src=' + _URL, re.I | re.M)),
+    ('@import стилей', re.compile(r'@import\s{1,40}(?:url\(' + _WS + ')?' + _URL, re.I)),
+    ('<script>', re.compile(r'<script\b' + _TAG_BODY + r'\ssrc=' + _URL, re.I)),
+    ('атрибут src', re.compile(r'^[ \t]*src=' + _URL, re.I | re.M)),
     ('картинка, фрейм или медиа', re.compile(
-        r'<(?:img|iframe|video|audio|source|embed|object|track)\b[^>]*\s(?:src|data|poster|srcset)=' + _URL,
-        re.I)),
+        r'<(?:img|iframe|video|audio|source|embed|object|track)\b' + _TAG_BODY
+        + r'\s(?:src|data|poster|srcset)=' + _URL, re.I)),
     # Без re.I: url() в стилях пишут строчными, а new URL() в коде — не загрузка ресурса.
-    ('url() в стилях', re.compile(r'(?:^|[^A-Za-z0-9_$.])url\(\s*' + _URL, re.M)),
-    ('registerCssFile/registerJsFile', re.compile(r'register(?:Css|Js)File\(\s*' + _URL, re.I)),
+    ('url() в стилях', re.compile(r'(?:^|[^A-Za-z0-9_$.])url\(' + _WS + _URL, re.M)),
+    ('registerCssFile/registerJsFile', re.compile(r'register(?:Css|Js)File\(' + _WS + _URL, re.I)),
     ('адрес стиля или скрипта в массиве ассетов', re.compile(
-        r'''^\s*["']((?:https?:)?//[^"']+\.(?:css|js)(?:\?[^"']*)?)["']\s*,?\s*$''', re.I | re.M)),
-    ('src из кода', re.compile(r'\.src\s*=\s*' + _URL, re.I)),
+        r'''^[ \t]*["']((?:https?:)?//[^"'\n]+\.(?:css|js)(?:\?[^"'\n]*)?)["'][ \t]*,?[ \t]*$''', re.I | re.M)),
+    ('src из кода', re.compile(r'\.src' + _WS + '=' + _WS + _URL, re.I)),
+    # Только src (и data у <object>): href из кода — обычно ссылка, стили ловятся через <link>.
     ('setAttribute() с чужим адресом', re.compile(
-        r'''setAttribute\(\s*["'`](?:src|href)["'`]\s*,\s*''' + _QUOTED_URL, re.I)),
+        r'''setAttribute\(''' + _WS + r'''["'`](?:src|data)["'`]''' + _WS + ',' + _WS + _QUOTED_URL, re.I)),
     # import(/* webpackIgnore: true */ 'https://…') — комментарии перед адресом пропускаем.
-    ('import() с чужого адреса', re.compile(r'import\(\s*(?:/\*[\s\S]*?\*/\s*)*' + _URL, re.I)),
+    ('import() с чужого адреса', re.compile(
+        r'import\(' + _WS + r'(?:/\*[\s\S]{0,500}?\*/' + _WS + '){0,3}' + _URL, re.I)),
     # Статический ES-модуль: import … from 'https://…', import 'https://…', export … from 'https://…'.
     # Между ключевым словом и from — имена и скобки: без кавычек, точки с запятой и «/», чтобы
     # не перескочить через комментарий; перенос строк можно.
     ('ES-импорт с чужого адреса', re.compile(
-        r'''(?:^|[^\w$.])(?:import|export)\b(?:[^;"'`/]*?\bfrom)?\s*''' + _QUOTED_URL, re.M)),
+        r'''(?:^|[^\w$.])(?:import|export)\b(?:[^;"'`/]{0,300}?\bfrom)?''' + _WS + _QUOTED_URL, re.M)),
     # Service worker: importScripts('/local.js', 'https://…') — чужим может быть любой аргумент.
-    ('importScripts()', re.compile(r'''importScripts\([^)]*?''' + _QUOTED_URL)),
-    ('new Image()/new Audio()', re.compile(r'new\s+(?:Image|Audio)\(\s*' + _URL, re.I)),
+    ('importScripts()', re.compile(r'''importScripts\([^)]{0,500}?''' + _QUOTED_URL)),
+    ('new Image()/new Audio()', re.compile(r'new\s{1,40}(?:Image|Audio)\(' + _WS + _URL, re.I)),
 ]
 
-_WEB_FILE = r'\S+(?:' + '|'.join(re.escape(e) for e in WEB_EXTENSIONS) + r')\b'
-BASH_WRITES = re.compile(
-    r'(?:^|[^0-9&>])>>?\s*["\']?' + _WEB_FILE
-    + r'|\btee\b(?:\s+-\S+)*\s+["\']?' + _WEB_FILE
-    + r'|\b(?:sed|perl)\b[^|;&]*\s-\S*i\S*\b[^|;&]*' + _WEB_FILE
-    + r'|\b(?:python3?|node|php|ruby|perl)\b[^|;&]*<<[\s\S]*' + _WEB_FILE,
-    re.I)
+# Запись Bash в файл вёрстки, стилей или скриптов: >, tee, sed/perl -i, heredoc в интерпретатор.
+_PATH = r'''[^\s"'`<>|;&()]{1,1000}'''
+BASH_REDIRECT = re.compile(r'''(?:^|[^0-9&>])>>?[ \t]*["']?(''' + _PATH + ')')
+BASH_WORD = re.compile(_PATH)
+BASH_SEGMENT = re.compile(r'[^|;&]+')
+INPLACE_EDITOR = re.compile(r'\b(?:sed|perl)\b')
+INPLACE_FLAG = re.compile(r'(?:^|\s)(?:-[^\s-]{0,20}i|--in-place)')
+INTERPRETER_HEREDOC = re.compile(r'\b(?:python3?|node|php|ruby|perl)\b[^|;&<]{0,2000}<<')
 
-# Запись в файл исключений из Bash: >, >>, tee, sed/perl -i, cp/mv/install/rsync в него или в .claude/.
-_CONFIG_FILE = r'''["']?(?:[^\s"'<>|;&]*/)?\.claude/third-party-guard\.json["']?'''
-_END = r'''(?=\s*(?:$|[|;&)\n]))'''
-CONFIG_WRITES = re.compile(
-    r'(?:>>?|>\|)\s*' + _CONFIG_FILE + _END
-    + r'|\btee\b[^|;&\n]*\s' + _CONFIG_FILE + _END
-    + r'|\b(?:sed|perl)\b[^|;&\n]*\s-\w*i[^|;&\n]*\s' + _CONFIG_FILE + _END
-    + r'''|\b(?:cp|mv|install|rsync|ln)\b[^|;&\n]*\s(?:''' + _CONFIG_FILE
-    + r'''|["']?(?:[^\s"'<>|;&]*/)?\.claude/?["']?)''' + _END)
+# Файл исключений в Bash: чтение — только этими командами и без записи в файл.
+CONFIG_NAME = 'third-party-guard.json'
+READERS = {'cat', 'less', 'head', 'tail', 'jq', 'grep', 'rg', 'wc', 'ls', 'stat', 'file', 'diff'}
+GIT_READERS = {'diff', 'log', 'show', 'blame', 'status'}
+# Опции читающих команд, которые пишут в файл или запускают команду.
+READER_WRITE_OPTIONS = {
+    'less': ('-o', '-O', '--log-file', '--LOG-FILE', '+'), 'rg': ('--pre',), 'file': ('-C', '--compile'),
+    'git': ('--output',),
+}
+NEUTRAL_COMMANDS = READERS | {'cd', 'pushd', 'popd', 'pwd', 'echo', 'printf', 'true', 'test', '['}
+ASSIGNMENT = re.compile(r'^[A-Za-z_]\w*=')
+COPIERS = {'mv', 'cp', 'rsync', 'ln', 'install'}
+GIT_RESTORERS = {'checkout', 'restore', 'apply', 'stash', 'reset'}
+SHELL_PUNCTUATION = '();<>|&\n'
+SHELL_OPERATORS = sorted({';', '&&', '||', '|', '&', '|&', ';;', '(', ')', '\n', '>', '>>', '>|', '&>', '&>>',
+                          '<>', '>&', '<', '<<', '<<<', '<&'}, key=len, reverse=True)
+COMMAND_SEPARATORS = {';', '&&', '||', '|', '&', '|&', ';;', '(', ')', '\n'}
+FILE_REDIRECTS = {'>', '>>', '>|', '&>', '&>>', '<>', '>&'}
+WRAPPER_WORDS = {'sudo', 'doas', 'command', 'builtin', 'nohup', 'exec', 'time', 'env', 'nice', 'stdbuf',
+                 'do', 'then', 'else', 'elif', '!', '{', 'if', 'while', 'until'}
 
 
 # ---------- общее для обоих хуков ----------
@@ -118,19 +144,19 @@ def read_text(path, limit=MAX_READ):
 def project_root(start, cwd):
     """Корень конфига и «своих» манифестов.
 
-    Ближайший вверх от start каталог с .claude/third-party-guard.json, иначе ближайший корень
-    git, иначе CLAUDE_PROJECT_DIR, иначе cwd.
+    Один проход вверх от start: первый каталог, где есть .claude/third-party-guard.json или .git.
+    Конфиг выше корня git не действует: ~/.claude или каталог над репозиториями не открывают
+    исключений репозиторию без своего файла. Ни того ни другого — CLAUDE_PROJECT_DIR, иначе cwd.
     """
-    origin = os.path.realpath(start or cwd)
-    for marker, exists in ((CONFIG_PATH, os.path.isfile), ('.git', os.path.exists)):
-        directory = origin
-        while True:
-            if exists(os.path.join(directory, marker)):
-                return directory
-            parent = os.path.dirname(directory)
-            if parent == directory:
-                break
-            directory = parent
+    directory = os.path.realpath(start or cwd)
+    while True:
+        if os.path.isfile(os.path.join(directory, CONFIG_PATH)) \
+                or os.path.exists(os.path.join(directory, '.git')):
+            return directory
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            break
+        directory = parent
     return os.path.realpath(os.environ.get('CLAUDE_PROJECT_DIR') or cwd)
 
 
@@ -179,36 +205,60 @@ def is_disabled(*switches):
 
 
 def emit(decision, reason):
-    print(json.dumps({'hookSpecificOutput': {
-        'hookEventName': 'PreToolUse',
-        'permissionDecision': decision,
-        'permissionDecisionReason': reason,
-    }}, ensure_ascii=False))
+    """Решение в stdout. Только ASCII (\\uXXXX): вывод не падает на stdout не в UTF-8.
+
+    Если записать не удалось, код выхода 2: Claude Code блокирует действие, а не пропускает его.
+    """
+    try:
+        sys.stdout.write(json.dumps({'hookSpecificOutput': {
+            'hookEventName': 'PreToolUse',
+            'permissionDecision': decision,
+            'permissionDecisionReason': reason,
+        }}, ensure_ascii=True) + '\n')
+        sys.stdout.flush()
+    except Exception as error:  # noqa: BLE001
+        try:
+            sys.stderr.write(f'hook output failed ({type(error).__name__}); check the action manually\n')
+        finally:
+            sys.exit(2)
 
 
 def failure_reason(hook_name, error):
     return f'хук {hook_name} упал: {type(error).__name__}; проверь действие вручную'
 
 
+def input_failure_reason(hook_name, error):
+    return f'хук {hook_name} не смог разобрать вход: {type(error).__name__}; проверь действие вручную'
+
+
+def read_payload():
+    """JSON-объект из stdin: байты в UTF-8 строго, иначе исключение."""
+    payload = json.loads(sys.stdin.buffer.read().decode('utf-8'))
+    if not isinstance(payload, dict):
+        raise TypeError('вход не объект JSON')
+    return payload
+
+
 def run_hook(hook_name, decide, switches):
     """Каркас PreToolUse: decide(tool_name, tool_input, cwd) -> (решение, причина) или None.
 
-    Ошибка проверки не пропускает действие молча: решение ask с причиной, код выхода 0.
+    Битый вход или ошибка проверки не пропускают действие молча: решение ask с причиной.
     """
     if is_disabled(*switches):
         return
     try:
-        payload = json.load(sys.stdin)
-    except ValueError:
-        return
-    try:
-        tool_input = payload.get('tool_input') or {}
-        if not isinstance(tool_input, dict):
-            raise TypeError('tool_input не объект')
-        result = decide(text_of(payload.get('tool_name')), tool_input,
-                        text_of(payload.get('cwd')) or os.getcwd())
-    except Exception as error:  # noqa: BLE001 — любая ошибка проверки уходит человеку
-        result = ('ask', failure_reason(hook_name, error))
+        payload = read_payload()
+    except Exception as error:  # noqa: BLE001 — не-UTF-8, битый JSON, не объект
+        result = ('ask', input_failure_reason(hook_name, error))
+    else:
+        try:
+            tool_input = payload.get('tool_input') or {}
+            if not isinstance(tool_input, dict):
+                raise TypeError('tool_input не объект')
+            result = decide(text_of(payload.get('tool_name')), tool_input,
+                            text_of(payload.get('cwd')) or os.getcwd())
+        except Exception as error:  # noqa: BLE001 — любая ошибка проверки уходит человеку
+            result = ('ask', failure_reason(hook_name, error))
     if result:
         emit(*result)
 
@@ -222,11 +272,14 @@ def host_of(url):
 def findings(text, allow_hosts=()):
     """Подключения со сторонних серверов в тексте: (что найдено, строка)."""
     lines = text.split('\n')
+    starts = [0]
+    for line in lines[:-1]:
+        starts.append(starts[-1] + len(line) + 1)
     found = []
 
     def add(kind, url, position):
         if host_of(url) not in allow_hosts:
-            found.append((kind, lines[text[:position].count('\n')].strip()))
+            found.append((kind, lines[bisect.bisect_right(starts, position) - 1].strip()))
 
     for kind, pattern in PATTERNS:
         for match in pattern.finditer(text):
@@ -253,16 +306,157 @@ def introduced(old, new, allow_hosts=()):
     return result
 
 
+# ---------- разбор Bash ----------
+
+def is_web_file(word):
+    return word.lower().endswith(WEB_EXTENSIONS)
+
+
+def bash_web_targets(command):
+    """Файлы вёрстки, стилей и скриптов, в которые пишет команда; пустой список — не пишет."""
+    targets = [m.group(1) for m in BASH_REDIRECT.finditer(command) if is_web_file(m.group(1))]
+    for segment in BASH_SEGMENT.finditer(command):
+        text = segment.group(0)
+        words = text.split()
+        tee = next((i for i, w in enumerate(words) if os.path.basename(w) == 'tee'), None)
+        if tee is not None:
+            targets += [w.strip('"\'') for w in words[tee + 1:]
+                        if not w.startswith('-') and is_web_file(w.strip('"\''))]
+        if INPLACE_EDITOR.search(text) and INPLACE_FLAG.search(text):
+            targets += [w for w in BASH_WORD.findall(text) if is_web_file(w)]
+    heredoc = INTERPRETER_HEREDOC.search(command)
+    if heredoc:
+        targets += [w for w in BASH_WORD.findall(command, heredoc.end()) if is_web_file(w)]
+    return targets
+
+
+def shell_words(command):
+    """Слова и операторы оболочки; кавычки сняты. Незакрытая кавычка — грубое деление."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=SHELL_PUNCTUATION)
+    lexer.whitespace = ' \t\r'
+    lexer.whitespace_split = True
+    lexer.commenters = ''
+    try:
+        raw = list(lexer)
+    except ValueError:
+        raw = re.findall(r'[();<>|&\n]+|[^\s();<>|&]+', command)
+    result = []
+    for token in raw:
+        if token and set(token) <= set(SHELL_PUNCTUATION):
+            while token:
+                operator = next((o for o in SHELL_OPERATORS if token.startswith(o)), token[0])
+                result.append(operator)
+                token = token[len(operator):]
+        else:
+            result.append(token)
+    return result
+
+
+def simple_commands(command):
+    """Простые команды: (слова без перенаправлений, пишет ли перенаправление в файл)."""
+    commands, words, writes = [], [], False
+    tokens = shell_words(command)
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        following = tokens[i + 1] if i + 1 < len(tokens) else ''
+        if token in COMMAND_SEPARATORS:
+            if words or writes:
+                commands.append((words, writes))
+            words, writes = [], False
+        elif token in FILE_REDIRECTS:
+            if not (token == '>&' and (following.isdigit() or following == '-')) and following != '/dev/null':
+                writes = True
+            i += 1
+        elif token in ('<', '<<', '<<<', '<&'):
+            i += 1
+        else:
+            words.append(token)
+        i += 1
+    if words or writes:
+        commands.append((words, writes))
+    return commands
+
+
+def command_name(words):
+    """Настоящая команда без присваиваний, обёрток (sudo, env…) и слов оболочки (if, do…)."""
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if ASSIGNMENT.match(word) or os.path.basename(word) in WRAPPER_WORDS \
+                or (index and word.startswith('-')):
+            index += 1
+            continue
+        return os.path.basename(word), words[index + 1:]
+    return '', []
+
+
+def reads_only(words):
+    """Команда только читает: из списка читающих и без опций, которые пишут или запускают код.
+
+    Обёртки и присваивания перед командой (sudo, env, LESSOPEN=…) чтением не считаются.
+    """
+    name, args = command_name(words)
+    if not words or os.path.basename(words[0]) != name:
+        return False
+    if name == 'git':
+        while args and args[0] in ('--no-pager', '-C'):
+            args = args[2:] if args[0] == '-C' else args[1:]
+        if not args or args[0] not in GIT_READERS:
+            return False
+    elif name not in READERS:
+        return False
+    if name == 'less' and any(a[:1] == '-' and a[:2] != '--' and ('o' in a or 'O' in a) for a in args):
+        return False  # less -o/-O файл: журнал в файл
+    return not any(a.startswith(READER_WRITE_OPTIONS.get(name, ())) for a in args)
+
+
+def is_claude_dir(word):
+    """Каталог .claude (в любом регистре) сам по себе: .claude, ./.claude/, x/.claude."""
+    return os.path.basename(word.rstrip('/')).lower() == '.claude'
+
+
+def inside_claude_dir(word):
+    return '.claude' in [part.lower() for part in word.split('/')]
+
+
+def writes_config_from_bash(command):
+    """Bash-команда, которая может изменить файл исключений или подменить каталог .claude."""
+    lowered = command.lower()
+    if CONFIG_NAME not in lowered and '.claude' not in lowered:
+        return False
+    commands = simple_commands(command)
+    if CONFIG_NAME in lowered and not all(reads_only(w) and not writes for w, writes in commands):
+        return True
+    in_claude = False
+    for words, writes in commands:
+        name, args = command_name(words)
+        operands = [a for a in args if not a.startswith('-')]
+        if name in COPIERS and operands and (
+                any(is_claude_dir(a) for a in operands)
+                or (inside_claude_dir(operands[-1]) and any(c in operands[-1] for c in '*?[$`'))):
+            return True  # mv .claude x, cp -r x/.claude ., cp x .claude/$(…)
+        if name == 'git' and operands and operands[0] in GIT_RESTORERS \
+                and any(inside_claude_dir(a) for a in operands[1:]):
+            return True
+        if in_claude and (writes or name not in NEUTRAL_COMMANDS):
+            return True  # cd .claude && … > файл: имя файла в команде может и не встретиться
+        if name in ('cd', 'pushd') and any(is_claude_dir(a) for a in operands):
+            in_claude = True
+    return False
+
+
+# ---------- решение ----------
+
 def is_config_file(path):
-    return any(os.path.basename(p) == 'third-party-guard.json' and os.path.basename(os.path.dirname(p)) == '.claude'
+    return any(os.path.basename(p).lower() == CONFIG_NAME and os.path.basename(os.path.dirname(p)).lower() == '.claude'
                for p in (path, os.path.realpath(path)))
 
 
 def writes_config(tool_name, tool_input, cwd):
-    """Правка файла исключений: его вносит человек, агент только спрашивает."""
+    """Правка файла исключений: его вносит человек, а не агент."""
     if tool_name == 'Bash':
-        command = text_of(tool_input.get('command'))
-        return 'third-party-guard.json' in command and bool(CONFIG_WRITES.search(command))
+        return writes_config_from_bash(text_of(tool_input.get('command')))
     path = file_path_of(tool_input, cwd)
     return tool_name in ('Write', 'Edit', 'MultiEdit') and bool(path) and is_config_file(path)
 
@@ -278,14 +472,28 @@ def is_checked_file(path, root, ignore_paths):
     return not any(fnmatch.fnmatch(relative, p) or fnmatch.fnmatch(path, p) for p in ignore_paths)
 
 
+def allowed_hosts(root):
+    return {h.lower() for h in config_list(read_config(root), 'allow_hosts')}
+
+
+def bash_allowed_hosts(targets, cwd):
+    """Хосты, разрешённые для всех целей записи: конфиг ищется от каждой цели, как для Write."""
+    hosts = None
+    for target in targets:
+        path = os.path.abspath(os.path.join(cwd, os.path.expanduser(target)))
+        root_hosts = allowed_hosts(project_root(os.path.dirname(path), cwd))
+        hosts = root_hosts if hosts is None else hosts & root_hosts
+    return hosts or set()
+
+
 def check(tool_name, tool_input, cwd):
     """Находки, которые принесёт вызов инструмента; пустой список — пропустить."""
     if tool_name == 'Bash':
         command = text_of(tool_input.get('command'))
-        if not BASH_WRITES.search(command):
+        targets = bash_web_targets(command)
+        if not targets:
             return []
-        config = read_config(project_root(cwd, cwd))
-        return findings(command, set(h.lower() for h in config_list(config, 'allow_hosts')))
+        return findings(command, bash_allowed_hosts(targets, cwd))
     if tool_name not in ('Write', 'Edit', 'MultiEdit'):
         return []
     path = file_path_of(tool_input, cwd)

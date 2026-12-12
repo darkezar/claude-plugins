@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -484,8 +485,136 @@ class PackageManagerGuardTest(HookTestCase):
         self.assertDenied(self.write("src/App.vue", "<script>\n" + MINIFIED_JS + "\n</script>\n"))
 
     def test_config_file_edit_is_left_to_third_party_guard(self):
-        # Вопрос человеку задаёт third_party_guard; второй хук молчит, чтобы не спрашивать дважды.
+        # Отклоняет third_party_guard; второй хук молчит, чтобы не отказывать дважды.
         self.assertIsNone(self.write(".claude/third-party-guard.json", '{"allow_vendored_paths": ["**"]}'))
+
+    # Регрессии полного ревью PR #8, круг 2
+
+    def no_temp(self):
+        """Временные каталоги — не /tmp: в тестах и проект, и «соседи» лежат в /tmp."""
+        return mock.patch.object(guard, "temp_roots", return_value={"/nonexistent-temp"})
+
+    def test_file_downloaded_in_same_command_cannot_be_copied_into_project(self):
+        home = self.outside.name
+        with self.no_temp():
+            for command in (
+                f"curl -o ~/jq.js {JQUERY} && cp ~/jq.js public/js/",
+                f"curl -o public/js/jq.part {JQUERY} && mv public/js/jq.part public/js/jq.js",
+                f"curl -o .cache/jq {JQUERY} && cp .cache/jq public/js/jq.js",
+                f"wget -O ~/jq.js {JQUERY}; cat ~/jq.js > public/js/jquery.js",
+                f"curl -o ~/a.js {JQUERY} && cp ~/a.js ~/b.js && install -m 644 ~/b.js public/js/b.js",
+                "curl -Lo ~/lib.tgz https://example.com/lib.tgz && tar xzf ~/lib.tgz -C ~/lib && mv ~/lib/dist public/lib",
+                "curl -Lo ~/lib.zip https://example.com/lib.zip && unzip ~/lib.zip -d ~/lib && cp ~/lib/*.css public/css/",
+            ):
+                with self.subTest(command=command):
+                    decision = self.bash(command, env={"HOME": home})
+                    self.assertDenied(decision)
+            for command in (
+                f"curl -o ~/notes.txt https://example.com/notes.txt && cp ~/notes.txt docs/",
+                f"curl -o ~/jq.js {JQUERY} && sha256sum ~/jq.js",
+                f"cp ~/jq.js public/js/jq.js",
+            ):
+                with self.subTest(command=command):
+                    self.assertIsNone(self.bash(command, env={"HOME": home}))
+
+    def test_unresolvable_cd_makes_relative_targets_unknown(self):
+        for command in (
+            f'cd "$(mktemp -d)" && curl -LO {JQUERY}',
+            f"cd `mktemp -d` && curl -o jq.js {JQUERY}",
+            f'cd "$PMG_TEST_UNSET_DIR" && curl -LO {JQUERY}',
+            f"cd - && curl -LO {JQUERY}",
+            f'pushd "$PMG_TEST_UNSET_DIR" && curl -LO {JQUERY} && popd',
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+        for command in (
+            f'cd "$(mktemp -d)" && curl -o {self.cwd}/public/js/jq.js {JQUERY}',
+            f'cd "$PMG_TEST_UNSET_DIR" && cd {self.cwd} && curl -LO {JQUERY}',
+            f"cd {self.outside.name} && cd - && curl -LO {JQUERY}",
+            f'pushd "$PMG_TEST_UNSET_DIR" && popd && curl -LO {JQUERY}',
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+
+    def test_config_above_git_root_does_not_apply(self):
+        self.put(".claude/third-party-guard.json", json.dumps({"allow_vendored_paths": ["**"]}))
+        Path(self.cwd, "crm/.git").mkdir(parents=True)
+        self.assertDenied(self.write("crm/public/js/jquery.min.js", MINIFIED_JS))
+        self.assertDenied(self.bash(f"curl -o public/js/jquery.js {JQUERY}", cwd=os.path.join(self.cwd, "crm")))
+
+    def test_home_config_does_not_turn_downloads_into_project(self):
+        home = self.outside.name
+        Path(home, ".claude").mkdir()
+        Path(home, ".claude/third-party-guard.json").write_text("{}")
+        repo = Path(home, "proj")
+        (repo / ".git").mkdir(parents=True)
+        with self.no_temp():
+            decision = self.bash("cp ~/Downloads/chart.min.js public/js/", cwd=str(repo),
+                                 env={"HOME": home, "CLAUDE_PROJECT_DIR": str(repo)})
+        self.assertDenied(decision)
+
+    def test_bash_config_and_root_are_looked_up_from_each_target(self):
+        crm = Path(self.cwd, "crm")
+        (crm / ".git").mkdir(parents=True)
+        self.put("crm/.claude/third-party-guard.json", json.dumps({"allow_vendored_paths": ["www/js_library/**"]}))
+        for command in (f"curl -o crm/www/js_library/jquery.js {JQUERY}",
+                        f"cd crm && curl -o www/js_library/jquery.js {JQUERY}",
+                        f"cd crm/www && cp ../node_modules/jquery/dist/jquery.js js_library/"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+        self.assertDenied(self.bash(f"curl -o crm/public/js/jquery.js {JQUERY}"))
+
+    def test_target_in_other_repository_is_checked_with_its_root(self):
+        other = Path(self.outside.name, "other")
+        (other / ".git").mkdir(parents=True)
+        Path(self.cwd, ".git").mkdir()
+        with self.no_temp():
+            for command in (f"curl -o {other}/public/js/jq.js {JQUERY}",
+                            f"cd {other} && cp node_modules/jquery/dist/jquery.js public/js/"):
+                with self.subTest(command=command):
+                    self.assertDenied(self.bash(command))
+
+    def test_copying_whole_package_directory_is_not_a_vendored_copy(self):
+        self.put("composer.json", "{}")
+        for command in ("cp -r node_modules dist/", "cp -r vendor build/app/", "cp -a node_modules node_modules.bak",
+                        "rsync -a node_modules/ build/node_modules/", "cp -r frontend/node_modules release/"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+        self.assertDenied(self.bash("cp -r node_modules/jquery public/jquery"))
+
+    def test_copy_of_wasm_and_component_sources_from_packages_is_denied(self):
+        for name in ("pkg/dist/lib.wasm", "pkg/src/index.ts", "pkg/src/Button.tsx", "pkg/src/Card.jsx",
+                     "pkg/src/Modal.vue", "pkg/styles/theme.less", "pkg/styles/theme.sass"):
+            with self.subTest(file=name):
+                self.assertDenied(self.bash(f"cp node_modules/{name} src/vendor/"))
+
+    def test_unreadable_input_asks_instead_of_passing(self):
+        for data in (b"{not json", b"[1, 2]", b"\xff\xfe{}"):
+            with self.subTest(data=data):
+                decision = self.run_raw(data)
+                self.assertAsks(decision)
+                self.assertIn("не смог разобрать вход", self.reason(decision))
+
+    def test_registered_command_survives_non_utf8_stdout(self):
+        command = next(c for c in hook_commands() if "package_manager_guard" in c)
+        payload = {"tool_name": "Bash", "tool_input": {"command": f"curl -o public/js/jquery.js {JQUERY}"},
+                   "cwd": self.cwd}
+        decision = self.run_command(command, payload, env={"PYTHONIOENCODING": "cp1252"})
+        self.assertDenied(decision)
+        self.assertIn("node_modules", self.reason(decision))
+        self.assertAsks(self.run_command(command, None, raw=b"\xff\xfe not json"))
+
+    def test_crafted_heredocs_and_lines_are_checked_within_hook_timeout(self):
+        size = 300_000
+        for command in ("cat <<A\n" * (size // 8), "".join(f"cat <<a{i}\n" for i in range(size // 12)),
+                        "cat > x.js <<'EOF'\n" + "x\n" * (size // 2) + "EOF\n"):
+            with self.subTest(command=command[:20]):
+                started = time.monotonic()
+                self.bash(command)
+                self.assertLess(time.monotonic() - started, 3)
+        started = time.monotonic()
+        self.write("public/css/site.css", "a{b:url(" * (size // 8))
+        self.assertLess(time.monotonic() - started, 3)
 
     # Регистрация и запуск настоящей командой
 

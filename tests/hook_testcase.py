@@ -53,20 +53,29 @@ class HookTestCase(unittest.TestCase):
 
     def run_hook(self, tool_name, tool_input, env=None, cwd=None):
         payload = json.dumps({"tool_name": tool_name, "tool_input": tool_input, "cwd": cwd or self.cwd})
+        return self.run_raw(payload.encode(), env=env)
+
+    def run_raw(self, data, env=None):
+        """main() на сырых байтах stdin, как их отдаёт Claude Code."""
         out = io.StringIO()
         with mock.patch.dict(os.environ, self.environment(env), clear=False), \
-                mock.patch("sys.stdin", io.StringIO(payload)), redirect_stdout(out):
+                mock.patch("sys.stdin", io.TextIOWrapper(io.BytesIO(data), encoding="utf-8")), redirect_stdout(out):
             self.guard.main()
         return json.loads(out.getvalue()) if out.getvalue().strip() else None
 
-    def run_command(self, command, payload, env=None, timeout=10):
-        """Хук настоящей командой из hooks.json, как его запускает Claude Code."""
+    def run_command(self, command, payload, env=None, timeout=10, raw=None):
+        """Хук настоящей командой из hooks.json, как его запускает Claude Code.
+
+        raw — байты stdin вместо JSON из payload (битый или не-UTF-8 вход).
+        """
         argv = shlex.split(command.replace("${CLAUDE_PLUGIN_ROOT}", str(PLUGIN_ROOT)))
-        result = subprocess.run(argv, input=json.dumps(payload), capture_output=True, text=True,
+        data = raw if raw is not None else json.dumps(payload).encode()
+        result = subprocess.run(argv, input=data, capture_output=True,
                                 cwd=self.outside.name, timeout=timeout,
                                 env={**os.environ, **self.environment(env)})
-        self.assertEqual(0, result.returncode, result.stderr)
-        return json.loads(result.stdout) if result.stdout.strip() else None
+        self.assertEqual(0, result.returncode, result.stderr.decode(errors="replace"))
+        stdout = result.stdout.decode("utf-8")
+        return json.loads(stdout) if stdout.strip() else None
 
     def bash(self, command, **kwargs):
         return self.run_hook("Bash", {"command": command}, **kwargs)

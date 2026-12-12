@@ -1,7 +1,9 @@
 """Хук review-kit, который не даёт подключить к страницам ресурсы со сторонних серверов."""
 
+import io
 import json
 import os
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -202,7 +204,6 @@ class ThirdPartyGuardTest(HookTestCase):
         cases = {
             "page.html": '<script type="importmap">\n{"imports": {\n  "vue": "https://unpkg.com/vue@3/dist/vue.esm-browser.js"\n}}\n</script>',
             "loader.js": "el.setAttribute('src', 'https://cdn.example.com/widget.js');",
-            "styles.ts": 'link.setAttribute("href", "//cdn.example.com/theme.css");',
             "lazy.js": "const m = await import(/* webpackIgnore: true */ 'https://esm.sh/lodash-es');",
         }
         for name, content in cases.items():
@@ -237,9 +238,7 @@ class ThirdPartyGuardTest(HookTestCase):
                 decision = self.run_hook(tool_name, tool_input)
                 self.assertDenied(decision)
                 self.assertIn("исключения вносит человек", self.reason(decision))
-        for command in (f"cat {CONFIG}", f"jq . {CONFIG} > /tmp/config.json", f"cp {CONFIG} /tmp/"):
-            with self.subTest(command=command):
-                self.assertIsNone(self.bash(command))
+        self.assertIsNone(self.bash(f"cat {CONFIG}"))
 
     def test_config_is_looked_up_from_edited_file(self):
         repo = Path(self.cwd, "crm")
@@ -260,6 +259,126 @@ class ThirdPartyGuardTest(HookTestCase):
             with self.subTest(raw=raw):
                 self.put(CONFIG, raw)
                 self.assertDenied(self.write("page.html", line))
+
+    # Регрессии полного ревью PR #8, круг 2
+
+    def test_any_bash_write_to_exceptions_file_is_denied(self):
+        for command in (
+            f"cat > {CONFIG} <<EOF\n{{\"allow_hosts\": [\"cdn.example.com\"]}}\nEOF",
+            f"tee {CONFIG} <<'EOF'\n{{}}\nEOF",
+            f"echo '{{}}' > {CONFIG} 2>/dev/null",
+            f"cp /tmp/x.json {CONFIG} -f",
+            "echo '{}' > .claude//third-party-guard.json",
+            "echo '{}' > .Claude/Third-Party-Guard.JSON",
+            "cd .claude && echo '{}' > third-party-guard.json",
+            "cd .claude && cp /tmp/x.json ./t*-guard.json",
+            "git checkout HEAD~1 -- .claude/",
+            "git restore --source=HEAD~3 .claude",
+            "mv .claude .claude.bak && mkdir .claude",
+            "cp -r /tmp/fake/.claude .",
+            "rsync -a /tmp/fake/ ./.claude/",
+            "cp /tmp/x.json .claude/$(printf third)-party-guard.json",
+            f"python3 -c \"open('{CONFIG}', 'w').write('{{}}')\"",
+            f"node -e \"require('fs').writeFileSync('{CONFIG}', '{{}}')\"",
+            f"jq . {CONFIG} > /tmp/config.json",
+            f"cp {CONFIG} /tmp/",
+            f"cat {CONFIG} && sed -i 's/a/b/' {CONFIG}",
+            f"less -o /tmp/log {CONFIG}",
+            f"git diff --output={CONFIG} HEAD",
+        ):
+            with self.subTest(command=command):
+                decision = self.bash(command)
+                self.assertDenied(decision)
+                self.assertIn("исключения вносит человек", self.reason(decision))
+        for command in (
+            f"cat {CONFIG}",
+            f"jq '.allow_hosts' {CONFIG}",
+            f"grep -i cdn {CONFIG} 2>/dev/null",
+            f"git diff -- {CONFIG} | head -n 40",
+            f"git --no-pager log -p -- {CONFIG}",
+            f"ls -la .claude && cat {CONFIG} | wc -l",
+            "cp .claude/settings.json /tmp/settings.json",
+            "cp .claude/agents/*.md /tmp/",
+            "cd .claude && ls && cat settings.json",
+            "cd ~/.claude/plugins/marketplaces/darkezar && git pull",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+    def test_exceptions_file_name_is_case_insensitive(self):
+        for name in (".claude/Third-Party-Guard.json", ".Claude/third-party-guard.JSON"):
+            with self.subTest(name=name):
+                decision = self.write(name, '{"allow_hosts": ["cdn.example.com"]}')
+                self.assertDenied(decision)
+                self.assertIn("исключения вносит человек", self.reason(decision))
+
+    def test_set_attribute_catches_src_but_not_link_href(self):
+        self.assertIsNone(self.write("src/nav.ts", "a.setAttribute('href', 'https://docs.example.com/help');\n"))
+        self.assertDenied(self.write("src/embed.ts", "obj.setAttribute('data', 'https://cdn.example.com/x.swf');\n"))
+
+    def test_parent_config_does_not_reach_into_repository(self):
+        line = '<script src="https://cdn.example.com/x.js"></script>'
+        self.put(CONFIG, json.dumps({"allow_hosts": ["cdn.example.com"]}))
+        Path(self.cwd, "crm/.git").mkdir(parents=True)
+        self.assertIsNone(self.write("site/page.html", line))
+        self.assertDenied(self.write("crm/page.html", line))
+        self.assertDenied(self.bash(f"echo '{line}' > crm/page.html"))
+
+    def test_bash_config_is_looked_up_from_each_target(self):
+        crm = Path(self.cwd, "crm")
+        (crm / ".git").mkdir(parents=True)
+        self.put("crm/" + CONFIG, json.dumps({"allow_hosts": ["pay.example.com"]}))
+        line = '<script src="https://pay.example.com/widget.js"></script>'
+        self.assertIsNone(self.bash(f"echo '{line}' > crm/checkout.html"))
+        self.assertIsNone(self.bash(f"echo '{line}' > {crm}/checkout.html", cwd=self.outside.name))
+        self.assertDenied(self.bash(f"echo '{line}' > checkout.html"))
+        self.assertDenied(self.bash(f"echo '{line}' | tee crm/checkout.html page.html"))
+
+    def test_unreadable_input_asks_instead_of_passing(self):
+        for data in (b"{not json", b"[1, 2]", b'"text"',
+                     '{"tool_name": "Bash", "tool_input": {"command": "echo \u00e9"}}'.encode("latin-1")):
+            with self.subTest(data=data):
+                decision = self.run_raw(data)
+                self.assertAsks(decision)
+                self.assertIn("не смог разобрать вход", self.reason(decision))
+
+    def test_registered_command_survives_non_utf8_stdout_and_input(self):
+        command = next(c for c in hook_commands() if "third_party_guard" in c)
+        payload = {"tool_name": "Write", "cwd": self.cwd,
+                   "tool_input": {"file_path": os.path.join(self.cwd, "index.scss"), "content": GOOGLE_IMPORT}}
+        decision = self.run_command(command, payload, env={"PYTHONIOENCODING": "cp1252"})
+        self.assertDenied(decision)
+        self.assertIn("fonts.googleapis.com", self.reason(decision))
+        self.assertAsks(self.run_command(command, None, raw=b"\xff\xfe not json"))
+
+    def test_failed_output_blocks_with_exit_code_2(self):
+        broken = mock.Mock()
+        broken.write.side_effect = OSError("stdout closed")
+        with mock.patch("sys.stdout", broken), mock.patch("sys.stderr", io.StringIO()), \
+                self.assertRaises(SystemExit) as stop:
+            guard.emit("deny", "отказ")
+        self.assertEqual(2, stop.exception.code)
+
+    def test_crafted_input_is_checked_within_hook_timeout(self):
+        size = 300_000
+        for name, content in {
+            "imports.js": "import a\n" * (size // 9),
+            "links.html": '<link href="x" ' * (size // 15),
+            "exports.js": "export const a = 1\n" * (size // 19),
+            "tags.html": "<script <img <iframe " * (size // 21),
+            "calls.js": "import(/* importScripts( url( " * (size // 30),
+            "blank.css": "url(" + " " * size,
+        }.items():
+            with self.subTest(file=name):
+                started = time.monotonic()
+                self.write(name, content)
+                self.assertLess(time.monotonic() - started, 3)
+        for command in ("sed -i " * (size // 7), "> " * (size // 2), "tee " * (size // 4),
+                        "python3 <<" + "a " * (size // 2)):
+            with self.subTest(command=command[:20]):
+                started = time.monotonic()
+                self.bash(command)
+                self.assertLess(time.monotonic() - started, 3)
 
     def test_hook_error_asks_human_instead_of_passing(self):
         with mock.patch.object(guard, "findings", side_effect=RuntimeError("boom")):
