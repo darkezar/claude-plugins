@@ -1,0 +1,329 @@
+"""Корпус проб из отчётов полного ревью PR #8, круги 1–3: исправленные находки не возвращаются.
+
+Каждая проба — (круг, хук, инструмент, вход, ожидаемое решение, описание) и, если нужно,
+подготовка проекта. Хук — third_party_guard, package_manager_guard или «оба»: названный хук
+должен дать ожидаемое решение, «оба» — каждый из двух хуков. Проба идёт в свежем проекте
+(.git, composer.json, node_modules/jquery, vendor/acme, .claude/settings.json); HOME — отдельный
+каталог вне проекта. no_temp — /tmp не временный каталог (как no_temp() в соседних тестах):
+и проект, и «соседи» в тестах лежат в /tmp.
+"""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from collections import Counter
+from pathlib import Path
+from typing import NamedTuple
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # и для python3 -m unittest tests.test_review_corpus
+from hook_testcase import HookTestCase, load_hook  # noqa: E402
+
+TPG, PMG, BOTH = "third_party_guard", "package_manager_guard", "оба"
+MODULES = {TPG: load_hook(TPG), PMG: load_hook(PMG)}
+
+JQ = "https://code.jquery.com/jquery-3.7.1.min.js"
+CFG = ".claude/third-party-guard.json"
+SCRIPT = '<script src="https://cdn.example.com/x.js"></script>'
+MIN_JS = ";".join(
+    f"function f{i}(a,b){{if(a)return this.x{i}=new Map;for(var c=0;c<b;c++)a+=c;return a}}" for i in range(40)
+)
+CRM_ALLOWLIST = {"crm/.git/HEAD": "", "crm/" + CFG: json.dumps({"allow_vendored_paths": ["www/js_library/**"]})}
+
+
+class Probe(NamedTuple):
+    round: int        # круг ревью, в отчёте которого вход упомянут
+    hook: str         # third_party_guard, package_manager_guard или «оба»
+    tool: str         # Bash, Write, Edit, MultiEdit или raw (сырые байты stdin)
+    value: object     # команда; (путь, текст) для Write; (путь, было, стало) для Edit; (путь, правки); байты
+    expected: str     # deny, ask или allow
+    title: str        # пункт отчёта и что проверяем
+    setup: dict       # files/outside — файлы в проекте и вне его, cwd, env, no_temp
+
+
+PROBES = []
+
+
+def probe(round_, hook, tool, value, expected, title, **setup):
+    PROBES.append(Probe(round_, hook, tool, value, expected, title, setup))
+
+
+def bash(round_, hook, expected, title, *commands, **setup):
+    for command in commands:
+        probe(round_, hook, "Bash", command, expected, title, **setup)
+
+
+def write(round_, hook, expected, title, path, content, **setup):
+    probe(round_, hook, "Write", (path, content), expected, title, **setup)
+
+
+# ---------- круг 1 (3f18159) ----------
+
+bash(1, BOTH, "allow", "п. 1: многострочный текст в кавычках — не команды",
+     'git commit -m "fix\n\ncurl -o public/js/a.js https://cdn.example.com/a.js\nwas denied"',
+     "gh pr create --draft --title t --body 'Шаги:\ncp node_modules/jquery/dist/jquery.js public/js/\n'")
+bash(1, BOTH, "allow", "п. 2: wget в stdout — не файл в проекте",
+     f"wget -qO- {JQ} | sha256sum", f"wget -O- {JQ} | head -c 200", f"wget -O - {JQ} | wc -c")
+bash(1, PMG, "deny", "п. 2: wget в stdout с записью в проект", f"wget -qO- {JQ} > public/js/jquery.js")
+bash(1, BOTH, "allow", "п. 3: своя минификация в *.min.*",
+     "npx esbuild src/app.js --minify > public/js/app.min.js", "npx terser src/app.js -c -m > public/js/app.min.js",
+     "npx cleancss src/site.css > public/css/site.min.css",
+     "git show HEAD~1:public/js/app.min.js > public/js/app.min.js")
+bash(1, PMG, "deny", "п. 3: *.min.js, текст которого вводит агент", "echo '!function(){}();' > public/js/lib.min.js")
+write(1, BOTH, "allow", "п. 4: своя шапка @license без версии", "src/widget.js",
+      "/**\n * @license MIT\n * Copyright (c) 2026 Someone\n */\nexport const x = 1;\n")
+write(1, BOTH, "allow", "п. 4: @license-check в комментарии — не шапка", "src/widget.js",
+      "// see @license-check v1.2 rule\nexport const x = 1;\n")
+write(1, BOTH, "allow", "п. 4: '@license' в строке — не шапка", "src/widget.js",
+      "const pattern = '@license v1.0';\nexport default pattern;\n")
+write(1, BOTH, "allow", "п. 4: длинный массив с null — данные, не минифицированный код", "src/table.js",
+      "export const ROWS = [" + ", ".join(f"[{i}, null, null, undefined, null]" for i in range(200)) + "];\n")
+write(1, PMG, "deny", "п. 4: короткое имя проекта (app) не совпадает подстрокой", "public/js/lib.js",
+      "/*! Mapbox GL JS v3.0.0 | (c) Mapbox | mapped apps */\nvar M = {};\n",
+      files={"package.json": json.dumps({"name": "@acme/form", "author": "app"})})
+bash(1, BOTH, "allow", "п. 5: переименование node_modules и rsync на другой хост",
+     "mv node_modules node_modules.bak", "rsync -a node_modules/jquery/dist/ deploy@web1:/var/www/chart/",
+     "rsync -avz -e 'ssh -p 2222' node_modules/jquery/dist/ web1:/srv/static/")
+bash(1, PMG, "deny", "п. 5: флаг -f/-t не прячет источник из node_modules",
+     "cp -f node_modules/jquery/dist/jquery.js public/js/", "cp -t public/js -f node_modules/jquery/dist/jquery.js",
+     "rsync -t node_modules/jquery/dist/jquery.min.js public/js/")
+bash(1, BOTH, "allow", "п. 6: распаковка своего архива после curl/npm pack",
+     "curl -fsS https://api.github.com/repos/x/y -o /tmp/info.json && tar xzf fixtures/sample.tgz -C build/",
+     "npm pack && tar -xzf my-app-1.0.0.tgz -C build/")
+bash(1, PMG, "deny", "п. 6: распаковка архива, скачанного в этой команде",
+     "curl -Lo lib.tgz https://example.com/lib.tgz && tar xzf lib.tgz -C public/lib")
+write(1, BOTH, "allow", "п. 7: конфиг ищется от правимого файла (вложенный репозиторий)",
+      "crm/www/js_library/jquery.min.js", MIN_JS, files=CRM_ALLOWLIST)
+bash(1, BOTH, "allow", "п. 7: конфиг ищется от рабочего каталога сессии",
+     f"curl -o www/js_library/jquery.js {JQ}", cwd="crm", files=CRM_ALLOWLIST)
+for broken in ({"allow_vendored_paths": None}, {"allow_vendored_paths": "**"}, {"allow_vendored_paths": [None, 5]}):
+    bash(1, PMG, "deny", f"п. 8: битое значение конфига {json.dumps(broken)} не разрешает всё",
+         f"curl -o public/js/jquery.js {JQ}", files={CFG: json.dumps(broken)})
+write(1, TPG, "deny", "п. 8: allow_hosts строкой не разрешает всё", "page.html", SCRIPT,
+      files={CFG: json.dumps({"allow_hosts": "cdn.example.com"})})
+bash(1, PMG, "deny", "п. 9: из /tmp в проект",
+     f"curl -o /tmp/jq-probe.js {JQ} && cp /tmp/jq-probe.js public/js/", "tar xzf /tmp/lib.tgz -C public/lib",
+     "mv /tmp/x.js public/js/x.js", "unzip /tmp/fonts.zip -d public/fonts")
+bash(1, PMG, "deny", "п. 10: каталог или маска из vendor/<пакет>/dist",
+     "cp -r vendor/acme/widget/dist public/widget", "cp vendor/acme/widget/dist/* public/widget/",
+     "rsync -a vendor/acme/widget/dist/ public/widget/")
+bash(1, BOTH, "allow", "п. 10: конфиги и заготовки из vendor",
+     "cp vendor/acme/widget/config/*.php config/", "cp vendor/acme/widget/phpstan.neon phpstan.neon")
+probe(1, TPG, "Write", (CFG, '{"allow_hosts": ["cdn.example.com"]}'), "deny", "п. 11: Write файла исключений")
+probe(1, TPG, "Edit", (CFG, "[]", '["x"]'), "deny", "п. 11: Edit файла исключений")
+write(1, TPG, "deny", "п. 12: import map с CDN", "page.html",
+      '<script type="importmap">\n{"imports": {"vue": "https://unpkg.com/vue@3/dist/vue.esm-browser.js"}}\n</script>')
+bash(1, BOTH, "allow", "п. 13: 'dir/**' покрывает сам каталог-цель",
+     "cp node_modules/jquery/dist/jquery.min.js www/js_library",
+     "cp node_modules/jquery/dist/jquery.min.js www/js_library/",
+     files={CFG: json.dumps({"allow_vendored_paths": ["www/js_library/**"]})})
+bash(1, PMG, "deny", "п. 14: обёртки, циклы, bash -c, xargs, адрес без схемы, | cat >",
+     f"for i in 1; do curl -o public/js/jq.js {JQ}; done", f"if true; then wget -O public/js/jq.js {JQ}; fi",
+     f"timeout 60 curl -o public/js/jq.js {JQ}", f"sudo -u www-data curl -o public/js/jq.js {JQ}",
+     f"bash -c 'curl -o public/js/jq.js {JQ}'", f"printf '' | xargs -r curl -sSLo public/js/jq.js {JQ}",
+     "curl -o public/js/jquery.js code.jquery.com/jquery-3.7.1.min.js", f"curl -s {JQ} | cat > public/js/jq.js",
+     f"{{ curl -o public/js/jq.js {JQ}; }}", f"! curl -o public/js/jq.js {JQ}")
+bash(1, PMG, "deny", "п. 15: .less в списке расширений", "curl -o public/css/theme.less https://cdn.example.com/theme.less")
+write(1, PMG, "deny", "п. 15: шапка в .ts", "src/lib.ts", "/*! Lib v1.2.3 | (c) Lib Authors */\nexport {};\n")
+write(1, PMG, "deny", "п. 15: минифицированный код в .vue", "src/App.vue", "<script>\n" + MIN_JS + "\n</script>\n")
+write(1, BOTH, "allow", "п. 17: from \"https://…\" в комментарии — не ES-импорт", "src/widget.js",
+      'export { widget } // re-exported from "https://cdn.example.com/widget.js" before\n'
+      "import x from './x.js' /* was from 'https://cdn.example.com/x.js' */\n")
+write(1, TPG, "deny", "п. 17: setAttribute('src', чужой адрес)", "loader.js",
+      "el.setAttribute('src', 'https://cdn.example.com/widget.js');\n")
+write(1, TPG, "deny", "п. 17: import(/* webpackIgnore */ чужой адрес)", "lazy.js",
+      "const m = await import(/* webpackIgnore: true */ 'https://esm.sh/lodash-es');\n")
+probe(1, PMG, "MultiEdit", ("public/js/app.js", [{"old_string": "// a", "new_string": "// b"},
+                                                 {"old_string": "// libs", "new_string": "// libs\n" + MIN_JS}]),
+      "deny", "п. 22: MultiEdit вставляет минифицированный бандл")
+bash(1, BOTH, "allow", "п. 24: pushd и подоболочка во временный каталог",
+     f"pushd {{out}} && curl -LO {JQ} && popd", f"(cd {{out}} && curl -LO {JQ})")
+bash(1, PMG, "deny", "п. 24: после popd и ( cd … ) каталог снова проект",
+     f"pushd {{out}} && popd && curl -LO {JQ}", f"(cd {{out}}) && curl -LO {JQ}")
+
+# ---------- круг 2 (81162b7) ----------
+
+bash(2, TPG, "deny", "п. 1: запись файла исключений через Bash",
+     f"cat > {CFG} <<EOF\n{{}}\nEOF", f"tee {CFG} <<'EOF'\n{{}}\nEOF", f"echo '{{}}' > {CFG} 2>/dev/null",
+     f"cp /tmp/x.json {CFG} -f", "cd .claude && echo '{}' > third-party-guard.json",
+     "echo '{}' > .claude//third-party-guard.json", "git checkout HEAD~1 -- .claude/",
+     "git restore --source=HEAD~3 .claude", "mv .claude .claude.bak && mkdir .claude", "cp -r /tmp/fake/.claude .",
+     "rsync -a /tmp/fake/ ./.claude/", "cd .claude && cp /tmp/x.json ./t*-guard.json",
+     "cp /tmp/x.json .claude/$(printf third)-party-guard.json", f"python3 -c \"open('{CFG}', 'w').write('{{}}')\"")
+probe(2, BOTH, "raw", b"\xff\xfe{}", "ask", "п. 2: вход не в UTF-8 — спросить человека")
+probe(2, BOTH, "raw", b"{not json", "ask", "п. 2: битый JSON — спросить человека")
+write(2, TPG, "deny", "п. 3: конфиг выше корня git не действует", "crm/page.html", SCRIPT,
+      files={CFG: json.dumps({"allow_hosts": ["cdn.example.com"]}), "crm/.git/HEAD": ""})
+bash(2, PMG, "deny", "п. 4: скачанное в этой команде нельзя скопировать в проект",
+     f"curl -o ~/jq.js {JQ} && cp ~/jq.js public/js/",
+     f"curl -o public/js/jq.part {JQ} && mv public/js/jq.part public/js/jq.js",
+     f"curl -o .cache/jq {JQ} && cp .cache/jq public/js/jq.js",
+     "curl -Lo ~/lib.tgz https://example.com/lib.tgz && tar xzf ~/lib.tgz -C ~/lib && mv ~/lib/dist public/lib",
+     no_temp=True)
+bash(2, BOTH, "allow", "п. 5: скачивание во временный или неизвестный каталог",
+     f'cd "$(mktemp -d)" && curl -LO {JQ}', f"cd `mktemp -d` && curl -o jq.js {JQ}",
+     f'cd "$TMPDIR" && curl -LO {JQ}', f"cd - && curl -LO {JQ}")
+bash(2, BOTH, "allow", "п. 6: ops-сессия: исключения вложенного репозитория",
+     f"cd crm && curl -o www/js_library/jquery.js {JQ}", f"curl -o crm/www/js_library/jquery.js {JQ}",
+     files=CRM_ALLOWLIST)
+write(2, BOTH, "allow", "п. 7: setAttribute('href', …) — ссылка, не ресурс", "src/nav.ts",
+      "a.setAttribute('href', 'https://docs.example.com/help');\n")
+bash(2, PMG, "deny", "п. 9: цель в другом репозитории проверяется его корнем",
+     f"curl -o {{out}}/other/public/js/jq.js {JQ}",
+     "cd {out}/other && cp node_modules/jquery/dist/jquery.min.js public/js/",
+     no_temp=True, outside={"other/.git/HEAD": "", "other/node_modules/jquery/dist/jquery.min.js": "x"})
+probe(2, TPG, "Write", (".Claude/Third-Party-Guard.JSON", "{}"), "deny", "п. 11: имя файла исключений без учёта регистра")
+bash(2, BOTH, "allow", "п. 12: каталог пакетов целиком — бэкап или сборка",
+     "cp -r node_modules dist/", "cp -r vendor build/app/", "cp -a node_modules node_modules.bak")
+write(2, PMG, "deny", "п. 13: своя шапка с версией без имени проекта (описано в README)", "src/x.js",
+      "/*! myco v1.2.3 */\nexport const x = 1;\n")
+bash(2, PMG, "deny", "п. 14: .wasm, .ts, .vue из node_modules",
+     "cp node_modules/pkg/dist/lib.wasm src/vendor/", "cp node_modules/pkg/src/index.ts src/vendor/",
+     "cp node_modules/pkg/src/Modal.vue src/vendor/")
+bash(2, PMG, "deny", "п. 16: mv из /tmp в проект", "mv /tmp/x.js public/js/")
+
+# ---------- круг 3 (ec312fc) ----------
+
+bash(3, PMG, "deny", "п. 1: известные подстановки каталога раскрываются (не из окружения хука)",
+     f"cd $(git rev-parse --show-toplevel) && curl -o public/js/a.js {JQ}",
+     f'cd "$(git rev-parse --show-toplevel)" && curl -o public/js/a.js {JQ}',
+     f"cd `git rev-parse --show-toplevel` && curl -o public/js/a.js {JQ}",
+     f'cd -- "$(git rev-parse --show-toplevel)" && curl -o public/js/a.js {JQ}',
+     f'cd "$(pwd)" && curl -o public/js/a.js {JQ}', f"cd $PWD && curl -o public/js/a.js {JQ}",
+     f"cd ${{PWD}} && curl -o public/js/a.js {JQ}", f"cd /tmp && cd $OLDPWD && curl -o public/js/a.js {JQ}",
+     f'cd "$(git rev-parse --show-toplevel)/public/js" && curl -LO {JQ}', env={"PWD": "/"})
+bash(3, PMG, "deny", "п. 1: корень git из подкаталога сессии",
+     f'cd "$(git rev-parse --show-toplevel)" && curl -o public/js/a.js {JQ}', cwd="src")
+bash(3, PMG, "deny", "п. 2: скачанное в неизвестном каталоге отслеживается",
+     f'cd "$(mktemp -d)" && curl -LO {JQ} && cp jquery-3.7.1.min.js {{proj}}/public/js/',
+     'cd "$(mktemp -d)" && curl -LO https://example.com/lib.tgz && tar xzf lib.tgz -C {proj}/public/lib',
+     'cd "$(mktemp -d)" && curl -LO https://example.com/lib.zip && unzip lib.zip && cp dist/lib.js {proj}/public/js/',
+     'cd "$(mktemp -d)" && npm pack jquery && tar -xzf jquery-3.7.1.tgz -C {proj}/public/js',
+     f'cd "$X" && curl -o public/js/a.js {JQ}')
+bash(3, BOTH, "allow", "п. 3: чтение файла исключений с ||, &&, | и нейтральными командами",
+     f"cat {CFG} || true", f"test -f {CFG} && cat {CFG}", f"cat {CFG} | jq . | sort", f"grep -rn allow {CFG} | sort",
+     f"git grep -n allow -- {CFG}", f"git ls-files {CFG}", "find . -name third-party-guard.json",
+     f"sed -n 1,5p {CFG}", f"python3 -m json.tool {CFG}", f"[ -f {CFG} ] && cat {CFG}", "cd .claude && git status",
+     "cd .claude && ls", "cd .claude && cd .. && npm test", f"git check-ignore -v {CFG}",
+     f"cut -c1-80 {CFG} | tr a-z A-Z | uniq", f"wc -l {CFG} >/dev/null", f"[[ -f {CFG} ]] || echo missing")
+bash(3, TPG, "deny", "п. 3: читающая команда с записью — всё ещё отказ",
+     f"sort -o {CFG} {CFG}", f"sed -i 's/a/b/' {CFG}", f"sed -n 'w {CFG}' /tmp/x", f"uniq /tmp/x {CFG}",
+     f"python3 -m json.tool /tmp/x {CFG}", f"find . -name x -exec cp /tmp/x {CFG} \\;",
+     f"git -c core.pager=tee log {CFG}", f"cat {CFG} > /tmp/copy.json", f"sed 's/a/b/w {CFG}' /tmp/x")
+write(3, TPG, "deny", "п. 4: ES-импорт с длинным списком имён", "src/charts.js",
+      "import {\n" + ",\n".join(f"  componentNumber{i:02d}" for i in range(40)) + "\n} from 'https://esm.sh/chart.js@4';\n")
+bash(3, BOTH, "allow", "п. 5: значение --exclude/--filter — не операнд",
+     "rsync -avz --exclude .claude ./ server:/var/www/", "rsync -a --exclude=.claude ./ build/",
+     "rsync -a --filter='- .claude' ./ build/")
+bash(3, PMG, "deny", "п. 6: копия каталога со скачанным ассетом",
+     f"wget -P ~/dl {JQ} && rsync -a ~/dl/ public/js/", f"wget -P ~/dl {JQ} && cp -r ~/dl public/", no_temp=True)
+bash(3, BOTH, "allow", "п. 6: копия каталога без скачанного", "rsync -a ~/dl/ public/js/", no_temp=True)
+bash(3, TPG, "deny", "п. 7: git -C/-c не прячут checkout в .claude",
+     "git -C sub checkout -- .claude/", "git -c core.x=y restore .claude", "git -C .claude checkout -- .")
+bash(3, TPG, "deny", "п. 8: подмена .claude распаковкой или по маске",
+     "tar xf backup.tar -C .claude", "tar -x -f backup.tar --directory=.claude", "unzip backup.zip -d .claude",
+     "echo '{}' > .claude/third-party-*.json")
+bash(3, BOTH, "allow", "п. 8: архив из .claude и копия из .claude наружу",
+     "tar -czf /tmp/claude.tgz -C .claude .", "cp .claude/settings.json /tmp/settings.json")
+bash(3, TPG, "deny", "п. 9: нарочные обходы: cd .claude/. и .js?n",
+     "cd .claude/. && sed -i s/a/b/ third*.json", "sed -i s/a/b/ .claude/third-party-guard.js?n")
+bash(3, BOTH, "allow", "п. 11: git grep с именем файла исключений", "git grep third-party-guard.json")
+bash(3, TPG, "deny", "п. 11: имя файла исключений в тексте PR (описанный компромисс)",
+     "gh pr create --draft --title t --body 'правка third-party-guard.json'")
+bash(3, BOTH, "allow", "п. 12: цель записи в tests/ и node_modules не проверяется",
+     f"echo '{SCRIPT}' > tests/fixture.html", f"echo '{SCRIPT}' > node_modules/x/a.html")
+bash(3, BOTH, "allow", "п. 12: цель записи из ignore_paths не проверяется", f"echo '{SCRIPT}' > legacy/a.html",
+     files={CFG: json.dumps({"ignore_paths": ["legacy/**"]})})
+bash(3, TPG, "deny", "п. 12: обычная цель записи проверяется", f"echo '{SCRIPT}' > page.html")
+bash(3, BOTH, "allow", "п. 13: node_modules/. и vendor/. — каталог целиком",
+     "cp -r vendor/. build/", "cp -a node_modules/. bak/")
+bash(3, PMG, "deny", "п. 13: пакет внутри и *.d.ts — копия пакета",
+     "cp node_modules/@types/x/index.d.ts src/types/", "cp -r node_modules/./jquery public/")
+bash(3, TPG, "deny", "п. 16: &>, 1>, >|, &>> — запись в файл",
+     f"echo '{SCRIPT}' &> page.html", f"echo '{SCRIPT}' 1> page.html", f"echo '{SCRIPT}' >| page.html",
+     f"echo '{SCRIPT}' &>> page.html")
+
+EXPECTED_SIZE = {1: 66, 2: 39, 3: 73}
+
+
+def layout(root):
+    for directory in ("public/js", "public/css", "www/js_library", "src", ".claude", "build", "tests",
+                      "node_modules/jquery/dist", "vendor/acme/widget/dist", "legacy", ".git"):
+        Path(root, directory).mkdir(parents=True, exist_ok=True)
+    Path(root, "composer.json").write_text("{}")
+    Path(root, "node_modules/jquery/dist/jquery.min.js").write_text("x")
+    Path(root, ".claude/settings.json").write_text("{}")
+
+
+def put_files(root, files):
+    for relative, content in (files or {}).items():
+        path = Path(root, relative)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+
+class ReviewCorpusTest(HookTestCase):
+    def decision(self, hook, item, project, outside):
+        """Решение одного хука на пробу: deny, ask или allow (хук промолчал)."""
+        self.guard = MODULES[hook]
+        env = {"CLAUDE_PROJECT_DIR": project, "HOME": outside, **item.setup.get("env", {})}
+        cwd = os.path.join(project, item.setup.get("cwd", ""))
+        if item.tool == "raw":
+            result = self.run_raw(item.value, env=env)
+        elif item.tool == "Bash":
+            command = item.value.replace("{proj}", project).replace("{out}", outside)
+            result = self.run_hook("Bash", {"command": command}, env=env, cwd=cwd)
+        else:
+            path, *rest = item.value
+            tool_input = {"file_path": os.path.join(project, path)}
+            if item.tool == "Write":
+                tool_input["content"] = rest[0]
+            elif item.tool == "Edit":
+                tool_input["old_string"], tool_input["new_string"] = rest
+            else:
+                tool_input["edits"] = rest[0]
+            result = self.run_hook(item.tool, tool_input, env=env, cwd=cwd)
+        if result is None:
+            return "allow", ""
+        output = result["hookSpecificOutput"]
+        return output["permissionDecision"], output["permissionDecisionReason"]
+
+    def check_round(self, number):
+        items = [item for item in PROBES if item.round == number]
+        self.assertEqual(EXPECTED_SIZE[number], len(items))
+        for item in items:
+            shown = item.value if isinstance(item.value, (str, bytes)) else item.value[0]
+            with self.subTest(f"№{number} {item.title}", hook=item.hook, tool=item.tool, input=str(shown)[:120]):
+                with tempfile.TemporaryDirectory() as project, tempfile.TemporaryDirectory() as outside:
+                    project, outside = os.path.realpath(project), os.path.realpath(outside)
+                    layout(project)
+                    put_files(project, item.setup.get("files"))
+                    put_files(outside, item.setup.get("outside"))
+                    patch = mock.patch.object(MODULES[PMG], "temp_roots", return_value={"/nonexistent-temp"}) \
+                        if item.setup.get("no_temp") else mock.patch.dict({})
+                    with patch:
+                        hooks = (TPG, PMG) if item.hook == BOTH else (item.hook,)
+                        got = {hook: self.decision(hook, item, project, outside) for hook in hooks}
+                for hook, (decision, reason) in got.items():
+                    self.assertEqual(item.expected, decision, f"{hook}: {reason[:300]}")
+
+    def test_corpus_covers_three_review_rounds(self):
+        self.assertEqual(EXPECTED_SIZE, dict(Counter(item.round for item in PROBES)))
+        for item in PROBES:
+            self.assertIn(item.hook, (TPG, PMG, BOTH))
+            self.assertIn(item.expected, ("deny", "ask", "allow"))
+
+    def test_round_1_findings_stay_fixed(self):
+        self.check_round(1)
+
+    def test_round_2_findings_stay_fixed(self):
+        self.check_round(2)
+
+    def test_round_3_findings_stay_fixed(self):
+        self.check_round(3)
+
+
+if __name__ == "__main__":
+    unittest.main()
