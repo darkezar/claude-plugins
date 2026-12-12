@@ -40,23 +40,38 @@ import tempfile
 HOOK_NAME = 'package_manager_guard'
 SWITCHES = ('THIRD_PARTY_GUARD', 'PACKAGE_MANAGER_GUARD')
 
+
+def _fallback(error):
+    """Общий модуль хуков не загрузился: спросить человека, а не упасть с кодом 1 (его Claude Code
+    пропускает). Если и записать не удалось — код 2, как у emit: действие блокируется."""
+    if any(os.environ.get(name, '').lower() == 'off' for name in SWITCHES):
+        sys.exit(0)
+    try:
+        sys.stdout.write(json.dumps({'hookSpecificOutput': {
+            'hookEventName': 'PreToolUse', 'permissionDecision': 'ask',
+            'permissionDecisionReason': f'хук {HOOK_NAME} упал: {type(error).__name__}; проверь действие вручную',
+        }}, ensure_ascii=True) + '\n')
+        sys.stdout.flush()
+    except Exception:  # noqa: BLE001
+        sys.exit(2)
+    sys.exit(0)
+
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
-    from third_party_guard import (  # noqa: E402
-        REMOTE_TARGET, VALUE_OPTIONS, config_list, copy_parts, curl_outputs, edit_pairs, file_path_of,
-        in_vendor_dir, is_url, last_value, parse_options, project_root, read_config,
-        read_text, run_hook, strip_heredocs, tar_extract, text_of, unzip_extract, url_host, wget_outputs,
-        within,
+    from _common import (  # noqa: E402
+        ASSIGNMENT, COMMAND_WRAPPERS, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELL_KEYWORDS, STYLE_EXTENSIONS,
+        VALUE_OPTIONS, ancestors, config_list, copy_parts, curl_outputs, edit_pairs, file_path_of, in_vendor_dir,
+        last_value, parse_options, project_root, read_config, read_text, run_hook, split_operators,
+        strip_heredocs, tar_extract, text_of, unzip_extract, url_host, wget_outputs, within,
     )
-except Exception as error:  # noqa: BLE001 — без общего модуля проверить нечем; спросим человека в main()
-    IMPORT_ERROR = error
-else:
-    IMPORT_ERROR = None
+except Exception as _error:  # noqa: BLE001 — без общего модуля проверить нечем: спросить человека
+    if __name__ != '__main__':
+        raise
+    _fallback(_error)
 
 # ---------- константы ----------
 
-SCRIPT_EXTENSIONS = ('.js', '.mjs', '.cjs')
-STYLE_EXTENSIONS = ('.css', '.scss', '.sass', '.less')
 FONT_EXTENSIONS = ('.woff', '.woff2', '.ttf', '.otf', '.eot')
 ASSET_EXTENSIONS = SCRIPT_EXTENSIONS + STYLE_EXTENSIONS + FONT_EXTENSIONS + ('.map',)
 CODE_EXTENSIONS = SCRIPT_EXTENSIONS + STYLE_EXTENSIONS + ('.ts', '.tsx', '.jsx', '.vue')
@@ -77,17 +92,13 @@ OPERATORS = sorted(SEPARATORS | REDIRECTS | INPUTS, key=len, reverse=True)
 PUNCTUATION = set('();<>|&')
 QUOTING = re.compile(r'["\'\\\\]')
 PLAIN_TOKEN = re.compile(r'[();<>|&]+|[^ \t\r\n();<>|&]+')  # слова как у shlex: пробел, таб, перевод строки
-ASSIGNMENT = re.compile(r'^[A-Za-z_]\w*=')
-# Слова оболочки перед настоящей командой.
-KEYWORDS = {'do', 'then', 'else', 'elif', '!', '{', 'if', 'while', 'until'}
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 PASS_THROUGH = {'cat', 'tee', 'head', 'tail'}  # отдают дальше то, что пришло на вход
 
-# Опции со значением (VALUE_OPTIONS) и их разбор, адреса (is_url, url_host), REMOTE_TARGET и выходы
-# curl/wget/cp — в общем модуле third_party_guard.
+# Опции со значением (VALUE_OPTIONS) и их разбор, адреса (url_host), REMOTE_TARGET и выходы
+# curl/wget/cp — в общем модуле _common.
 # Обёртки перед настоящей командой: сколько позиционных аргументов пропустить (timeout 60 …).
-WRAPPERS = {'command': 0, 'builtin': 0, 'nohup': 0, 'exec': 0, 'time': 0, 'env': 0, 'nice': 0, 'sudo': 0,
-            'doas': 0, 'timeout': 1, 'xargs': 0, 'stdbuf': 0}
+WRAPPERS = {**dict.fromkeys(COMMAND_WRAPPERS, 0), 'timeout': 1, 'xargs': 0}
 
 STRING = re.compile(r'''"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`''')
 CSS_URL = re.compile(r'url\([^)]{0,2000}\)', re.I)
@@ -99,16 +110,19 @@ BANNER_MARK = re.compile(r'^/\*!|@license(?![\w-])|@preserve(?![\w-])', re.I)
 VERSION = re.compile(r'\bv?\d+\.\d+')
 COPYRIGHT = re.compile(r'\(c\)|©|copyright', re.I)
 
-# Подстановки, значение которых хук знает сам: каталог команды, прежний каталог, корень git,
-# домашний и временный каталог. Остальные переменные и $(…) не раскрываются: окружение хука —
+# Подстановки, значение которых хук знает сам: каталог команды ($(pwd), $(realpath .)), прежний
+# каталог, корень git ($(git [-C .] rev-parse --show-toplevel [2>/dev/null])), домашний и
+# временный каталог. Остальные переменные и $(…) не раскрываются: окружение хука —
 # не окружение команды. Известные подстановки заменяются метками MARK+буква+MARK до разбора.
 MARK = '\0'
 _SPACE = r'[ \t]{0,40}'
+_QUIET = r'(?:[ \t]{1,40}2>[ \t]{0,40}(?:/dev/null|&1))?'  # $(git rev-parse --show-toplevel 2>/dev/null)
+_TOPLEVEL = (r'git(?:[ \t]{1,40}-C[ \t]{1,40}\.)?[ \t]{1,40}rev-parse[ \t]{1,40}--show-toplevel(?:[ \t]{1,40}--)?'
+             + _QUIET)
+_CURRENT = r'(?:pwd(?:[ \t]{1,40}-[LP])?|realpath(?:[ \t]{1,40}-[eLPs])?[ \t]{1,40}\.)' + _QUIET
 KNOWN_EXPANSION = re.compile(
-    r'(?P<G>\$\(' + _SPACE + r'git[ \t]{1,40}rev-parse[ \t]{1,40}--show-toplevel(?:[ \t]{1,40}--)?' + _SPACE + r'\)'
-    r'|`' + _SPACE + r'git[ \t]{1,40}rev-parse[ \t]{1,40}--show-toplevel(?:[ \t]{1,40}--)?' + _SPACE + '`)'
-    r'|(?P<P>\$\(' + _SPACE + r'pwd(?:[ \t]{1,40}-[LP])?' + _SPACE + r'\)|`' + _SPACE + r'pwd(?:[ \t]{1,40}-[LP])?'
-    + _SPACE + r'`|\$\{PWD\}|\$PWD(?!\w))'
+    r'(?P<G>\$\(' + _SPACE + _TOPLEVEL + _SPACE + r'\)|`' + _SPACE + _TOPLEVEL + _SPACE + '`)'
+    r'|(?P<P>\$\(' + _SPACE + _CURRENT + _SPACE + r'\)|`' + _SPACE + _CURRENT + _SPACE + r'`|\$\{PWD\}|\$PWD(?!\w))'
     r'|(?P<O>\$\{OLDPWD\}|\$OLDPWD(?!\w))|(?P<H>\$\{HOME\}|\$HOME(?!\w))|(?P<T>\$\{TMPDIR\}|\$TMPDIR(?!\w))')
 # Путь длиннее или глубже не разрешаем через realpath: cd a;cd a;… иначе растёт квадратично.
 MAX_PATH = 4096
@@ -220,23 +234,13 @@ def logical_lines(command):
     return [line for line in lines if line.strip()]
 
 
-def split_operators(token):
-    """';(' и подобные слипшиеся знаки — по отдельным операторам."""
-    result = []
-    while token:
-        operator = next((o for o in OPERATORS if token.startswith(o)), token[0])
-        result.append(operator)
-        token = token[len(operator):]
-    return result
-
-
 def tokens(line):
     # Без кавычек и обратной косой черты shlex не нужен, а на длинной команде он медленный.
     raw = PLAIN_TOKEN.findall(line) if not QUOTING.search(line) else shlex_tokens(line)
     result = []
     for token in raw:
         if token and set(token) <= PUNCTUATION and token not in OPERATORS:
-            result += split_operators(token)
+            result += split_operators(token, OPERATORS)
         else:
             result.append(token)
     return result
@@ -308,7 +312,7 @@ def strip_wrappers(args):
             args = args[1:]
             continue
         name = os.path.basename(args[0])
-        if name in KEYWORDS:
+        if name in SHELL_KEYWORDS:
             args = args[1:]
             continue
         if name not in WRAPPERS:
@@ -363,8 +367,50 @@ def read_files(name, args):
     return parse_options(args, *VALUE_OPTIONS[name])[1]
 
 
-def tee_files(args):
-    return parse_options(args)[1]
+class Fetched:
+    """Скачанное и распакованное в этой команде: файлы, каталоги распаковки, каталоги, внутри
+    которых лежит скачанный ассет, и каталоги, куда npm pack кладёт архив пакета."""
+
+    def __init__(self):
+        self.downloaded, self.extracted, self.packed_dirs = set(), set(), set()
+        self.dirs = set()  # каталоги, внутри которых лежит скачанный ассет или распакованное
+        self.by_dir = {}  # каталог -> скачанное и распакованное прямо в нём (для масок)
+
+    def add(self, path, extracted=False):
+        """Запомнить скачанное или распакованное; для ассета и распакованного — и каталоги над ним."""
+        if not path:
+            return
+        (self.extracted if extracted else self.downloaded).add(path)
+        self.by_dir.setdefault(os.path.dirname(path), set()).add(path)
+        if not extracted and not has_ext(path, ASSET_EXTENSIONS):
+            return
+        for directory in ancestors(path if extracted else os.path.dirname(path)):
+            if not directory or directory in self.dirs:
+                break
+            self.dirs.add(directory)
+
+    def under_extracted(self, absolute):
+        return bool(absolute) and any(directory in self.extracted for directory in ancestors(absolute))
+
+    def contains(self, absolute, bulk=False):
+        """Путь скачан в этой команде или лежит в каталоге, куда распаковали скачанный архив.
+        Для копии каталога (bulk) — и каталог, внутри которого лежит скачанный ассет."""
+        if not absolute:
+            return False
+        if absolute in self.downloaded or (self.extracted and self.under_extracted(absolute)):
+            return True
+        if bulk and absolute in self.dirs:
+            return True
+        if not has_glob(absolute):
+            return False
+        directory = os.path.dirname(absolute)
+        if has_glob(directory):
+            if len(self.downloaded) + len(self.extracted) > GLOB_LIMIT:
+                return True
+            candidates = self.downloaded | self.extracted
+        else:
+            candidates = self.by_dir.get(directory, ())
+        return len(candidates) > GLOB_LIMIT or any(fnmatch.fnmatch(d, absolute) for d in candidates)
 
 
 class BashScan:
@@ -385,9 +431,7 @@ class BashScan:
         self.cwd, self.oldpwd = cwd, None
         self.found, self.seen = [], set()
         self.dir_stack, self.subshells = [], []
-        self.downloaded, self.extracted, self.packed_dirs = set(), set(), set()
-        self.fetched_dirs = set()  # каталоги, внутри которых лежит скачанный ассет или распакованное
-        self.by_dir = {}  # каталог -> скачанное и распакованное прямо в нём (для масок)
+        self.fetched = Fetched()
         self.configs, self.roots, self.dirs, self.resolved, self.git_roots = {}, {}, {}, {}, {}
         self.unknowns = 0
         self.stream = None  # (вид, команда-источник, пути) для следующей команды конвейера
@@ -419,7 +463,7 @@ class BashScan:
         handler = self.HANDLERS.get(name)
         own = handler(self, name, args, piped, stdin, inherited) if handler else None
         stream = own or self.passed_on(name, args, inherited)
-        for target in ([stdout] if stdout else []) + (tee_files(args) if name == 'tee' else []):
+        for target in ([stdout] if stdout else []) + (parse_options(args)[1] if name == 'tee' else []):
             self.check_write(name, target, stream)
         self.stream = stream
 
@@ -452,16 +496,7 @@ class BashScan:
         if is_unknown(cwd):
             return None
         if cwd not in self.git_roots:
-            directory, root = cwd, None
-            while True:
-                if os.path.exists(os.path.join(directory, '.git')):
-                    root = directory
-                    break
-                parent = os.path.dirname(directory)
-                if parent == directory:
-                    break
-                directory = parent
-            self.git_roots[cwd] = root
+            self.git_roots[cwd] = next((d for d in ancestors(cwd) if os.path.exists(os.path.join(d, '.git'))), None)
         return self.git_roots[cwd]
 
     def expand(self, text, cwd):
@@ -493,12 +528,13 @@ class BashScan:
 
     def resolve_uncached(self, text, cwd):
         path = self.expand(text, cwd)
+        if path is not None and is_unknown(path):
+            # Известная подстановка дала неизвестный каталог: "$OLDPWD"/x.js после cd - из cd "$(mktemp -d)".
+            return self.bounded(pseudo(path[1:]))
         if path is None or '$' in path or '`' in path or MARK in path[1:]:
             # Неизвестная переменная или подстановка: псевдопуть по тексту, тот же текст — тот же путь.
             base = '' if text.startswith(('/', '~', '$', '`', MARK)) else cwd.lstrip(MARK)
             return self.bounded(pseudo(base + '/' + text))
-        if is_unknown(path):
-            return self.bounded(pseudo(path[1:]))
         path = os.path.expanduser(path)
         if not os.path.isabs(path):
             if is_unknown(cwd):
@@ -542,7 +578,7 @@ class BashScan:
     def check_write(self, name, target, stream):
         kind, source, paths = stream or (None, None, ())
         if kind in ('download', 'fetched'):
-            self.mark(self.downloaded, target)
+            self.mark(target)
             if has_ext(target, ASSET_EXTENSIONS):
                 what = f'{name} скачивает файл в проект' if kind == 'download' and name == source \
                     else f'{source} | {name} пишет скачанное в проект' if kind == 'download' \
@@ -573,65 +609,25 @@ class BashScan:
 
     # Скачанное в этой команде
 
-    def remember(self, collection, path):
-        """Запомнить скачанное или распакованное; для ассета и распакованного — и каталоги над ним."""
-        if not path:
-            return
-        collection.add(path)
-        self.by_dir.setdefault(os.path.dirname(path), set()).add(path)
-        if collection is self.downloaded and not has_ext(path, ASSET_EXTENSIONS):
-            return
-        directory = path if collection is self.extracted else os.path.dirname(path)
-        while directory and directory not in self.fetched_dirs:
-            self.fetched_dirs.add(directory)
-            parent = os.path.dirname(directory)
-            if parent == directory:
-                break
-            directory = parent
-
-    def mark(self, collection, path):
+    def mark(self, path, extracted=False):
         """Запомнить путь из команды: и в текущем каталоге, и цель, проверяемую от каталога сессии."""
         for absolute in {self.resolve(path), self.target(path)}:
-            self.remember(collection, absolute)
-
-    def under_extracted(self, absolute):
-        directory = absolute
-        while directory:
-            if directory in self.extracted:
-                return True
-            parent = os.path.dirname(directory)
-            if parent == directory:
-                break
-            directory = parent
-        return False
-
-    def fetched(self, absolute, bulk=False):
-        """Путь скачан в этой команде или лежит в каталоге, куда распаковали скачанный архив.
-        Для копии каталога (bulk) — и каталог, внутри которого лежит скачанный ассет."""
-        if not absolute:
-            return False
-        if absolute in self.downloaded or (self.extracted and self.under_extracted(absolute)):
-            return True
-        if bulk and absolute in self.fetched_dirs:
-            return True
-        if not has_glob(absolute):
-            return False
-        directory = os.path.dirname(absolute)
-        if has_glob(directory):
-            if len(self.downloaded) + len(self.extracted) > GLOB_LIMIT:
-                return True
-            candidates = self.downloaded | self.extracted
-        else:
-            candidates = self.by_dir.get(directory, ())
-        return len(candidates) > GLOB_LIMIT or any(fnmatch.fnmatch(d, absolute) for d in candidates)
+            self.fetched.add(absolute, extracted)
 
     def downloaded_archive(self, archive, inherited, root):
         if archive in (None, '-'):
             return bool(inherited) and inherited[0] in ('download', 'fetched')
         absolute = self.resolve(archive)
-        return self.fetched(absolute) \
-            or (absolute.endswith('.tgz') and os.path.dirname(absolute) in self.packed_dirs) \
+        return self.fetched.contains(absolute) \
+            or (absolute.endswith('.tgz') and os.path.dirname(absolute) in self.fetched.packed_dirs) \
             or in_drop_zone(absolute, root, self.session_root, self.zones)
+
+    def copies_tree(self, name, absolute, recursive):
+        """Копия переносит каталог целиком: -r/-a или mv каталога. Каталога из только что
+        распакованного архива ещё нет на диске — имя без расширения считаем каталогом."""
+        return recursive or (name == 'mv' and (
+            self.is_dir(absolute)
+            or (self.fetched.under_extracted(absolute) and '.' not in os.path.basename(absolute))))
 
     # Обработчики: (self, имя, аргументы, после | ли, stdin, поток на входе) -> поток на выходе.
 
@@ -660,7 +656,7 @@ class BashScan:
         if all(is_local_url(u) for u in urls):
             return None
         for path in files:
-            self.mark(self.downloaded, path)
+            self.mark(path)
             if has_ext(path, ASSET_EXTENSIONS):
                 self.report(self.target(path), f'{name} скачивает файл в проект')
         return ('download', name, ()) if to_stdout else None
@@ -672,7 +668,7 @@ class BashScan:
         if '--dry-run' in {o for o, _ in options}:
             return None
         if any(not p.startswith(('.', '/', '~')) for p in positional):  # пакет, а не свой каталог
-            self.packed_dirs.add(self.resolve(last_value(options, '.', '--pack-destination')))
+            self.fetched.packed_dirs.add(self.resolve(last_value(options, '.', '--pack-destination')))
         return None
 
     def on_extract(self, name, args, piped, stdin, inherited):
@@ -682,7 +678,7 @@ class BashScan:
         destination = self.target(parts[1])
         root = self.session_root if is_unknown(destination) else self.root_of(destination)
         if self.downloaded_archive(parts[0], inherited, root):
-            self.mark(self.extracted, parts[1])
+            self.mark(parts[1], extracted=True)
             self.report(destination, f'{name} распаковывает скачанный архив в проект')
         return None
 
@@ -696,17 +692,13 @@ class BashScan:
         root = self.root_of(destination) if known else None
         for source in sources:
             absolute = self.resolve(source)
-            # mv переносит каталог целиком; каталога из только что распакованного архива ещё нет
-            # на диске — имя без расширения считаем каталогом.
-            deep = recursive or (name == 'mv' and (
-                self.is_dir(absolute)
-                or (self.under_extracted(absolute) and '.' not in os.path.basename(absolute))))
+            deep = self.copies_tree(name, absolute, recursive)
             final = os.path.join(destination, os.path.basename(source.rstrip('/'))) if into_dir else destination
             bulk = deep or has_glob(source)
             if vendored_source(source, deep):
                 self.report(destination, f'{name} копирует из node_modules/vendor', skip_vendor=True)
-            elif self.fetched(absolute, bulk):
-                self.remember(self.extracted if deep else self.downloaded, final)
+            elif self.fetched.contains(absolute, bulk):
+                self.fetched.add(final, extracted=deep)
                 if bulk or has_ext(source, ASSET_EXTENSIONS) or has_ext(final, ASSET_EXTENSIONS):
                     self.report(destination, f'{name} копирует в проект скачанное в этой же команде')
             elif known and in_drop_zone(absolute, root, self.session_root, self.zones) \
@@ -719,7 +711,7 @@ class BashScan:
         if any(vendored_source(f, False) for f in files):
             return 'vendored', name, ()
         paths = [self.resolve(f) for f in files]
-        if any(self.fetched(p) for p in paths):
+        if any(self.fetched.contains(p) for p in paths):
             return 'fetched', name, ()
         drops = [p for f, p in zip(files, paths)
                  if not is_unknown(p) and (has_ext(f, ASSET_EXTENSIONS) or has_glob(f))]
@@ -873,17 +865,7 @@ def decide(tool_name, tool_input, cwd):
 
 
 def main():
-    if IMPORT_ERROR is None:
-        run_hook(HOOK_NAME, decide, SWITCHES)
-        return
-    if any(os.environ.get(name, '').lower() == 'off' for name in SWITCHES):
-        return
-    print(json.dumps({'hookSpecificOutput': {
-        'hookEventName': 'PreToolUse',
-        'permissionDecision': 'ask',
-        'permissionDecisionReason': f'хук {HOOK_NAME} упал: {type(IMPORT_ERROR).__name__}; '
-                                    'проверь действие вручную',
-    }}, ensure_ascii=True))
+    run_hook(HOOK_NAME, decide, SWITCHES)
 
 
 if __name__ == '__main__':

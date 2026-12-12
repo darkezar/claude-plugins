@@ -83,6 +83,15 @@ class HookTestCase(unittest.TestCase):
     def write(self, relative, content, **kwargs):
         return self.run_hook("Write", {"file_path": os.path.join(self.cwd, relative), "content": content}, **kwargs)
 
+    def edit(self, relative, old, new, replace_all=None, **kwargs):
+        tool_input = {"file_path": os.path.join(self.cwd, relative), "old_string": old, "new_string": new}
+        if replace_all is not None:
+            tool_input["replace_all"] = replace_all
+        return self.run_hook("Edit", tool_input, **kwargs)
+
+    def multiedit(self, relative, edits, **kwargs):
+        return self.run_hook("MultiEdit", {"file_path": os.path.join(self.cwd, relative), "edits": edits}, **kwargs)
+
     def put(self, relative, content=""):
         path = Path(self.cwd, relative)
         path.parent.mkdir(parents=True, exist_ok=True)

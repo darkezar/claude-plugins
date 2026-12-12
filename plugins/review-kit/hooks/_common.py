@@ -1,0 +1,818 @@
+"""Общая основа хуков review-kit third_party_guard и package_manager_guard.
+
+Каркас PreToolUse (вход, решение, вывод), корень проекта и файл исключений, чтение файлов,
+применение Edit/MultiEdit, разбор адресов, таблица опций команд и их разбор (curl, wget, cp,
+tar, unzip, git), лексер Bash для third_party_guard и защиты настроек.
+
+Модуль лежит рядом с хуками: hooks.json запускает python3 <каталог>/<хук>.py, и каталог скрипта
+уже в sys.path. Если модуль не загрузился, хук не пропускает действие молча, а спрашивает человека.
+"""
+import bisect
+import collections
+import functools
+import json
+import os
+import re
+import shlex
+import signal
+import sys
+import threading
+import urllib.parse
+
+CONFIG_NAME = 'third-party-guard.json'
+CONFIG_PATH = os.path.join('.claude', CONFIG_NAME)
+MAX_READ = 5 * 1024 * 1024  # больше не читаем: хук должен уложиться в таймаут
+# Больше этого текст не сканируем: на таком объёме проверка не укладывается в таймаут с запасом,
+# поэтому решение отдаётся человеку (ask), а не пропускается молча.
+MAX_SCAN = 1024 * 1024
+# Сколько всего хук читает с диска на одну проверку (копии, sed, патчи); больше — ask.
+READ_BUDGET = 4 * 1024 * 1024
+# Сторож времени: весь хук — не дольше этого, иначе ask. Таймаут хука в hooks.json — 10 с, а
+# хук, который не уложился в него, Claude Code пропускает молча.
+DEADLINE = 7.0
+FILE_TOOLS = ('Write', 'Edit', 'MultiEdit')
+
+# Скрипты и стили: их скачивание и копирование в обход пакетного менеджера ведёт package_manager_guard.
+SCRIPT_EXTENSIONS = ('.js', '.mjs', '.cjs')
+STYLE_EXTENSIONS = ('.css', '.scss', '.sass', '.less')
+
+HOSTNAME = re.compile(r'^(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*|[0-9a-f:.]+)$')
+# Начало heredoc; конец ищется отдельно, по строкам (см. strip_heredocs).
+HEREDOC_START = re.compile(r'''<<-?[ \t]*(['"]?)(\w+)\1''')
+HEREDOC_END = re.compile(r'^[ \t]*(\w+)[ \t]*$', re.M)
+ASSIGNMENT = re.compile(r'^[A-Za-z_]\w*=')
+# Слова оболочки и обёртки перед настоящей командой (sudo -u x curl …, if curl …).
+SHELL_KEYWORDS = {'do', 'then', 'else', 'elif', '!', '{', 'if', 'while', 'until'}
+COMMAND_WRAPPERS = {'sudo', 'doas', 'command', 'builtin', 'nohup', 'exec', 'time', 'env', 'nice', 'stdbuf'}
+COPIERS = {'mv', 'cp', 'rsync', 'ln', 'install'}
+TAR_NAMES = {'tar', 'bsdtar', 'gtar'}
+INTERPRETERS = {'python', 'python3', 'node', 'php', 'ruby', 'perl', 'deno', 'bun'}
+# Код интерпретатора, похоже, пишет в файл: содержимое он может собрать сам.
+WRITE_HINT = re.compile(r'''write|['"][wa]\+?b?['"]|>|\b(?:rename|copy|move|dump|save|append)''', re.I)
+MAX_PATH = 4096  # путь длиннее не разрешаем: cd a;cd a;… иначе растёт квадратично
+
+
+class TooLarge(Exception):
+    """Вход больше пределов MAX_SCAN, MAX_FINDINGS, MAX_COMMAND или READ_BUDGET: в таймаут хука его
+    не проверить."""
+
+
+class HookTimeout(BaseException):
+    """Сработал сторож времени. BaseException: обычные except Exception внутри проверки его не глотают."""
+
+
+# ---------- файлы, корень проекта, конфиг ----------
+
+def read_text(path, limit=MAX_READ):
+    """Текст обычного файла (не FIFO, не устройство), не больше limit; иначе пустая строка."""
+    try:
+        real = os.path.realpath(path)
+        if not os.path.isfile(real):
+            return ''
+        with open(real, encoding='utf-8', errors='replace') as fh:
+            return fh.read(limit)
+    except (OSError, ValueError):
+        return ''
+
+
+class Reader:
+    """Чтение файлов за одну проверку: каждый файл читается один раз, всего не больше READ_BUDGET."""
+
+    def __init__(self, budget=READ_BUDGET):
+        self.cache, self.left = {}, budget
+
+    def text(self, path):
+        real = os.path.realpath(path)
+        if real not in self.cache:
+            text = read_text(real)
+            self.left -= len(text)
+            if self.left < 0:
+                raise TooLarge(READ_BUDGET - self.left)
+            self.cache[real] = text
+        return self.cache[real]
+
+
+def readable(path):
+    """Обычный файл, который можно прочитать: иначе read_text вернёт '' и проверка ничего не увидит."""
+    try:
+        real = os.path.realpath(path)
+        return os.path.isfile(real) and os.access(real, os.R_OK)
+    except (OSError, ValueError):
+        return False
+
+
+def within(path, root):
+    return path == root or path.startswith(root.rstrip('/') + '/')
+
+
+def ancestors(path):
+    """path и все каталоги над ним до корня файловой системы."""
+    while True:
+        yield path
+        parent = os.path.dirname(path)
+        if parent == path:
+            return
+        path = parent
+
+
+def project_root(start, cwd):
+    """Корень конфига и «своих» манифестов.
+
+    Один проход вверх от start: первый каталог, где есть .claude/third-party-guard.json или .git.
+    Конфиг выше корня git не действует: ~/.claude или каталог над репозиториями не открывают
+    исключений репозиторию без своего файла. Ни того ни другого — CLAUDE_PROJECT_DIR, иначе cwd.
+    """
+    for directory in ancestors(os.path.realpath(start or cwd)):
+        if os.path.isfile(os.path.join(directory, CONFIG_PATH)) \
+                or os.path.exists(os.path.join(directory, '.git')):
+            return directory
+    return os.path.realpath(os.environ.get('CLAUDE_PROJECT_DIR') or cwd)
+
+
+def read_config(root):
+    """Исключения проекта из .claude/third-party-guard.json; общий файл обоих хуков.
+
+    BOM в начале файла (так сохраняют некоторые редакторы) не делает конфиг битым.
+    """
+    try:
+        data = json.loads(read_text(os.path.join(root, CONFIG_PATH)).lstrip('\ufeff') or '{}')
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def config_list(data, key):
+    """Список строк из конфига; всё, что не список строк, — пусто (не «разрешить всё»)."""
+    value = data.get(key) if isinstance(data, dict) else None
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str) and item]
+
+
+def in_vendor_dir(path, root):
+    """Путь внутри каталога пакетного менеджера: node_modules или vendor рядом с composer.json.
+
+    Смотрим только на часть пути внутри проекта. public/vendor/ без composer.json рядом — это
+    ручная копия или опубликованные ассеты, а не каталог composer.
+    """
+    if not within(path, root):
+        return False
+    parts = os.path.relpath(path, root).split(os.sep)
+    for index, part in enumerate(parts):
+        if part == 'node_modules':
+            return True
+        if part == 'vendor':
+            parent = os.path.join(root, *parts[:index])
+            if os.path.isfile(os.path.join(parent, 'composer.json')) \
+                    or os.path.isfile(os.path.join(parent, 'vendor', 'autoload.php')):
+                return True
+    return False
+
+
+def url_host(url):
+    """Имя хоста адреса в нижнем регистре; None — в адресе есть userinfo или хост не разобрался.
+
+    Схема необязательна (cdn.example.com/x.js, //cdn.example.com). «\\» браузер читает как «/»,
+    поэтому https://evil.example.net\\@pay.example.com — это хост evil.example.net.
+    """
+    text = url.strip().replace('\\', '/')
+    text = re.sub(r'^[a-z][\w+.-]*:(?=//)', '', text, flags=re.I)
+    if not text.startswith('//'):
+        text = '//' + text
+    try:
+        parts = urllib.parse.urlsplit(text)
+        host = parts.hostname
+    except ValueError:
+        return None
+    if '@' in parts.netloc or not host:
+        return None
+    host = host.rstrip('.')
+    return host if HOSTNAME.match(host) else None
+
+
+def heredoc_spans(command):
+    """Тела heredoc: [(начало тела, конец строки-метки)]. Концы ищутся по заранее собранным
+    строкам-меткам: без регулярки с [\\s\\S]*? на каждое <<, которая на тысячах незакрытых heredoc
+    перебирает команду квадратично."""
+    ends = {}
+    for match in HEREDOC_END.finditer(command):
+        ends.setdefault(match.group(1), []).append(match.start())
+    spans, position = [], 0
+    for start in HEREDOC_START.finditer(command):
+        if start.start() < position:
+            continue  # << внутри уже убранного тела
+        newline = command.find('\n', start.end())
+        candidates = ends.get(start.group(2), [])
+        index = bisect.bisect_left(candidates, newline + 1) if newline >= 0 else len(candidates)
+        if index == len(candidates):
+            continue
+        position = HEREDOC_END.match(command, candidates[index]).end()
+        spans.append((newline, candidates[index], position))
+    return spans
+
+
+def strip_heredocs(command):
+    """Команда без тел heredoc: остаётся строка с <<МЕТКА, тело и строка с меткой убираются."""
+    parts, position = [], 0
+    for newline, _, end in heredoc_spans(command):
+        parts.append(command[position:newline])
+        position = end
+    parts.append(command[position:])
+    return ''.join(parts)
+
+
+def heredoc_bodies(command):
+    """Тексты тел heredoc по порядку."""
+    return [command[newline + 1:body_end] for newline, body_end, _ in heredoc_spans(command)]
+
+
+# ---------- вход инструментов ----------
+
+def text_of(value):
+    return value if isinstance(value, str) else ''
+
+
+def file_path_of(tool_input, cwd):
+    """Абсолютный путь правимого файла или ''."""
+    path = text_of(tool_input.get('file_path'))
+    return os.path.abspath(os.path.join(cwd, os.path.expanduser(path))) if path else ''
+
+
+def edit_pairs(tool_name, tool_input, path):
+    """Пары (было, стало) для Write, Edit и MultiEdit; для Write «было» — текущий файл."""
+    if tool_name == 'Write':
+        yield read_text(path), text_of(tool_input.get('content'))
+    elif tool_name == 'Edit':
+        yield text_of(tool_input.get('old_string')), text_of(tool_input.get('new_string'))
+    elif tool_name == 'MultiEdit':
+        edits = tool_input.get('edits')
+        for edit in edits if isinstance(edits, list) else []:
+            if isinstance(edit, dict):
+                yield text_of(edit.get('old_string')), text_of(edit.get('new_string'))
+
+
+def applied_edit(tool_name, tool_input, path):
+    """(файл до, файл после) для Edit и MultiEdit; None — правку к файлу не применить.
+
+    Замены идут по очереди, как их применяет Claude Code: replace_all — все вхождения, иначе
+    первое. Нет файла, он больше MAX_SCAN или old_string не нашёлся — None: тогда сравниваются
+    только old_string и new_string, как раньше.
+    """
+    if tool_name == 'Edit':
+        edits = [tool_input]
+    elif tool_name == 'MultiEdit':
+        edits = tool_input.get('edits')
+        if not isinstance(edits, list) or not all(isinstance(e, dict) for e in edits):
+            return None
+    else:
+        return None
+    try:
+        real = os.path.realpath(path)
+        if not os.path.isfile(real) or os.path.getsize(real) > MAX_SCAN:
+            return None
+    except OSError:
+        return None
+    before = after = read_text(real)
+    for edit in edits:
+        old, new = text_of(edit.get('old_string')), text_of(edit.get('new_string'))
+        if not old or old not in after:
+            return None
+        after = after.replace(old, new) if edit.get('replace_all') is True else after.replace(old, new, 1)
+    return before, after
+
+
+def changed_texts(tool_name, tool_input, path):
+    """Пары (было, стало): весь файл, если правку удалось применить, иначе как edit_pairs."""
+    if tool_name == 'Write':
+        return [(read_text(path), text_of(tool_input.get('content')))]
+    whole = applied_edit(tool_name, tool_input, path)
+    return [whole] if whole else list(edit_pairs(tool_name, tool_input, path))
+
+
+# ---------- каркас хука ----------
+
+def is_disabled(*switches):
+    return any(os.environ.get(name, '').lower() == 'off' for name in switches)
+
+
+def emit(decision, reason):
+    """Решение в stdout. Только ASCII (\\uXXXX): вывод не падает на stdout не в UTF-8.
+
+    Если записать не удалось, код выхода 2: Claude Code блокирует действие, а не пропускает его.
+    """
+    try:
+        sys.stdout.write(json.dumps({'hookSpecificOutput': {
+            'hookEventName': 'PreToolUse',
+            'permissionDecision': decision,
+            'permissionDecisionReason': reason,
+        }}, ensure_ascii=True) + '\n')
+        sys.stdout.flush()
+    except Exception as error:  # noqa: BLE001
+        try:
+            sys.stderr.write(f'hook output failed ({type(error).__name__}); check the action manually\n')
+        finally:
+            sys.exit(2)
+
+
+def read_payload():
+    """JSON-объект из stdin: байты в UTF-8 строго, иначе исключение."""
+    payload = json.loads(sys.stdin.buffer.read().decode('utf-8'))
+    if not isinstance(payload, dict):
+        raise TypeError('вход не объект JSON')
+    return payload
+
+
+class watchdog:
+    """Сторож времени на SIGALRM: через seconds в проверке поднимается HookTimeout.
+
+    Работает в главном потоке, где есть signal.setitimer (Linux, macOS); иначе ничего не делает.
+    Сигнал прерывает и долгий перебор регулярки: модуль re проверяет сигналы во время поиска.
+    """
+
+    def __init__(self, seconds):
+        self.seconds, self.armed, self.previous = seconds, False, None
+
+    def __enter__(self):
+        if hasattr(signal, 'setitimer') and threading.current_thread() is threading.main_thread():
+            self.previous = signal.signal(signal.SIGALRM, self.fire)
+            self.armed = True
+            signal.setitimer(signal.ITIMER_REAL, self.seconds)
+        return self
+
+    @staticmethod
+    def fire(*_):
+        raise HookTimeout()
+
+    def __exit__(self, *_):
+        if self.armed:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            # None — прежний обработчик ставил не Python: возвращаем обработчик по умолчанию.
+            signal.signal(signal.SIGALRM, signal.SIG_DFL if self.previous is None else self.previous)
+        return False
+
+
+def run_hook(hook_name, decide, switches):
+    """Каркас PreToolUse: decide(tool_name, tool_input, cwd) -> (решение, причина) или None.
+
+    Битый вход, ошибка проверки или проверка дольше DEADLINE не пропускают действие молча:
+    решение ask с причиной.
+    """
+    if is_disabled(*switches):
+        return
+    try:
+        with watchdog(DEADLINE):
+            result = evaluate(hook_name, decide)
+    except HookTimeout:
+        result = ('ask', f'хук {hook_name} не успел проверить действие за {DEADLINE:g} с; проверь его вручную')
+    if result:
+        emit(*result)
+
+
+def evaluate(hook_name, decide):
+    """Решение по входу из stdin; ошибка входа или проверки — ask."""
+    try:
+        payload = read_payload()
+    except Exception as error:  # noqa: BLE001 — не-UTF-8, битый JSON, не объект
+        result = ('ask', f'хук {hook_name} не смог разобрать вход: {type(error).__name__}; проверь действие вручную')
+    else:
+        try:
+            tool_input = payload.get('tool_input') or {}
+            if not isinstance(tool_input, dict):
+                raise TypeError('tool_input не объект')
+            result = decide(text_of(payload.get('tool_name')), tool_input,
+                            text_of(payload.get('cwd')) or os.getcwd())
+        except Exception as error:  # noqa: BLE001 — любая ошибка проверки уходит человеку
+            result = ('ask', f'хук {hook_name} упал: {type(error).__name__}; проверь действие вручную')
+    return result
+
+
+# ---------- опции команд ----------
+
+# Опции со значением: команда -> (буквы коротких, длинные через пробел). У каждой команды свои:
+# -f у rsync — фильтр, у cp — флаг. Значение опции — не операнд: rsync --exclude .claude ./ x:/
+# ничего не пишет в .claude.
+_VALUE_OPTIONS = {
+    'curl': ('AbcCdDeEFHKmoPQrtTuUwxXyYz', '''
+        --output --output-dir --url --header --data --data-raw --data-binary --data-urlencode --data-ascii
+        --json --form --form-string --user --user-agent --referer --proxy --proxy-user --request --cookie
+        --cookie-jar --config --max-time --connect-timeout --range --upload-file --write-out --cert --key
+        --cacert --capath --retry --retry-delay --retry-max-time --resolve --connect-to --dump-header --trace
+        --trace-ascii --stderr --limit-rate --max-filesize --interface --continue-at --time-cond
+        --oauth2-bearer --variable'''),
+    'wget': ('OPoaitTwUBeQlARDXI', '''
+        --output-document --directory-prefix --output-file --append-output --input-file --tries --timeout
+        --wait --waitretry --user-agent --base --execute --quota --level --accept --reject --domains
+        --exclude-domains --exclude-directories --include-directories --header --user --password
+        --http-user --http-password --referer --post-data --post-file --body-data --body-file --method
+        --load-cookies --save-cookies --ca-certificate --certificate --private-key --limit-rate
+        --dns-timeout --connect-timeout --read-timeout'''),
+    'tar': ('fCTXbHKNVgFL', '''
+        --file --directory --files-from --exclude-from --exclude --transform --xform --strip-components
+        --use-compress-program --format --owner --group --mode --blocking-factor --newer --label
+        --listed-incremental --warning --to-command'''),
+    'unzip': ('dxP', ''),
+    'cp': ('tS', '--target-directory --suffix --no-preserve --sparse'),
+    'mv': ('tS', '--target-directory --suffix'),
+    'ln': ('tS', '--target-directory --suffix'),
+    'install': ('tSmog', '--target-directory --suffix --mode --owner --group --strip-program'),
+    'rsync': ('efTBM', '''
+        --rsh --filter --exclude --include --exclude-from --include-from --files-from --chmod --chown
+        --temp-dir --compare-dest --copy-dest --link-dest --partial-dir --backup-dir --suffix --rsync-path
+        --log-file --log-file-format --password-file --bwlimit --timeout --contimeout --max-size --min-size
+        --max-delete --block-size --usermap --groupmap --out-format --remote-option --port --address
+        --sockopts --modify-window --compress-level --compress-choice --checksum-choice --info --debug
+        --iconv --skip-compress --outbuf --stop-after --stop-at --protocol'''),
+    'npm': ('w', '--pack-destination --workspace --registry --tag'),
+    'patch': ('BdDFiopVYrz', '''--input --directory --output --prefix --suffix --basename-prefix
+        --reject-file --ifdef --fuzz --strip --quoting-style --version-control'''),
+    'git': ('Cc', '--git-dir --work-tree --namespace --config-env'),
+    'sed': ('efl', '--expression --file --line-length'),
+    'sort': ('kStTo', '''--key --field-separator --buffer-size --temporary-directory --output
+        --compress-program --files0-from --random-source --parallel --batch-size'''),
+    'uniq': ('fsw', '--skip-fields --skip-chars --check-chars'),
+    'json.tool': ('', '--indent'),
+    'cat': ('', ''), 'head': ('nc', '--lines --bytes'), 'tail': ('nc', '--lines --bytes'),
+    'command': ('', ''), 'builtin': ('', ''), 'nohup': ('', ''), 'exec': ('a', ''),
+    'time': ('fo', '--format --output'), 'env': ('uCS', '--unset --chdir --split-string'),
+    'nice': ('n', '--adjustment'),
+    'sudo': ('ugCDhprtUT', '''--user --group --close-from --chdir --host --prompt --role --type --other-user
+        --command-timeout'''),
+    'doas': ('uC', ''), 'timeout': ('sk', '--signal --kill-after'),
+    'xargs': ('adEILnPs', '--arg-file --delimiter --max-args --max-procs --max-chars --process-slot-var'),
+    'stdbuf': ('ioe', '--input --output --error'),
+}
+VALUE_OPTIONS = {name: (short, frozenset(long.split())) for name, (short, long) in _VALUE_OPTIONS.items()}
+URL_WITH_SCHEME = re.compile(r'^(?:https?|ftp)://', re.I)
+# Адрес без схемы, как его понимают curl и wget: host.tld/путь.
+HOST_AND_PATH = re.compile(r'^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?::\d+)?/', re.I)
+ANY_SCHEME = r'^[a-z][\w+.-]*://'
+# Цель копирования на другой машине: scheme://…, host:путь, user@host:путь.
+REMOTE_TARGET = re.compile(ANY_SCHEME + r'|^(?:[^/\s@:]+@)?[^/\s:]+:', re.I)
+
+RECURSIVE_FLAGS = {'-r', '-R', '-a', '--recursive', '--archive'}
+TAR_EXTRACT = {'-x', '--extract', '--get'}
+UNZIP_LISTING = {'-l', '-t', '-v', '-Z', '-z'}
+
+
+def parse_options(args, short_value='', long_value=(), stop_at_positional=False):
+    """Опции [(имя, значение)], позиционные аргументы и индекс, где разбор остановился.
+
+    args[0] — имя команды. short_value — буквы коротких опций со значением (-oX, -o X,
+    -sSLo X), long_value — длинные опции со значением (--opt X, --opt=X).
+    """
+    options, positional, i = [], [], 1
+    while i < len(args):
+        arg = args[i]
+        if arg == '--':
+            i += 1
+            if not stop_at_positional:
+                positional += args[i:]
+                i = len(args)
+            break
+        if arg.startswith('--'):
+            name, eq, value = arg.partition('=')
+            if not eq and name in long_value:
+                value = args[i + 1] if i + 1 < len(args) else ''
+                i += 1
+            options.append((name, value if eq or name in long_value else None))
+        elif arg.startswith('-') and len(arg) > 1:
+            for k in range(1, len(arg)):
+                if arg[k] in short_value:
+                    value = arg[k + 1:]
+                    if not value and i + 1 < len(args):
+                        value = args[i + 1]
+                        i += 1
+                    options.append(('-' + arg[k], value))
+                    break
+                options.append(('-' + arg[k], None))
+        elif stop_at_positional:
+            break
+        else:
+            positional.append(arg)
+        i += 1
+    return options, positional, i
+
+
+def option_values(options, *names):
+    return [value for name, value in options if name in names and value is not None]
+
+
+def last_value(options, default, *names):
+    return (option_values(options, *names) or [default])[-1]
+
+
+def command_options(name, args):
+    """parse_options по таблице VALUE_OPTIONS; args[0] — имя команды."""
+    return parse_options(args, *VALUE_OPTIONS.get(name, ('', ())))
+
+
+def tar_extract(args):
+    """(архив или None для stdin, каталог) для распаковки tar; None, если это не распаковка."""
+    rest, options = list(args[1:]), []
+    short, long = VALUE_OPTIONS['tar']
+    if rest and re.fullmatch(r'[A-Za-z]+', rest[0]):  # старый стиль: tar xzf архив
+        for letter in rest.pop(0):
+            value = rest.pop(0) if letter in short and rest else None
+            options.append(('-' + letter, value))
+    options += parse_options([args[0]] + rest, short, long)[0]
+    if not TAR_EXTRACT & {name for name, _ in options}:
+        return None
+    return last_value(options, None, '-f', '--file'), last_value(options, '.', '-C', '--directory')
+
+
+def unzip_extract(args):
+    options, positional, _ = command_options('unzip', args)
+    if UNZIP_LISTING & {name for name, _ in options} or not positional:
+        return None
+    return positional[0], last_value(options, '.', '-d')
+
+
+def git_subcommand(args):
+    """(глобальные опции git, подкоманда с аргументами): git -C dir -c k=v checkout … -> checkout …"""
+    options, _, index = parse_options(args, *VALUE_OPTIONS['git'], stop_at_positional=True)
+    return options, args[index:]
+
+
+def is_url(word):
+    return bool(URL_WITH_SCHEME.match(word) or HOST_AND_PATH.match(word))
+
+
+def url_basename(url):
+    path = re.sub(r'^(?:[a-z][\w+.-]*://)?[^/]*', '', url, flags=re.I).split('?')[0].split('#')[0]
+    return path.rstrip('/').rsplit('/', 1)[-1] or 'index.html'
+
+
+def curl_outputs(args):
+    """(файлы, куда пишет curl; пишет ли в stdout; адреса)."""
+    options, positional, _ = parse_options(args, *VALUE_OPTIONS['curl'])
+    urls = [p for p in positional if is_url(p)] + option_values(options, '--url')
+    outputs = option_values(options, '-o', '--output')
+    if any(name in ('-O', '--remote-name', '--remote-name-all') for name, _ in options):
+        outputs += [url_basename(u) for u in urls]
+    out_dir = last_value(options, '', '--output-dir')
+    to_stdout = '-' in outputs or not outputs
+    return [os.path.join(out_dir, o) for o in outputs if o != '-'], to_stdout, urls
+
+
+def wget_outputs(args):
+    """(файлы, куда пишет wget; пишет ли в stdout; адреса)."""
+    options, positional, _ = parse_options(args, *VALUE_OPTIONS['wget'])
+    urls = [p for p in positional if is_url(p)]
+    document = last_value(options, None, '-O', '--output-document')
+    if document == '-':
+        return [], True, urls
+    if document:
+        return [document], False, urls
+    prefix = last_value(options, '', '-P', '--directory-prefix')
+    return [os.path.join(prefix, url_basename(u)) for u in urls], False, urls
+
+
+def copy_parts(name, args):
+    """(источники, назначение, рекурсивно ли, назначение — каталог ли) для cp/rsync/mv/install."""
+    options, positional, _ = parse_options(args, *VALUE_OPTIONS[name])
+    recursive = name in ('cp', 'rsync') and any(o in RECURSIVE_FLAGS for o, _ in options)
+    target = last_value(options, None, '-t', '--target-directory') if name != 'rsync' else None
+    if target is None and len(positional) >= 2:
+        return positional[:-1], positional[-1], recursive, len(positional) > 2
+    return positional, target, recursive, target is not None
+
+
+def split_operators(token, operators):
+    """';(' и подобные слипшиеся знаки — по отдельным операторам (длинные — первыми)."""
+    result = []
+    while token:
+        operator = next((o for o in operators if token.startswith(o)), token[0])
+        result.append(operator)
+        token = token[len(operator):]
+    return result
+
+
+# ---------- разбор Bash для third_party_guard и защиты настроек ----------
+# У package_manager_guard свой лексер (он отслеживает каталог и конвейер): их не объединяем.
+
+SHELL_PUNCTUATION = '();<>|&\n'
+SHELL_OPERATORS = sorted({';', '&&', '||', '|', '&', '|&', ';;', '(', ')', '\n', '>', '>>', '>|', '&>', '&>>',
+                          '<>', '>&', '<', '<<', '<<<', '<&'}, key=len, reverse=True)
+COMMAND_SEPARATORS = {';', '&&', '||', '|', '&', '|&', ';;', '(', ')', '\n'}
+FILE_REDIRECTS = {'>', '>>', '>|', '&>', '&>>', '<>', '>&'}
+WRAPPER_WORDS = SHELL_KEYWORDS | COMMAND_WRAPPERS
+
+
+SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
+# Простая команда: слова без перенаправлений; куда пишут > и т. п.; что читают через <; куда
+# идёт не stdout (2> файл); куда дописывают (>>); после | ли; есть ли heredoc; строки <<<;
+# скобки подоболочки перед ней.
+Simple = collections.namedtuple('Simple', 'words outputs inputs streams appends piped heredoc herestrings parens')
+
+
+def hide_substitutions(command):
+    """Текст, где каждая $(…) — одно слово $__SUB, и тексты подстановок по порядку.
+
+    Без этого лексер режет $(ls) на «$ ( ls )», и cp $(ls) public/x.html теряет цель. Команды
+    внутри подстановки не пропадают: parse_commands разбирает их отдельно.
+    """
+    out, inner, i, size, quote = [], [], 0, len(command), None
+    while i < size:
+        char = command[i]
+        if quote == "'":
+            out.append(char)
+            quote = None if char == "'" else quote
+        elif char == '\\' and i + 1 < size:
+            out.append(command[i:i + 2])
+            i += 1
+        elif char == '$' and command.startswith('$(', i):
+            end = substitution_end(command, i + 2)
+            out.append('$__SUB')  # значение неизвестно; одно имя на все — одинаковые копии схлопываются
+            inner.append(command[i + 2:end - 1])
+            i = end
+            continue
+        else:
+            if char == "'" and not quote:
+                quote = "'"
+            elif char == '"':
+                quote = None if quote == '"' else '"'
+            out.append(char)
+        i += 1
+    return ''.join(out), inner
+
+
+def substitution_end(command, position):
+    """Позиция после «)», закрывающей $( (с учётом кавычек и вложенных скобок); нет — конец текста."""
+    depth, quote, size = 1, None, len(command)
+    while position < size:
+        char = command[position]
+        if quote:
+            if char == quote:
+                quote = None
+            elif char == '\\' and quote == '"':
+                position += 1
+        elif char == '\\':
+            position += 1
+        elif char in '"\'':
+            quote = char
+        elif char == '(':
+            depth += 1
+        elif char == ')':
+            depth -= 1
+            if not depth:
+                return position + 1
+        position += 1
+    return size
+
+
+def shell_words(command):
+    """Слова и операторы оболочки; кавычки сняты. Незакрытая кавычка — грубое деление."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=SHELL_PUNCTUATION)
+    lexer.whitespace = ' \t\r'
+    lexer.whitespace_split = True
+    lexer.commenters = ''
+    try:
+        raw = list(lexer)
+    except ValueError:
+        raw = re.findall(r'[();<>|&\n]+|[^\s();<>|&]+', command)
+    result = []
+    for token in raw:
+        if token and set(token) <= set(SHELL_PUNCTUATION):
+            result += split_operators(token, SHELL_OPERATORS)
+        else:
+            result.append(token)
+    return result
+
+
+def parse_commands(command):
+    """Простые команды (Simple) по порядку; команды из подстановок $(…) — после внешних.
+
+    > /dev/null, 2>&1 и >&2 — не запись в файл. 2> файл — тоже запись (для защиты .claude), но
+    не текст команды.
+    """
+    commands, text = [], command
+    while text:  # уровень вложенности за проход: лексер запускается по разу на уровень
+        text, inner = hide_substitutions(text)
+        commands += parse_simple(shell_words(text))
+        text = '\n'.join(inner)
+    return commands
+
+
+def parse_simple(tokens):
+    commands, parens, piped = [], '', False
+    words, outputs, inputs, streams, appends, herestrings, heredoc = [], [], [], [], [], [], False
+    i = 0
+    while i <= len(tokens):
+        token = tokens[i] if i < len(tokens) else ';'
+        following = tokens[i + 1] if i + 1 < len(tokens) else ''
+        if token in COMMAND_SEPARATORS:
+            if words or outputs or inputs:
+                commands.append(Simple(words, outputs, inputs, streams, appends, piped, heredoc, herestrings, parens))
+                parens = ''
+            if words or outputs or inputs or token in '()':
+                piped = token in ('|', '|&')
+            if token in '()':
+                parens += token
+            words, outputs, inputs, streams, appends, herestrings, heredoc = [], [], [], [], [], [], False
+        elif token in FILE_REDIRECTS:
+            if not (token == '>&' and (following.isdigit() or following == '-')) and following != '/dev/null':
+                outputs.append(following)
+                if token in ('>>', '&>>'):
+                    appends.append(following)
+                if words and len(words[-1]) == 1 and words[-1] in '023456789':
+                    streams.append(following)  # 2> файл: туда пишет не команда, а её ошибки
+            i += 1
+        elif token in ('<', '<<', '<<<', '<&'):
+            if token == '<':
+                inputs.append(following)
+            heredoc = heredoc or token == '<<'
+            if token == '<<<':
+                herestrings.append(following)
+            i += 1
+        else:
+            words.append(token)
+        i += 1
+    return commands
+
+
+def command_name(words):
+    """Настоящая команда без присваиваний, обёрток (sudo, env…) и слов оболочки (if, do…)."""
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if ASSIGNMENT.match(word) or os.path.basename(word) in WRAPPER_WORDS \
+                or (index and word.startswith('-')):
+            index += 1
+            continue
+        return os.path.basename(word), words[index + 1:]
+    return '', []
+
+
+def expand_home(word):
+    """~, $HOME, ${HOME} и $CLAUDE_CONFIG_DIR из окружения хука (тот же пользователь, что у команды)."""
+    def value(match):
+        name = match.group(1) or match.group(2)
+        return os.environ.get(name, match.group(0)) if name == 'CLAUDE_CONFIG_DIR' else os.path.expanduser('~')
+    word = re.sub(r'\$\{(HOME|CLAUDE_CONFIG_DIR)\}|\$(HOME|CLAUDE_CONFIG_DIR)(?!\w)', value, word)
+    return os.path.expanduser(word)
+
+
+def resolve_in(word, cwd):
+    """Абсолютный путь слова из команды в каталоге cwd; None — путь неизвестен (подстановка,
+    относительный путь в неизвестном каталоге)."""
+    word = expand_home(word)
+    if '$' in word or '`' in word or len(word) > MAX_PATH:
+        return None
+    if os.path.isabs(word):
+        return os.path.normpath(word)
+    path = os.path.normpath(os.path.join(cwd, word)) if cwd else None
+    return path if path and len(path) <= MAX_PATH else None
+
+
+def walk(commands, cwd):
+    """(простая команда, каталог, в котором она выполняется) по порядку.
+
+    cd, pushd/popd и подоболочка ( … ) меняют каталог. Каталог None — неизвестен: cd "$X",
+    cd - без известного прежнего.
+    """
+    oldpwd, stack, saved = None, [], []
+    for simple in commands:
+        for paren in simple.parens:
+            if paren == '(':
+                saved.append((cwd, oldpwd, list(stack)))
+            elif saved:
+                cwd, oldpwd, stack = saved.pop()
+        yield simple, cwd
+        name, args = command_name(simple.words)
+        operands = [a for a in args if a == '-' or not a.startswith(('-', '+'))]
+        if name == 'cd':
+            target = operands[0] if operands else '~'
+            oldpwd, cwd = cwd, oldpwd if target == '-' else resolve_in(target, cwd)
+        elif name == 'pushd' and operands:
+            stack.append(cwd)
+            oldpwd, cwd = cwd, resolve_in(operands[0], cwd)
+        elif name == 'popd' and stack:
+            oldpwd, cwd = cwd, stack.pop()
+
+
+class BashText:
+    """Текст Bash-команды одного вызова: тела heredoc убираются и команда разбирается один раз
+    для всех проверок."""
+
+    def __init__(self, command):
+        self.command = command
+
+    @functools.cached_property
+    def stripped(self):
+        return strip_heredocs(self.command)
+
+    @functools.cached_property
+    def commands(self):
+        """parse_commands текста без тел heredoc."""
+        return parse_commands(self.stripped)
+
+    @functools.cached_property
+    def bodies(self):
+        return heredoc_bodies(self.command)
+
+    @functools.cached_property
+    def with_shell_bodies(self):
+        """Команды и, если в команде есть оболочка (bash <<EOF), — команды из тел heredoc."""
+        if not any(command_name(c.words)[0] in SHELLS for c in self.commands):
+            return self.commands
+        return self.commands + [c for body in self.bodies for c in parse_commands(body)]
