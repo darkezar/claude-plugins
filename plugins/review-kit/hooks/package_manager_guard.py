@@ -119,11 +119,15 @@ _SPACE = r'[ \t]{0,40}'
 _QUIET = r'(?:[ \t]{1,40}2>[ \t]{0,40}(?:/dev/null|&1))?'  # $(git rev-parse --show-toplevel 2>/dev/null)
 _TOPLEVEL = (r'git(?:[ \t]{1,40}-C[ \t]{1,40}\.)?[ \t]{1,40}rev-parse[ \t]{1,40}--show-toplevel(?:[ \t]{1,40}--)?'
              + _QUIET)
-_CURRENT = r'(?:pwd(?:[ \t]{1,40}-[LP])?|realpath(?:[ \t]{1,40}-[eLPs])?[ \t]{1,40}\.)' + _QUIET
+_CURRENT = (r'(?:pwd(?:[ \t]{1,40}-[LP])?|realpath(?:[ \t]{1,40}-[eLPs])?[ \t]{1,40}\.'
+            r'|readlink[ \t]{1,40}-[efm][ \t]{1,40}\.)' + _QUIET)
 KNOWN_EXPANSION = re.compile(
     r'(?P<G>\$\(' + _SPACE + _TOPLEVEL + _SPACE + r'\)|`' + _SPACE + _TOPLEVEL + _SPACE + '`)'
     r'|(?P<P>\$\(' + _SPACE + _CURRENT + _SPACE + r'\)|`' + _SPACE + _CURRENT + _SPACE + r'`|\$\{PWD\}|\$PWD(?!\w))'
     r'|(?P<O>\$\{OLDPWD\}|\$OLDPWD(?!\w))|(?P<H>\$\{HOME\}|\$HOME(?!\w))|(?P<T>\$\{TMPDIR\}|\$TMPDIR(?!\w))')
+# $(cd public && pwd) — каталог public от текущего (как и $(cd public; pwd)).
+CD_THEN_PWD = re.compile(r'\$\(' + _SPACE + r'cd[ \t]{1,40}(?:--[ \t]{1,40})?([^\s;&|()$`\'"\\]{1,1000})' + _SPACE
+                         + r'(?:&&|;)' + _SPACE + _CURRENT + _SPACE + r'\)')
 # Путь длиннее или глубже не разрешаем через realpath: cd a;cd a;… иначе растёт квадратично.
 MAX_PATH = 4096
 MAX_DEPTH = 200
@@ -257,8 +261,11 @@ def shlex_tokens(line):
 
 
 def mark_known_expansions(command):
-    """$(pwd), $PWD, $(git rev-parse --show-toplevel), $HOME… -> метки, которые раскроет resolve."""
-    return KNOWN_EXPANSION.sub(lambda match: MARK + match.lastgroup + MARK, command.replace(MARK, ''))
+    """$(pwd), $PWD, $(git rev-parse --show-toplevel), $(cd dir && pwd), $HOME… -> метки, которые
+    раскроет resolve."""
+    command = CD_THEN_PWD.sub(lambda match: match.group(1) if match.group(1).startswith(('/', '~'))
+                              else MARK + 'P' + MARK + '/' + match.group(1), command.replace(MARK, ''))
+    return KNOWN_EXPANSION.sub(lambda match: MARK + match.lastgroup + MARK, command)
 
 
 def events(command):
@@ -338,7 +345,11 @@ def shell_script(args):
 
 
 def is_local_url(url):
-    """Адрес своей машины. С userinfo (http://localhost:x@evil.example.net/) — не свой: хост там другой."""
+    """Адрес своей машины. С userinfo (http://localhost:x@evil.example.net/) — не свой: хост там другой.
+    С обратной косой чертой тоже: curl и wget, в отличие от браузера, не читают «\\» как «/», и для
+    них http://localhost\\@evil.example.net/ — userinfo и чужой хост."""
+    if '\\' in url:
+        return False
     host = url_host(url) or ''
     return host in ('localhost', '127.0.0.1', '0.0.0.0', '::1') or host.endswith('.localhost')
 

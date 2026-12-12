@@ -665,14 +665,14 @@ class RobustnessTest(GuardCase):
             with self.subTest(env=env):
                 self.assertIsNone(self.bash(f"curl -o public/js/jq.js {JQUERY}", env=env))
 
-    def test_watchdog_asks_when_check_runs_too_long(self):
-        with mock.patch.object(sys.modules["_common"], "DEADLINE", 0.3), \
+    def test_time_budget_asks_when_check_runs_too_long(self):
+        with mock.patch.object(sys.modules["_common"], "BUDGET_SECONDS", 0.3), \
                 mock.patch.object(guard, "check", side_effect=lambda *args: time.sleep(5)):
             started = time.monotonic()
             decision = self.bash("true")
         self.assertLess(time.monotonic() - started, 2)
         self.assertAsks(decision)
-        self.assertIn("не успел", self.reason(decision))
+        self.assertIn("не уложился", self.reason(decision))
 
     def test_hook_error_asks_human_instead_of_passing(self):
         with mock.patch.object(guard, "check", side_effect=RuntimeError("boom")):

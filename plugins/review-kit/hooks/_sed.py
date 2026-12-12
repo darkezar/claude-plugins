@@ -7,7 +7,7 @@
 import collections
 import re
 
-from _common import MAX_SCAN, TooLarge, command_options, option_values
+from _common import MAX_SCAN, OverBudget, TooLarge, command_options, option_values
 
 SED_ADDRESS = re.compile(r'''\s*(?:\d+(?:~\d+)?|\$|/(?:\\.|[^/\\\n])*/[IM]{0,2}|\\(.)(?:\\.|(?!\1).)*\1[IM]{0,2})''')
 SED_STEP = re.compile(r'\s*[+~]\d+')
@@ -19,12 +19,15 @@ SED_SIMPLE = 'dDpPnNgGhHxlqQ=zF'
 SED_HARMLESS = 'dpl=qQzF'
 # Перебор регулярки при неудаче растёт как длина строки в степени (число неограниченных повторов
 # *, +, {n,} плюс один). Замер на Python 3.12: (.*)(.*)Z — 1 с на строке в 1000 знаков и больше 5 с
-# на 2000, .*Z — 0,02 с на 8000. Три повтора хук не запускает никогда, остальное — если оценка
-# суммы по строкам больше MAX_SED_COST (около секунды): тогда ask, а не таймаут.
-MAX_UNBOUNDED = 3
+# на 2000, .*Z — 0,02 с на 8000. Если оценка суммы по строкам больше MAX_SED_COST (порядка
+# секунды и больше), замена не запускается: это тот же исход, что и у бюджета времени (OverBudget,
+# ask), только без ожидания.
 MAX_SED_COST = 10 ** 9
 # -z/--null-data и -s/--separate меняют, что sed считает строкой: построчная модель им не верна.
 UNMODELED_OPTIONS = {'-z', '--null-data', '-s', '--separate'}
+MODELED_FLAGS = re.compile(r'[gpIi]*')
+# Образец без особых знаков BRE и ERE — просто строка: если её нет в файле, замена ничего не меняет.
+PLAIN_PATTERN = re.compile(r'[^\\.\[\]*^$+?(){}|]*')
 POSIX_CLASSES = {'alpha': 'a-zA-Z', 'digit': '0-9', 'alnum': 'a-zA-Z0-9', 'upper': 'A-Z', 'lower': 'a-z',
                  'space': r' \t\n\r\f\v', 'blank': r' \t', 'xdigit': '0-9A-Fa-f'}
 
@@ -249,19 +252,17 @@ def sed_regex(pattern, extended, ignore_case=False):
         else:
             out.append(char)
         position += 1
-    translated = ''.join(out)
-    if unbounded_repeats(translated) >= MAX_UNBOUNDED:
-        return None  # катастрофический перебор: не запускаем
     try:
-        return re.compile(translated, re.I if ignore_case else 0)
+        return re.compile(''.join(out), re.I if ignore_case else 0)
     except (re.error, OverflowError, RecursionError):
         return None
 
 
-def too_slow(regex, lines):
-    """Оценка перебора регулярки по строкам больше MAX_SED_COST."""
+def check_cost(regex, lines):
+    """Оценка перебора регулярки по строкам больше MAX_SED_COST — OverBudget: не уложится в бюджет."""
     power = unbounded_repeats(regex.pattern) + 1
-    return power > 1 and sum(len(line) ** power for line in lines) > MAX_SED_COST
+    if power > 1 and sum(len(line) ** power for line in lines) > MAX_SED_COST:
+        raise OverBudget(f'перебор регулярки sed {regex.pattern[:60]!r} на длинных строках')
 
 
 def unbounded_repeats(regex):
@@ -320,14 +321,17 @@ def sed_line_filter(address, extended, lines):
         return lambda index, line: index == len(lines) - 1
     match = re.fullmatch(r'/((?:\\.|[^/\\])*)/(I?)', address)
     regex = match and sed_regex(match.group(1).replace('\\/', '/'), extended, bool(match.group(2)))
-    return (lambda index, line: bool(regex.search(line))) if regex and not too_slow(regex, lines) else None
+    if not regex:
+        return None
+    check_cost(regex, lines)
+    return lambda index, line: bool(regex.search(line))
 
 
 def apply_sed(text, commands, extended):
     """Текст после sed-скрипта: построчные замены s; None — смоделировать нельзя.
 
-    Замена, перебор которой на этом файле не уложится в таймаут (см. MAX_SED_COST), тоже не
-    моделируется.
+    Замену, перебор которой на этом файле заведомо не уложится в бюджет времени (MAX_SED_COST),
+    хук не запускает: OverBudget, как при исчерпании бюджета.
     """
     if len(text) > MAX_SCAN:
         raise TooLarge(len(text))
@@ -340,15 +344,17 @@ def apply_sed(text, commands, extended):
                 return None
             continue
         _, pattern, replacement, flags, address = command
-        if not re.fullmatch(r'[gpIi]*', flags):
+        if not MODELED_FLAGS.fullmatch(flags):
             return None  # N-е вхождение, w файл, e, m — не моделируем
-        regex = sed_regex(pattern, extended, bool(re.search('[Ii]', flags)))
+        ignore_case = 'I' in flags or 'i' in flags
+        if pattern and not ignore_case and PLAIN_PATTERN.fullmatch(pattern) and pattern not in text:
+            continue  # строки нет в файле: замена ничего не меняет, регулярку не собираем
+        regex = sed_regex(pattern, extended, ignore_case)
         replace = sed_replacement(replacement)
         selected = sed_line_filter(address, extended, lines)
         if regex is None or replace is None or selected is None:
             return None
-        if too_slow(regex, lines):
-            return None
+        check_cost(regex, lines)
         count = 0 if 'g' in flags else 1
         lines = [regex.sub(replace, line, count=count) if selected(index, line) else line
                  for index, line in enumerate(lines)]

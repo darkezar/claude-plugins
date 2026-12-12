@@ -251,7 +251,7 @@ bash(3, TPG, "deny", "п. 16: &>, 1>, >|, &>> — запись в файл",
 PAGE = '<script src="/a.js"></script>\n<p>foo bar</p>\n'
 CDN = "https://cdn.example.com/b.js"
 SETTINGS_A = {".claude/settings.json": '{"model": "a"}'}
-PLUGIN_CACHE = "~/.claude/plugins/cache/darkezar/review-kit/0.10.1"
+PLUGIN_CACHE = "~/.claude/plugins/cache/darkezar/review-kit/0.10.2"
 OTHER_REPO = {"other-repo/.git/HEAD": "", "other-repo/index.html": SCRIPT + "\n"}
 BIG_PAGE = {"public/big.html": "<p>x</p>\n" * 130_000}  # больше 1 МБ
 

@@ -34,8 +34,8 @@ CLAUDE_PROJECT_DIR или рабочий каталог. Исключения в
 
 Общий код обоих хуков — в _common.py, защита файла исключений, .claude, настроек и плагина —
 в _settings_guard.py, движок sed — в _sed.py (рядом в этом каталоге).
-Если проверка упала, вход не разобрался или проверка не уложилась в 7 с, хук не пропускает
-действие молча, а просит человека проверить его.
+Если проверка упала, вход не разобрался или проверка не уложилась в бюджет времени (2,5 с),
+хук не пропускает действие молча, а просит человека проверить его.
 
 Переменные окружения:
   THIRD_PARTY_GUARD=off   выключить проверку
@@ -73,9 +73,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from _common import (  # noqa: E402
         COPIERS, FILE_TOOLS, INTERPRETERS, MAX_READ, MAX_SCAN, REMOTE_TARGET, SCRIPT_EXTENSIONS, STYLE_EXTENSIONS,
-        TAR_NAMES, WRITE_HINT, BashText, Reader, TooLarge, changed_texts, command_name, command_options, config_list,
+        TAR_NAMES, WRITE_HINT, BashText, TooLarge, changed_texts, command_name, command_options, config_list,
         copy_parts, curl_outputs, emit, file_path_of, git_subcommand, in_vendor_dir, option_values,
-        project_root, read_config, read_text, readable, run_hook, tar_extract, text_of, unzip_extract,
+        project_root, read_budgeted, read_config, read_text, readable, run_hook, tar_extract, text_of, unzip_extract,
         url_host, walk, wget_outputs, within,
     )
     from _sed import apply_sed, sed_commands, sed_script_and_files  # noqa: E402
@@ -443,6 +443,7 @@ class BashPlan:
         self.command, self.cwd = bash.command, cwd
         self.whole = []       # цели, содержимое которых — в тексте команды
         self.sed = []         # SedTarget по порядку
+        self.seds = set()     # уже записанные SedTarget
         self.copies = []      # (источник, цель, каталог ли)
         self.unseen = []      # (вид, цель): содержимое не видно
         self.downloads = []   # (вид, цель): curl/wget в страницу; вне проекта цели не проверяется
@@ -555,9 +556,13 @@ class BashPlan:
             else:
                 paths.append(absolute(word, here))
         paths = [p for p in paths if is_web_file(p)]
-        touched = {p for p in paths if self.written_before(p)}
+        touched = frozenset(p for p in paths if self.written_before(p))
         self.unseen += [(f'sed -i по маске: больше {MAX_COPY_FILES} файлов', p) for p in too_many]
-        self.sed.append(SedTarget(paths, [c for cs in commands for c in cs], call.extended, touched, call.unmodeled))
+        target = SedTarget(tuple(paths), tuple(c for cs in commands for c in cs), call.extended, touched,
+                           call.unmodeled)
+        if target not in self.seds:  # одинаковые sed в одной команде проверяются один раз
+            self.seds.add(target)
+            self.sed.append(target)
 
 
 class BashCheck:
@@ -566,9 +571,9 @@ class BashCheck:
     def __init__(self, cwd, bash):
         self.cwd, self.bash = cwd, bash
         self.configs, self.roots = {}, {}
-        self.reader = Reader()
         self.sources = {}  # (путь, хосты) -> находки источника копии
         self.checks = {}  # путь -> проверяется ли он (путь или None)
+        self.scans = {}  # (текст, хосты) -> находки: одинаковые вставки sed ищутся один раз
 
     def path(self, word):
         return os.path.abspath(os.path.join(self.cwd, os.path.expanduser(word)))
@@ -633,26 +638,35 @@ class BashCheck:
         if not paths:
             return []
         hosts = self.hosts(paths)
-        found = findings('\n'.join(c[1] for c in target.commands if c[0] == 'text'), hosts)
-        replaced = [f for c in target.commands if c[0] == 's' for f in findings(c[2], hosts)]
+        found = list(self.scan('\n'.join(c[1] for c in target.commands if c[0] == 'text'), hosts))
+        replaced = [f for c in target.commands if c[0] == 's' for f in self.scan(c[2], hosts)]
         for path in paths:
             if target.unmodeled or path in target.touched:
+                # Что окажется в файле к моменту sed, не видно: замена не судится по нынешнему файлу,
+                # а находки в ней — повод спросить, а не отклонить.
                 why = f'sed {target.unmodeled}' if target.unmodeled else 'sed по файлу, который команда записала раньше'
-                found += replaced + [Finding(f'{why}: результат хук не моделирует', '', path, False, 'ask')]
+                found.append(Finding(f'{why}: результат хук не моделирует', '', path, False, 'ask'))
                 continue
-            before = texts[path] if path in texts else self.reader.text(path)
+            before = texts[path] if path in texts else read_budgeted(path)
             after = apply_sed(before, target.commands, target.extended) \
                 if path in texts or os.path.isfile(path) else None
             if after is None:
                 found += replaced + [Finding('sed: результат хук не моделирует', '', path, False, 'ask')]
                 continue
             texts[path] = after
-            new = introduced(before, after, hosts)
+            new = introduced(before, after, hosts) if after != before else []
             found += new
             if replaced and not new:
                 found.append(Finding('sed: в замене чужой адрес, а в файле он сейчас не появляется', '',
                                      path, False, 'ask'))
         return found
+
+    def scan(self, text, hosts):
+        """findings с памятью на время проверки (тексты замен и вставок sed повторяются)."""
+        key = (text, frozenset(hosts))
+        if key not in self.scans:
+            self.scans[key] = findings(text, hosts)
+        return self.scans[key]
 
     def copy_findings(self, source, target, tree, created):
         """Копия в веб-файл или каталог проекта: читаем источник (маску и каталог — их веб-файлы, до
@@ -679,12 +693,14 @@ class BashCheck:
             return unseen
         single = not tree and len(paths) == 1 and not os.path.isdir(paths[0])
         hosts = self.hosts([target_path]) if not tree else self.config(target_path)[1][0]
+        if not all(map(readable, files)):
+            return unseen
+        for path in files:
+            read_budgeted(path)  # сначала весь объём в счёт бюджета: больше него — ask без поиска
         found = []
         for path in files:
-            if not readable(path):
-                return unseen
             if single:
-                found += introduced(self.reader.text(target_path), self.reader.text(path), hosts)
+                found += introduced(read_budgeted(target_path), read_budgeted(path), hosts)
             else:
                 found += self.source_findings(path, hosts)
         return found
@@ -692,7 +708,7 @@ class BashCheck:
     def source_findings(self, path, hosts):
         key = (os.path.realpath(path), frozenset(hosts))
         if key not in self.sources:
-            self.sources[key] = introduced('', self.reader.text(path), hosts)
+            self.sources[key] = introduced('', read_budgeted(path), hosts)
         return self.sources[key]
 
     def copy_sources(self, source, tree, root):

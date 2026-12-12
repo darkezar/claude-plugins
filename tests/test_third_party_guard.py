@@ -738,6 +738,21 @@ class SettingsTest(GuardCase):
         self.assertAsks(self.bash("jq '.disableAllHooks |= not' .claude/settings.json | sponge .claude/settings.json"))
 
 
+    def test_marketplace_removal_is_denied(self):
+        # Какие плагины в каталоге, хук не знает: вместе с ним может уйти и review-kit.
+        for command in ("claude plugin marketplace remove darkezar", "claude plugins marketplace rm other-catalog",
+                        "cd /tmp && claude plugin marketplace remove x"):
+            with self.subTest(command=command):
+                decision = self.bash(command)
+                self.assertDenied(decision)
+                self.assertIn("marketplace remove", self.reason(decision))
+                self.assertIn("review-kit", self.reason(decision))
+        for command in ("claude plugin marketplace list", "claude plugin marketplace add darkezar/claude-plugins",
+                        "claude plugin marketplace update darkezar", "git commit -m 'claude plugin marketplace remove'"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+
 class RobustnessTest(GuardCase):
     """Сбой, битый вход, таймаут и запуск настоящей командой: действие не проходит молча."""
 
@@ -865,15 +880,15 @@ class RobustnessTest(GuardCase):
                 self.write("src/big.js", content)
                 self.assertLess(time.monotonic() - started, 5)
 
-    def test_watchdog_asks_when_check_runs_too_long(self):
-        # Хук, который не уложился в таймаут hooks.json, Claude Code пропускает молча; сторож отвечает раньше.
-        with mock.patch.object(sys.modules["_common"], "DEADLINE", 0.3), \
+    def test_time_budget_asks_when_check_runs_too_long(self):
+        # Хук, который не уложился в таймаут hooks.json, Claude Code пропускает молча; бюджет отвечает раньше.
+        with mock.patch.object(sys.modules["_common"], "BUDGET_SECONDS", 0.3), \
                 mock.patch.object(guard, "check", side_effect=lambda *args: time.sleep(5)):
             started = time.monotonic()
             decision = self.write("page.html", "<p>x</p>")
         self.assertLess(time.monotonic() - started, 2)
         self.assertAsks(decision)
-        self.assertIn("не успел", self.reason(decision))
+        self.assertIn("не уложился", self.reason(decision))
 
     def test_catastrophic_sed_and_large_copy_ask_within_hook_timeout(self):
         command = next(c for c in hook_commands() if "third_party_guard" in c)

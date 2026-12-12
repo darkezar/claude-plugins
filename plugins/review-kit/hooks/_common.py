@@ -27,9 +27,10 @@ MAX_READ = 5 * 1024 * 1024  # больше не читаем: хук долже�
 MAX_SCAN = 1024 * 1024
 # Сколько всего хук читает с диска на одну проверку (копии, sed, патчи); больше — ask.
 READ_BUDGET = 4 * 1024 * 1024
-# Сторож времени: весь хук — не дольше этого, иначе ask. Таймаут хука в hooks.json — 10 с, а
-# хук, который не уложился в него, Claude Code пропускает молча.
-DEADLINE = 7.0
+# Бюджет времени на проверку (без запуска Python): дольше — ask. Таймаут хука в hooks.json — 10 с,
+# а хук, который не уложился в него, Claude Code пропускает молча. Обычная команда проверяется за
+# 5–50 мс; 2,5 с оставляют запас и на машине под нагрузкой, а весь процесс укладывается в 5 с.
+BUDGET_SECONDS = 2.5
 FILE_TOOLS = ('Write', 'Edit', 'MultiEdit')
 
 # Скрипты и стили: их скачивание и копирование в обход пакетного менеджера ведёт package_manager_guard.
@@ -57,39 +58,57 @@ class TooLarge(Exception):
     не проверить."""
 
 
-class HookTimeout(BaseException):
-    """Сработал сторож времени. BaseException: обычные except Exception внутри проверки его не глотают."""
+class OverBudget(BaseException):
+    """Проверка не уложилась в BUDGET_SECONDS или заведомо не уложится (args[0] — почему).
+    BaseException: обычные except Exception внутри проверки его не глотают."""
 
 
 # ---------- файлы, корень проекта, конфиг ----------
+
+class Reads:
+    """Прочитанное за один вызов хука: каждый файл читается с диска один раз, а копии, sed и
+    патчи вместе читают не больше READ_BUDGET."""
+
+    def __init__(self):
+        self.texts, self.charged, self.left = {}, set(), READ_BUDGET
+
+
+_reads = None  # Reads на время run_hook; вне его файлы читаются без кеша и бюджета
+
 
 def read_text(path, limit=MAX_READ):
     """Текст обычного файла (не FIFO, не устройство), не больше limit; иначе пустая строка."""
     try:
         real = os.path.realpath(path)
-        if not os.path.isfile(real):
-            return ''
-        with open(real, encoding='utf-8', errors='replace') as fh:
-            return fh.read(limit)
     except (OSError, ValueError):
         return ''
+    key = (real, limit)
+    if _reads is not None and key in _reads.texts:
+        return _reads.texts[key]
+    try:
+        if os.path.isfile(real):
+            with open(real, encoding='utf-8', errors='replace') as fh:
+                text = fh.read(limit)
+        else:
+            text = ''
+    except (OSError, ValueError):
+        text = ''
+    if _reads is not None:
+        _reads.texts[key] = text
+    return text
 
 
-class Reader:
-    """Чтение файлов за одну проверку: каждый файл читается один раз, всего не больше READ_BUDGET."""
-
-    def __init__(self, budget=READ_BUDGET):
-        self.cache, self.left = {}, budget
-
-    def text(self, path):
+def read_budgeted(path):
+    """read_text в счёт общего бюджета чтения: больше READ_BUDGET за вызов — TooLarge (ask)."""
+    text = read_text(path)
+    if _reads is not None:
         real = os.path.realpath(path)
-        if real not in self.cache:
-            text = read_text(real)
-            self.left -= len(text)
-            if self.left < 0:
-                raise TooLarge(READ_BUDGET - self.left)
-            self.cache[real] = text
-        return self.cache[real]
+        if real not in _reads.charged:
+            _reads.charged.add(real)
+            _reads.left -= len(text)
+            if _reads.left < 0:
+                raise TooLarge(READ_BUDGET - _reads.left)
+    return text
 
 
 def readable(path):
@@ -322,8 +341,8 @@ def read_payload():
     return payload
 
 
-class watchdog:
-    """Сторож времени на SIGALRM: через seconds в проверке поднимается HookTimeout.
+class time_budget:
+    """Бюджет времени на SIGALRM: через seconds в проверке поднимается OverBudget.
 
     Работает в главном потоке, где есть signal.setitimer (Linux, macOS); иначе ничего не делает.
     Сигнал прерывает и долгий перебор регулярки: модуль re проверяет сигналы во время поиска.
@@ -341,7 +360,7 @@ class watchdog:
 
     @staticmethod
     def fire(*_):
-        raise HookTimeout()
+        raise OverBudget()
 
     def __exit__(self, *_):
         if self.armed:
@@ -354,16 +373,21 @@ class watchdog:
 def run_hook(hook_name, decide, switches):
     """Каркас PreToolUse: decide(tool_name, tool_input, cwd) -> (решение, причина) или None.
 
-    Битый вход, ошибка проверки или проверка дольше DEADLINE не пропускают действие молча:
+    Битый вход, ошибка проверки или проверка дольше BUDGET_SECONDS не пропускают действие молча:
     решение ask с причиной.
     """
+    global _reads
     if is_disabled(*switches):
         return
+    _reads = Reads()
     try:
-        with watchdog(DEADLINE):
+        with time_budget(BUDGET_SECONDS):
             result = evaluate(hook_name, decide)
-    except HookTimeout:
-        result = ('ask', f'хук {hook_name} не успел проверить действие за {DEADLINE:g} с; проверь его вручную')
+    except OverBudget as error:
+        why = f' ({error.args[0]})' if error.args else ''
+        result = ('ask', f'хук {hook_name} не уложился в {BUDGET_SECONDS:g} с{why}: проверь действие вручную')
+    finally:
+        _reads = None
     if result:
         emit(*result)
 
@@ -660,16 +684,26 @@ def substitution_end(command, position):
     return size
 
 
+PLAIN_WORDS = re.compile(r'[();<>|&\n]+|[^\s();<>|&]+')
+
+
 def shell_words(command):
-    """Слова и операторы оболочки; кавычки сняты. Незакрытая кавычка — грубое деление."""
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=SHELL_PUNCTUATION)
-    lexer.whitespace = ' \t\r'
-    lexer.whitespace_split = True
-    lexer.commenters = ''
-    try:
-        raw = list(lexer)
-    except ValueError:
-        raw = re.findall(r'[();<>|&\n]+|[^\s();<>|&]+', command)
+    """Слова и операторы оболочки; кавычки сняты. Незакрытая кавычка — грубое деление.
+
+    Без кавычек и обратной косой черты shlex не нужен: те же слова даёт регулярка, а shlex на
+    длинной команде медленный (~5 мкс на символ).
+    """
+    if not re.search(r'["\'\\]', command):
+        raw = PLAIN_WORDS.findall(command)
+    else:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=SHELL_PUNCTUATION)
+        lexer.whitespace = ' \t\r'
+        lexer.whitespace_split = True
+        lexer.commenters = ''
+        try:
+            raw = list(lexer)
+        except ValueError:
+            raw = PLAIN_WORDS.findall(command)
     result = []
     for token in raw:
         if token and set(token) <= set(SHELL_PUNCTUATION):

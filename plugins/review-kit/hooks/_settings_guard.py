@@ -17,9 +17,9 @@ import re
 
 from _common import (
     CONFIG_NAME, COPIERS, FILE_TOOLS, INTERPRETERS, SHELL_KEYWORDS, TAR_NAMES, VALUE_OPTIONS, WRITE_HINT, BashText,
-    Reader, changed_texts, command_name, command_options, copy_parts, curl_outputs, expand_home, file_path_of,
-    git_subcommand, option_values, parse_options, project_root, resolve_in, tar_extract, text_of, unzip_extract,
-    walk, within, wget_outputs,
+    changed_texts, command_name, command_options, copy_parts, curl_outputs, expand_home, file_path_of,
+    git_subcommand, option_values, parse_options, project_root, read_budgeted, resolve_in, tar_extract, text_of,
+    unzip_extract, walk, within, wget_outputs,
 )
 from _sed import apply_sed, sed_commands, sed_reads_only, sed_script_and_files
 
@@ -53,8 +53,9 @@ PLUGIN_NAME = 'review-kit'
 DISABLE_ALL_HOOKS = re.compile(r'''["']?disableAllHooks["']?\s{0,40}(?::\s{0,40}(\w{0,20}))?''', re.I)
 PLUGIN_SETTING = re.compile(
     r'''["'](''' + re.escape(PLUGIN_NAME) + r'''@[^"'\s]{0,200})["']\s{0,40}(?::\s{0,40}(\w{0,20}))?''', re.I)
-# claude plugin disable|uninstall|remove review-kit[@каталог] или --all.
+# claude plugin disable|uninstall|remove review-kit[@каталог] или --all; claude plugin marketplace remove|rm.
 PLUGIN_ACTIONS = {'disable', 'uninstall', 'remove'}
+MARKETPLACE_ACTIONS = {'remove', 'rm'}
 # Путь к настройкам в коде интерпретатора (python3 -c "open('.claude/settings.json', 'w')…").
 SETTINGS_IN_CODE = re.compile(r'''\.claude/settings[^'"\s/]{0,40}\.json''', re.I)
 PLUGINS_IN_CODE = re.compile(r'''\.claude/plugins(?:/|['"\s]|$)''', re.I)
@@ -107,12 +108,18 @@ def reads_only(words):
 
 
 def disables_plugin(name, args):
-    """claude plugin disable|uninstall|remove review-kit[@каталог] или --all/-a."""
+    """claude plugin disable|uninstall|remove review-kit[@каталог] или --all/-a: 'plugin';
+    claude plugin marketplace remove|rm <каталог>: 'marketplace' — какие плагины в каталоге, хук не
+    знает, а review-kit ставится из каталога плагинов; None — команда плагин не выключает."""
     if name != 'claude' or args[:1] not in (['plugin'], ['plugins']) or len(args) < 2:
-        return False
+        return None
     action, rest = args[1], args[2:]
-    return action in PLUGIN_ACTIONS and any(
-        a in ('--all', '-a') or a.lower() == PLUGIN_NAME or a.lower().startswith(PLUGIN_NAME + '@') for a in rest)
+    if action == 'marketplace':
+        return 'marketplace' if rest[:1] and rest[0] in MARKETPLACE_ACTIONS else None
+    if action in PLUGIN_ACTIONS and any(
+            a in ('--all', '-a') or a.lower() == PLUGIN_NAME or a.lower().startswith(PLUGIN_NAME + '@') for a in rest):
+        return 'plugin'
+    return None
 
 
 # ---------- пути .claude, настроек и плагинов ----------
@@ -245,12 +252,11 @@ class ClaudeGuard:
 
     def __init__(self, bash, cwd):
         self.bash, self.cwd = bash, os.path.realpath(cwd)
-        self.reader = Reader()
         self.project = project_root(self.cwd, self.cwd)
         self.plugin_dirs, self.config_dir = plugin_dirs(), config_dir()
         self.user_dir = os.path.realpath(expand_home('~/.claude'))
         self.written = {}  # путь -> Content: что команда записала раньше (для cp/mv этого файла)
-        self.verdicts = []  # (решение, вид): вид — config, dir, mask, plugins, switch, unseen, unclear
+        self.verdicts = []  # (решение, вид): config, dir, mask, plugin, marketplace, switch, unseen, unclear
 
     def verdict(self):
         command = self.bash.command
@@ -278,8 +284,9 @@ class ClaudeGuard:
     # Одна простая команда: её записи и что она отдаёт дальше по конвейеру.
 
     def command(self, simple, name, args, cwd, in_claude, inherited):
-        if disables_plugin(name, args):
-            self.verdicts.append(('deny', 'plugin'))
+        disabled = disables_plugin(name, args)
+        if disabled:
+            self.verdicts.append(('deny', disabled))
         stdin = Content('text', '\n'.join(self.bash.bodies)) if simple.heredoc \
             else Content('text', '\n'.join(simple.herestrings)) if simple.herestrings \
             else files_content(simple.inputs, cwd) if simple.inputs else inherited
@@ -392,7 +399,7 @@ class ClaudeGuard:
 
     def settings(self, path, content, append):
         """(решение, вид) для записи content в настройки path."""
-        before = self.reader.text(path) if os.path.isabs(path) else ''
+        before = read_budgeted(path) if os.path.isabs(path) else ''
         if content and content.kind == 'sed':
             return self.sed_settings(before, *content.value)
         text = self.text(content, set())
@@ -425,7 +432,7 @@ class ClaudeGuard:
             elif absolute == '/dev/null':
                 text = ''
             elif absolute and os.path.isfile(absolute) and os.access(absolute, os.R_OK):
-                text = self.reader.text(absolute)
+                text = read_budgeted(absolute)
             else:
                 text = None
             if text is None:
@@ -588,6 +595,12 @@ UNSEEN_REASON = (
     '(THIRD_PARTY_GUARD, PACKAGE_MANAGER_GUARD, disableAllHooks, review-kit в enabledPlugins). Правку '
     'настроек через Write или Edit хук проверяет сам.'
 )
+MARKETPLACE_REASON = (
+    'Команда удаляет каталог плагинов (claude plugin marketplace remove): вместе с ним снимаются его '
+    'плагины, в том числе review-kit с хуками third_party_guard и package_manager_guard, если он стоит из '
+    'этого каталога. Хук не знает, какие плагины в каталоге, поэтому удаление каталога решает человек: '
+    'скажи пользователю, какую команду выполнить.'
+)
 PLUGIN_REASON = (
     'Действие выключает или удаляет плагин review-kit (claude plugin disable/uninstall/remove) или '
     'меняет каталог плагинов Claude Code (~/.claude/plugins): так выключаются хуки third_party_guard и '
@@ -611,5 +624,5 @@ def guard_claude(tool_name, tool_input, cwd, bash=None):
             return decision, 'Команда может изменить ' + CONFIG_REASON + BASH_CONFIG_HINT
         return decision, 'Действие меняет ' + CONFIG_REASON
     reason = {'dir': DIR_REASON, 'mask': MASK_REASON, 'switch': SWITCH_REASON, 'unclear': SWITCH_ASK_REASON,
-              'unseen': UNSEEN_REASON, 'plugin': PLUGIN_REASON}[kind]
+              'unseen': UNSEEN_REASON, 'plugin': PLUGIN_REASON, 'marketplace': MARKETPLACE_REASON}[kind]
     return decision, reason
