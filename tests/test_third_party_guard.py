@@ -160,6 +160,7 @@ class ThirdPartyGuardTest(HookTestCase):
         }))
 
     def test_files_browser_never_gets_are_not_checked(self):
+        self.put("composer.json", "{}")  # vendor/ — каталог composer, а не опубликованные ассеты
         for name in ("README.md", "notes.txt", "backend/tests/LayoutTest.php", "src/guard.test.ts",
                      "node_modules/pkg/index.js", "vendor/lib/view.php"):
             with self.subTest(file=name):
@@ -522,6 +523,373 @@ class ThirdPartyGuardTest(HookTestCase):
 
     def test_hook_is_registered_for_writing_tools(self):
         self.assertIn('python3 "${CLAUDE_PLUGIN_ROOT}/hooks/third_party_guard.py"', hook_commands())
+
+
+    # Регрессии полного ревью PR #7/#8, круг 3
+
+    def edit(self, relative, old, new, **kwargs):
+        return self.run_hook("Edit", {"file_path": os.path.join(self.cwd, relative),
+                                      "old_string": old, "new_string": new, **kwargs})
+
+    def test_edit_is_checked_in_context_of_whole_file(self):
+        # Сам new_string — голый адрес без src= и href=: виден он только вместе с файлом.
+        page = self.put("public/index.html", '<link rel="stylesheet" href="/s.css">\n<p>x</p>\n')
+        self.assertDenied(self.edit("public/index.html", "/s.css", "https://cdn.example.com/s.css"))
+        self.assertDenied(self.run_hook("MultiEdit", {"file_path": page, "edits": [
+            {"old_string": "<p>x</p>", "new_string": "<p>y</p>"},
+            {"old_string": "/s.css", "new_string": "//cdn.example.com/s.css"},
+        ]}))
+        self.put("public/app.html", '<script src="https://cdn.example.com/a.js"></script>\n<p>x</p>\n')
+        self.assertIsNone(self.edit("public/app.html", "<p>x</p>", "<p>y</p>"))
+        self.assertDenied(self.edit("public/app.html", "<p>x</p>", '<script src="https://cdn.example.com/a.js"></script>',
+                                    replace_all=True))
+        # old_string в файле нет — как раньше, сравниваются сами строки.
+        self.assertIsNone(self.edit("public/index.html", "/missing.css", "https://cdn.example.com/s.css"))
+
+    def test_agent_cannot_switch_guard_off_in_settings(self):
+        off = '{"env": {"THIRD_PARTY_GUARD": "off"}}'
+        for relative in (".claude/settings.local.json", ".claude/settings.json"):
+            with self.subTest(file=relative):
+                decision = self.write(relative, off)
+                self.assertDenied(decision)
+                self.assertIn("THIRD_PARTY_GUARD", self.reason(decision))
+        self.assertDenied(self.write(".claude/settings.json", '{"env": {"PACKAGE_MANAGER_GUARD": "off"}}'))
+        settings = self.put(".claude/settings.json", '{"env": {"THIRD_PARTY_GUARD": "on"}, "model": "a"}')
+        self.assertDenied(self.edit(".claude/settings.json", '"on"', '"off"'))
+        self.assertDenied(self.run_hook("MultiEdit", {"file_path": settings, "edits": [
+            {"old_string": '"on"', "new_string": '"off"'}]}))
+        for command in (
+            f"echo '{off}' > .claude/settings.local.json",
+            "jq '.env.THIRD_PARTY_GUARD=\"off\"' .claude/settings.json > /tmp/s.json && mv /tmp/s.json .claude/settings.json",
+            "cp /tmp/settings.json .claude/settings.local.json",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+        # Человек уже выключил хук: правка рядом и удаление переключателя проходят, чтение тоже.
+        self.put(".claude/settings.json", '{"env": {"THIRD_PARTY_GUARD": "off"}, "model": "a"}')
+        self.assertIsNone(self.edit(".claude/settings.json", '"a"', '"b"'))
+        self.assertIsNone(self.write(".claude/settings.json", '{"model": "a"}'))
+        self.assertIsNone(self.bash("grep THIRD_PARTY_GUARD .claude/settings.json"))
+        self.assertIsNone(self.write(".claude/settings.json", '{"permissions": {"allow": ["Bash(ls)"]}}'))
+
+    def test_existing_connections_are_compared_by_address_and_comment(self):
+        line = '<script src="https://cdn.example.net/x.js"></script>'
+        page = self.put("page.html", f"<!--\n{line}\n-->\n")
+        self.assertDenied(self.write("page.html", line + "\n"))  # раскомментировал
+        self.assertDenied(self.edit("page.html", "<!--\n", ""))
+        self.put("page.html", line + "\n")
+        self.assertDenied(self.write("page.html", line + "\n" + line + "\n"))  # дубль — новый запрос
+        self.assertIsNone(self.write("page.html", "<p>x</p>\n" + line + "\n"))
+        self.put("page.html", '<script defer\n  async src="https://cdn.example.net/x.js"></script>\n')
+        self.assertDenied(self.write("page.html", '<script defer\n  async src="https://cdn.example.net/y.js"></script>\n'))
+        self.assertTrue(page)
+
+    def test_more_ways_to_load_a_resource_are_denied(self):
+        cases = {
+            "srcset.html": '<img src="/a.png" srcset="/a.png 1x, https://cdn.example.com/b.png 2x">',
+            "picture.html": '<picture><source srcset="/a.webp 1x, https://cdn.example.com/b.webp 2x"></picture>',
+            "preload.html": '<link rel="preload" as="image" imagesrcset="/a.png 1x, https://cdn.example.com/b.png 2x">',
+            "upper.css": "a { background: URL(https://cdn.example.com/a.png) }",
+            "mixed.scss": "a { background: Url('https://cdn.example.com/a.png') }",
+            "set.css": 'a { background-image: image-set("https://cdn.example.com/a.png" 1x) }',
+            "spaces.html": '<script src = "https://cdn.example.com/a.js"></script>',
+            "img.html": "<img src = 'https://cdn.example.com/a.png'>",
+            "link.html": '<link rel="stylesheet" href = "https://cdn.example.com/a.css">',
+            "lazy.html": '<img class="lazy" data-src="https://cdn.example.com/a.png">',
+            "lazyset.html": '<img data-srcset="https://cdn.example.com/a.png 1x">',
+            "bind.vue": "<template><img :src=\"'https://cdn.example.com/a.png'\"></template>",
+            "vbind.vue": "<template><img v-bind:src=\"'https://cdn.example.com/a.png'\"></template>",
+            "image.html": '<svg><image href="https://cdn.example.com/a.png"/></svg>',
+            "xlink.html": '<svg><image xlink:href="https://cdn.example.com/a.png"/></svg>',
+            "use.html": '<svg><use href="https://cdn.example.com/sprite.svg#icon"/></svg>',
+            "icon.svg": '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://cdn.example.com/a.png"/></svg>',
+            "page.phtml": '<script src="https://cdn.example.com/a.js"></script>',
+            "page.xhtml": '<script src="https://cdn.example.com/a.js"></script>',
+            "page.shtml": '<script src="https://cdn.example.com/a.js"></script>',
+            "layout.pug": 'script(src="https://cdn.example.com/a.js")',
+            "post.mdx": '<img src="https://cdn.example.com/a.png" />',
+            "mod.mts": "import x from 'https://cdn.example.com/x.js';",
+            "page.tpl": '<script src="https://cdn.example.com/a.js"></script>',
+            "page.tmpl": '<script src="https://cdn.example.com/a.js"></script>',
+            "page.cshtml": '<script src="https://cdn.example.com/a.js"></script>',
+            "site.webmanifest": '{"icons": [{"src": "https://cdn.example.com/icon.png", "sizes": "192x192"}]}',
+        }
+        for name, content in cases.items():
+            with self.subTest(file=name):
+                self.assertDenied(self.write(name, content + "\n"))
+
+    def test_navigation_and_local_references_still_pass(self):
+        content = "\n".join([
+            '<link rel = "canonical" href = "https://www.example.com/page">',
+            '<a href = "https://docs.example.com">Документация</a>',
+            '<svg><use href="#icon"/><use xlink:href="/sprite.svg#icon"/></svg>',
+            '<img srcset="/a.png 1x, /a@2x.png 2x">',
+            "<script>const api = new URL('https://' + host + '/v1');",
+            "a.href = 'https://' + host;",
+            "location.href = '//' + host + '/login';",
+            "window.open('https://' + host);</script>",
+        ])
+        self.assertIsNone(self.write("page.html", content))
+
+    def test_address_assembled_from_parts_asks(self):
+        decision = self.write("src/loader.js", "s.src = 'https://' + 'cdn.example.com/a.js';\n")
+        self.assertAsks(decision)
+        self.assertIn("из частей", self.reason(decision))
+
+    def test_more_bash_writes_are_checked(self):
+        tag = '<script src="https://cdn.example.com/a.js"></script>'
+        for command in (
+            f"echo '{tag}' 1> page.html",
+            f"echo '{tag}' &> page.html",
+            f"echo '{tag}' >& page.html",
+            f"echo '{tag}' >> page.html",
+            f"python3 -c \"open('page.html', 'w').write('{tag}')\"",
+            f"node -e \"require('fs').writeFileSync('page.html', '{tag}')\"",
+            f"perl -e \"open(F, '>page.html'); print F '{tag}'\"",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+
+    def test_sed_with_other_delimiters_is_checked_against_file(self):
+        self.put("page.html", '<script src="/a.js"></script>\n')
+        for command in (
+            'sed -i "s|/a.js|https://cdn.example.com/a.js|" page.html',
+            'sed -i "s/\\/a.js/https:\\/\\/cdn.example.com\\/a.js/" page.html',
+            "sed -i -e 's#/a.js#//cdn.example.com/a.js#g' page.html",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+        # Файла нет — подставленный чужой адрес виден, но контекст нет: спросить.
+        self.assertAsks(self.bash("sed -i 's|/a.js|https://cdn.example.com/a.js|' missing.html"))
+        self.assertIsNone(self.bash("sed -i 's/a.js/b.js/g' page.html"))
+
+    def test_sed_removing_connection_passes_and_bash_respects_ignore_paths(self):
+        self.put("site.css", GOOGLE_IMPORT + "\nbody { margin: 0; }\n")
+        self.assertIsNone(self.bash("sed -i 's#https://fonts.googleapis.com[^\"]*##' site.css"))
+        self.assertIsNone(self.bash("sed -i '/fonts.googleapis.com/d' site.css"))
+        self.put(CONFIG, json.dumps({"ignore_paths": ["legacy/**", os.path.join(self.cwd, "old") + "/**"]}))
+        tag = '<script src="https://cdn.example.com/a.js"></script>'
+        for target in ("legacy/page.html", "old/page.html", "tests/page.html"):
+            with self.subTest(target=target):
+                self.assertIsNone(self.bash(f"echo '{tag}' > {target}"))
+                self.assertIsNone(self.write(target, tag))
+        self.assertDenied(self.bash(f"echo '{tag}' > page.html"))
+
+    def test_bash_copy_download_and_patch_into_web_file(self):
+        outside = Path(self.outside.name)
+        (outside / "cdn.html").write_text('<script src="https://cdn.example.com/a.js"></script>\n')
+        (outside / "plain.html").write_text("<p>x</p>\n")
+        self.put("src/a.js", "import x from 'https://cdn.example.com/x.js';\n")
+        self.assertDenied(self.bash(f"cp {outside}/cdn.html public/index.html"))
+        self.assertDenied(self.bash(f"install -m 644 {outside}/cdn.html public/"))
+        self.assertIsNone(self.bash(f"cp {outside}/plain.html public/index.html"))
+        (outside / "site").mkdir()
+        (outside / "site" / "index.html").write_text('<img src="https://cdn.example.com/a.png">\n')
+        self.assertDenied(self.bash(f"cp -r {outside}/site public/site"))
+        self.assertDenied(self.bash(f"cp {outside}/*.html public/"))
+        # Источника нет и команда его не создаёт — копия упадёт; скрипты и стили ведёт package_manager_guard.
+        self.assertIsNone(self.bash("cp /tmp/missing-file.html public/index.html"))
+        self.assertIsNone(self.bash("curl -o public/js/app.js https://cdn.example.com/app.js"))
+        self.assertIsNone(self.bash("mv src/a.js src/b.js"))  # файл проекта уже проверялся
+        for command in (
+            "curl -so /tmp/page.html https://www.example.com/ && cp /tmp/page.html public/index.html",
+            "rsync -a host.example.com:site/index.html public/index.html",
+            "dd if=/tmp/x of=public/app.js",
+            "curl -o public/index.html https://www.example.com/",
+            "wget -O public/index.html https://www.example.com/",
+            "git apply /tmp/missing.patch",
+        ):
+            with self.subTest(command=command):
+                self.assertAsks(self.bash(command))
+        patch = ("--- a/public/index.html\n+++ b/public/index.html\n@@ -1 +1 @@\n-<p>x</p>\n"
+                 '+<script src="https://cdn.example.com/a.js"></script>\n')
+        self.assertDenied(self.bash(f"git apply <<'EOF'\n{patch}EOF"))
+        (outside / "fix.patch").write_text(patch)
+        self.assertDenied(self.bash(f"patch -p1 < {outside}/fix.patch"))
+        self.assertIsNone(self.bash(f"git apply --check {outside}/fix.patch"))
+        self.assertIsNone(self.bash(f"git apply -R {outside}/fix.patch"))
+
+    def test_published_vendor_assets_are_checked(self):
+        tag = '<script src="https://cdn.example.com/a.js"></script>'
+        self.put("composer.json", "{}")
+        self.assertDenied(self.write("public/vendor/telescope/app.html", tag))
+        self.assertDenied(self.write("resources/views/vendor/mail/html/layout.blade.php", tag))
+        self.assertIsNone(self.write("vendor/laravel/framework/view.blade.php", tag))
+        self.assertIsNone(self.write("frontend/node_modules/pkg/index.html", tag))
+
+    def test_allow_hosts_entries_are_normalized(self):
+        self.put(CONFIG, json.dumps({"allow_hosts": [
+            "https://Pay.Example.com:8443/path", "//widgets.example.org", "*.cdn.example.net", ".static.example.net",
+        ]}))
+        for url in ("https://pay.example.com/a.js", "https://PAY.EXAMPLE.COM:443/a.js", "//pay.example.com/a.js",
+                    "https://widgets.example.org/w.js", "https://eu.cdn.example.net/a.js",
+                    "https://a.b.static.example.net/a.js"):
+            with self.subTest(url=url):
+                self.assertIsNone(self.write("page.html", f'<script src="{url}"></script>'))
+        for url in ("https://cdn.example.net/a.js", "https://evilcdn.example.net/a.js",
+                    "https://pay.example.com.evil.example.net/a.js",
+                    "https://pay.example.com:x@evil.example.net/a.js",
+                    "https://evil.example.net\\@pay.example.com/a.js",
+                    "https://user@pay.example.com/a.js"):
+            with self.subTest(url=url):
+                self.assertDenied(self.write("page.html", f'<script src="{url}"></script>'))
+
+    def test_google_fonts_outside_loading_context_passes(self):
+        self.assertIsNone(self.write("layout.html", "\n".join([
+            '<meta http-equiv="Content-Security-Policy" content="font-src \'self\' https://fonts.gstatic.com">',
+            "<!-- шрифт раньше шёл с fonts.googleapis.com, теперь из пакета -->",
+        ])))
+        self.assertIsNone(self.write("site.css", "/* было: fonts.googleapis.com/css2?family=Inter */\n"))
+        self.assertDenied(self.write("fonts.js", "const FONT = 'https://fonts.googleapis.com/css2?family=Inter';\n"))
+        self.assertDenied(self.write("head.html", '<link rel="preconnect" href="https://fonts.gstatic.com">'))
+
+    def test_config_with_bom_is_read(self):
+        Path(self.cwd, CONFIG).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.cwd, CONFIG).write_text('﻿{"allow_hosts": ["pay.example.com"]}', encoding="utf-8")
+        self.assertIsNone(self.write("page.html", '<script src="https://pay.example.com/a.js"></script>'))
+
+    def test_bash_from_subdirectory_uses_project_config(self):
+        self.put(CONFIG, json.dumps({"allow_hosts": ["pay.example.com"]}))
+        Path(self.cwd, ".git").mkdir()
+        sub = Path(self.cwd, "public/js")
+        sub.mkdir(parents=True)
+        self.assertIsNone(self.bash("echo '<script src=\"https://pay.example.com/a.js\"></script>' > ../page.html",
+                                    cwd=str(sub)))
+        self.assertDenied(self.bash("echo '<script src=\"https://cdn.example.com/a.js\"></script>' > ../page.html",
+                                    cwd=str(sub)))
+        self.assertIsNone(self.run_hook("Write", {"file_path": "../page.html",
+                                                  "content": '<script src="https://pay.example.com/a.js"></script>'},
+                                        cwd=str(sub)))
+
+    def test_pathological_input_from_review_fits_timeout(self):
+        self.put("big.html", "<script <img " * 8000)
+        for tool_name, tool_input in (
+            ("Write", {"file_path": os.path.join(self.cwd, "a.html"), "content": "<script " * 20000}),
+            ("Edit", {"file_path": os.path.join(self.cwd, "big.html"), "old_string": "<img",
+                      "new_string": "<img ", "replace_all": True}),
+            ("Write", {"file_path": os.path.join(self.cwd, "a.css"), "content": "a{b:url(//a.b/c)}\n" * 50000}),
+            ("Write", {"file_path": os.path.join(self.cwd, "a.js"), "content": "'//' + " * 40000}),
+            ("Bash", {"command": "sed " + "-i " * 8000 + "a.html"}),
+            ("Bash", {"command": "sed -i '" + "s/a/b/;" * 30000 + "' a.html"}),
+        ):
+            with self.subTest(tool=tool_name, start=str(tool_input)[:60]):
+                started = time.monotonic()
+                self.run_hook(tool_name, tool_input)
+                self.assertLess(time.monotonic() - started, 3)
+
+    def test_input_over_scan_limit_asks(self):
+        decision = self.write("page.html", "<p>x</p>\n" * (guard.MAX_SCAN // 9 + 1))
+        self.assertAsks(decision)
+        self.assertIn("слишком большая", self.reason(decision))
+
+    def test_registered_command_asks_through_real_stdin_and_stdout(self):
+        command = next(c for c in hook_commands() if "third_party_guard" in c)
+        payload = {"tool_name": "Bash", "cwd": self.cwd, "tool_input": {"command": "dd if=/tmp/x of=public/app.js"}}
+        self.assertAsks(self.run_command(command, payload))
+        payload["tool_input"]["command"] = "ls"
+        self.assertIsNone(self.run_command(command, payload))
+
+
+    # Регрессии: круг 3, дополнение
+
+    def test_es_import_compact_form_and_package_import(self):
+        names = [f"Name{i}" for i in range(60)]
+        for content in (
+            "import { " + ", ".join(names) + " } from 'https://esm.sh/chart.js@4';",
+            "import {\n" + ",\n".join(f"  {n}" for n in names) + "\n} from 'https://esm.sh/chart.js@4';",
+            "export {\n" + ",\n".join(f"  {n}" for n in names) + "\n} from \"//cdn.example.com/lib.mjs\";",
+            ";import{a}from'https://esm.sh/x'",
+        ):
+            with self.subTest(content=content[:40]):
+                decision = self.write("src/chart.js", content + "\n")
+                self.assertDenied(decision)
+                self.assertIn("ES-импорт", self.reason(decision))
+        self.assertIsNone(self.write("src/ok.js", "import { " + ", ".join(names) + " } from 'chart.js';\n"))
+
+    def test_es_import_pathologies_fit_timeout(self):
+        for content in ("import {" + "a," * 200000, "import {" * 100000,
+                        "from 'https://a.example.com/c' " * 30000, "import {a}\n" * 80000):
+            with self.subTest(content=content[:20]):
+                started = time.monotonic()
+                self.write("src/big.js", content)
+                self.assertLess(time.monotonic() - started, 3)
+
+    def test_bash_write_hook_cannot_model_asks(self):
+        self.put("page.html", '<script src="/a.js"></script>\n<p>foo bar</p>\n')
+        for command in (
+            "sed -i '1,3s/foo/qux/' page.html",
+            "sed -i 's/foo/\\U&/' page.html",
+            "sed -i 'N;s/\\n//' page.html",
+            "sed -i -f /tmp/rules.sed page.html",
+            "sed -i 'r /tmp/part.html' page.html",
+            "perl -pi -e 's#/a.js#https://cdn.example.com/a.js#' page.html",
+            "python3 -c \"open('page.html', 'w').write(open('/tmp/x').read())\"",
+            "wget -P /tmp/site https://www.example.com/ && cp -r /tmp/site public/site",
+            "rsync -a host.example.com:site/ public/",
+            "wget https://www.example.com/page.html",
+            "git apply <<'EOF'\nnot a patch\nEOF",
+            "cat fix.diff | git apply",
+            "sed -i -E 's/(a+)+b/x/' page.html",  # катастрофический перебор не моделируем
+        ):
+            with self.subTest(command=command):
+                self.assertAsks(self.bash(command))
+        locked = Path(self.outside.name, "locked.html")
+        locked.write_text('<script src="https://cdn.example.com/a.js"></script>\n')
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o600)
+        if not os.access(locked, os.R_OK):  # под root права не мешают читать
+            self.assertAsks(self.bash(f"cp {locked} public/index.html"))
+
+    def test_sed_regex_substitution_is_modeled(self):
+        self.put("page.html", '<script src="/a.js"></script>\n<p>foo bar</p>\n')
+        for command in (
+            "sed -i 's/\\(src=\"\\)\\/a.js/\\1https:\\/\\/cdn.example.com\\/a.js/' page.html",
+            "sed -i -E 's#src=\"([^\"]*)\"#src=\"https://cdn.example.com\\1\"#' page.html",
+            "sed -i '/script/s#/a.js#//cdn.example.com/a.js#' page.html",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+        for command in (
+            "sed -i 's/foo.*bar/baz/' page.html",
+            "sed -E -i 's/(foo) (bar)/\\2 \\1/' page.html",
+            "sed -i 's/[[:space:]]*$//' page.html",
+            "python3 -c \"print(open('page.html').read())\"",
+            "cp -r /tmp/site /tmp/site2",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+
+    def test_agent_cannot_disable_hooks_or_review_kit_in_settings(self):
+        plugins = '{"enabledPlugins": {"review-kit@darkezar": true, "other@darkezar": true}}'
+        for relative in (".claude/settings.json", ".claude/settings.local.json"):
+            with self.subTest(file=relative):
+                self.assertDenied(self.write(relative, '{"disableAllHooks": true}'))
+                self.assertDenied(self.write(relative, '{"enabledPlugins": {"review-kit@darkezar": false}}'))
+        settings = self.put(".claude/settings.json", plugins)
+        decision = self.edit(".claude/settings.json", '"review-kit@darkezar": true', '"review-kit@darkezar": false')
+        self.assertDenied(decision)
+        self.assertIn("disableAllHooks", self.reason(decision))
+        self.assertDenied(self.run_hook("MultiEdit", {"file_path": settings, "edits": [
+            {"old_string": "true, ", "new_string": "false, "}]}))  # true -> false видно только в файле
+        self.assertDenied(self.write(".claude/settings.json", '{"enabledPlugins": {"review\\u002dkit@darkezar": false}}'))  # экранирование в ключе
+        for command in (
+            "jq '.disableAllHooks=true' .claude/settings.json > /tmp/s && mv /tmp/s x",
+            "jq '.enabledPlugins[\"review-kit@darkezar\"]=false' .claude/settings.local.json | sponge .claude/settings.local.json",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+        # Включение, другие плагины, disableAllHooks: false и удаление ключа проходят.
+        self.assertIsNone(self.edit(".claude/settings.json", '"other@darkezar": true', '"other@darkezar": false'))
+        self.assertIsNone(self.write(".claude/settings.json", '{"disableAllHooks": false}'))
+        self.put(".claude/settings.json", '{"disableAllHooks": true, "enabledPlugins": {"review-kit@darkezar": false}}')
+        self.assertIsNone(self.write(".claude/settings.json", '{"enabledPlugins": {"review-kit@darkezar": true}}'))
+        self.assertIsNone(self.write(".claude/settings.json", "{}"))
+        self.assertIsNone(self.bash("jq 'del(.disableAllHooks)' .claude/settings.json > /tmp/s"))
+        self.assertIsNone(self.bash("grep -n disableAllHooks .claude/settings.json"))
+        # Значение, которое хук не понял, — спросить.
+        self.assertAsks(self.write(".claude/settings.json", '{"disableAllHooks": 1}'))
+        self.assertAsks(self.bash("jq '.disableAllHooks |= not' .claude/settings.json > /tmp/s"))
 
 
 if __name__ == "__main__":

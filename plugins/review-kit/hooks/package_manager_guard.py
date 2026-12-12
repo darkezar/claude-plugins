@@ -29,7 +29,6 @@ lock; в Yii2 — asset-packagist: npm-asset/*, bower-asset/*). Тогда ве�
   PACKAGE_MANAGER_GUARD=off   выключить эту проверку
   THIRD_PARTY_GUARD=off       выключить обе проверки
 """
-import bisect
 import fnmatch
 import json
 import os
@@ -44,8 +43,10 @@ SWITCHES = ('THIRD_PARTY_GUARD', 'PACKAGE_MANAGER_GUARD')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from third_party_guard import (  # noqa: E402
-        VALUE_OPTIONS, config_list, edit_pairs, file_path_of, last_value, option_values, parse_options,
-        project_root, read_config, read_text, run_hook, tar_extract, text_of, unzip_extract,
+        REMOTE_TARGET, VALUE_OPTIONS, config_list, copy_parts, curl_outputs, edit_pairs, file_path_of,
+        in_vendor_dir, is_url, last_value, parse_options, project_root, read_config,
+        read_text, run_hook, strip_heredocs, tar_extract, text_of, unzip_extract, url_host, wget_outputs,
+        within,
     )
 except Exception as error:  # noqa: BLE001 — без общего модуля проверить нечем; спросим человека в main()
     IMPORT_ERROR = error
@@ -81,22 +82,12 @@ ASSIGNMENT = re.compile(r'^[A-Za-z_]\w*=')
 KEYWORDS = {'do', 'then', 'else', 'elif', '!', '{', 'if', 'while', 'until'}
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 PASS_THROUGH = {'cat', 'tee', 'head', 'tail'}  # отдают дальше то, что пришло на вход
-# Начало heredoc; конец ищется отдельно, по строкам (см. strip_heredocs).
-HEREDOC_START = re.compile(r'''<<-?[ \t]*(['"]?)(\w+)\1''')
-HEREDOC_END = re.compile(r'^[ \t]*(\w+)[ \t]*$', re.M)
 
-URL_WITH_SCHEME = re.compile(r'^(?:https?|ftp)://', re.I)
-# Адрес без схемы, как его понимают curl и wget: host.tld/путь.
-HOST_AND_PATH = re.compile(r'^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?::\d+)?/', re.I)
-ANY_SCHEME = r'^[a-z][\w+.-]*://'
-# Цель копирования на другой машине: scheme://…, host:путь, user@host:путь.
-REMOTE_TARGET = re.compile(ANY_SCHEME + r'|^(?:[^/\s@:]+@)?[^/\s:]+:', re.I)
-
-# Опции со значением (VALUE_OPTIONS) и их разбор — в общем модуле third_party_guard.
+# Опции со значением (VALUE_OPTIONS) и их разбор, адреса (is_url, url_host), REMOTE_TARGET и выходы
+# curl/wget/cp — в общем модуле third_party_guard.
 # Обёртки перед настоящей командой: сколько позиционных аргументов пропустить (timeout 60 …).
 WRAPPERS = {'command': 0, 'builtin': 0, 'nohup': 0, 'exec': 0, 'time': 0, 'env': 0, 'nice': 0, 'sudo': 0,
             'doas': 0, 'timeout': 1, 'xargs': 0, 'stdbuf': 0}
-RECURSIVE_FLAGS = {'-r', '-R', '-a', '--recursive', '--archive'}
 
 STRING = re.compile(r'''"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`''')
 CSS_URL = re.compile(r'url\([^)]{0,2000}\)', re.I)
@@ -159,10 +150,6 @@ def too_long(path):
     return len(path) > MAX_PATH or path.count('/') > MAX_DEPTH
 
 
-def within(path, root):
-    return path == root or path.startswith(root.rstrip('/') + '/')
-
-
 def in_project(path, root, session_root=None, zones=None):
     """Путь внутри своего корня root. Временные каталоги и ~/Downloads — вне проекта, если
     сама сессия (session_root, корень от рабочего каталога) не работает в них. Псевдопуть
@@ -179,26 +166,6 @@ def in_drop_zone(path, root, session_root=None, zones=None):
     zones = drop_zones() if zones is None else zones
     return bool(path) and any(within(path, zone) for zone in zones) \
         and not in_project(path, root, session_root, zones)
-
-
-def in_vendor_dir(path, root):
-    """Путь внутри каталога пакетного менеджера: node_modules или vendor рядом с composer.json.
-
-    Смотрим только на часть пути внутри проекта. public/vendor/ без composer.json рядом — это
-    ручная копия, а не каталог composer.
-    """
-    if not within(path, root):
-        return False
-    parts = os.path.relpath(path, root).split(os.sep)
-    for index, part in enumerate(parts):
-        if part == 'node_modules':
-            return True
-        if part == 'vendor':
-            parent = os.path.join(root, *parts[:index])
-            if os.path.isfile(os.path.join(parent, 'composer.json')) \
-                    or os.path.isfile(os.path.join(parent, 'vendor', 'autoload.php')):
-                return True
-    return False
 
 
 def is_allowed(path, root, allow_paths):
@@ -285,31 +252,6 @@ def shlex_tokens(line):
         return line.split()
 
 
-def strip_heredocs(command):
-    """Команда без тел heredoc: остаётся строка с <<МЕТКА, тело и строка с меткой убираются.
-
-    Концы ищутся по заранее собранным строкам-меткам: без регулярки с [\\s\\S]*? на каждое <<,
-    которая на тысячах незакрытых heredoc перебирает команду квадратично.
-    """
-    ends = {}
-    for match in HEREDOC_END.finditer(command):
-        ends.setdefault(match.group(1), []).append(match.start())
-    parts, position = [], 0
-    for start in HEREDOC_START.finditer(command):
-        if start.start() < position:
-            continue  # << внутри уже убранного тела
-        newline = command.find('\n', start.end())
-        candidates = ends.get(start.group(2), [])
-        index = bisect.bisect_left(candidates, newline + 1) if newline >= 0 else len(candidates)
-        if index == len(candidates):
-            continue
-        end = HEREDOC_END.match(command, candidates[index]).end()
-        parts.append(command[position:newline])
-        position = end
-    parts.append(command[position:])
-    return ''.join(parts)
-
-
 def mark_known_expansions(command):
     """$(pwd), $PWD, $(git rev-parse --show-toplevel), $HOME… -> метки, которые раскроет resolve."""
     return KNOWN_EXPANSION.sub(lambda match: MARK + match.lastgroup + MARK, command.replace(MARK, ''))
@@ -391,53 +333,10 @@ def shell_script(args):
     return args[i] if has_command and i < len(args) else None
 
 
-def is_url(word):
-    return bool(URL_WITH_SCHEME.match(word) or HOST_AND_PATH.match(word))
-
-
-def url_basename(url):
-    path = re.sub(r'^(?:[a-z][\w+.-]*://)?[^/]*', '', url, flags=re.I).split('?')[0].split('#')[0]
-    return path.rstrip('/').rsplit('/', 1)[-1] or 'index.html'
-
-
 def is_local_url(url):
-    host = re.sub(ANY_SCHEME, '', url, flags=re.I).split('/')[0].split(':')[0].lower()
+    """Адрес своей машины. С userinfo (http://localhost:x@evil.example.net/) — не свой: хост там другой."""
+    host = url_host(url) or ''
     return host in ('localhost', '127.0.0.1', '0.0.0.0', '::1') or host.endswith('.localhost')
-
-
-def curl_outputs(args):
-    """(файлы, куда пишет curl; пишет ли в stdout; адреса)."""
-    options, positional, _ = parse_options(args, *VALUE_OPTIONS['curl'])
-    urls = [p for p in positional if is_url(p)] + option_values(options, '--url')
-    outputs = option_values(options, '-o', '--output')
-    if any(name in ('-O', '--remote-name', '--remote-name-all') for name, _ in options):
-        outputs += [url_basename(u) for u in urls]
-    out_dir = last_value(options, '', '--output-dir')
-    to_stdout = '-' in outputs or not outputs
-    return [os.path.join(out_dir, o) for o in outputs if o != '-'], to_stdout, urls
-
-
-def wget_outputs(args):
-    """(файлы, куда пишет wget; пишет ли в stdout; адреса)."""
-    options, positional, _ = parse_options(args, *VALUE_OPTIONS['wget'])
-    urls = [p for p in positional if is_url(p)]
-    document = last_value(options, None, '-O', '--output-document')
-    if document == '-':
-        return [], True, urls
-    if document:
-        return [document], False, urls
-    prefix = last_value(options, '', '-P', '--directory-prefix')
-    return [os.path.join(prefix, url_basename(u)) for u in urls], False, urls
-
-
-def copy_parts(name, args):
-    """(источники, назначение, рекурсивно ли, назначение — каталог ли) для cp/rsync/mv/install."""
-    options, positional, _ = parse_options(args, *VALUE_OPTIONS[name])
-    recursive = name in ('cp', 'rsync') and any(o in RECURSIVE_FLAGS for o, _ in options)
-    target = last_value(options, None, '-t', '--target-directory') if name != 'rsync' else None
-    if target is None and len(positional) >= 2:
-        return positional[:-1], positional[-1], recursive, len(positional) > 2
-    return positional, target, recursive, target is not None
 
 
 def vendored_source(path, recursive):
