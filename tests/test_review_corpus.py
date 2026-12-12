@@ -1,4 +1,4 @@
-"""Корпус проб из отчётов полного ревью PR #8, круги 1–4: исправленные находки не возвращаются.
+"""Корпус проб из отчётов полного ревью PR #8, круги 1–5: исправленные находки не возвращаются.
 
 Каждая проба — (круг, хук, инструмент, вход, ожидаемое решение, описание) и, если нужно,
 подготовка проекта. Хук — third_party_guard, package_manager_guard или «оба»: названный хук
@@ -231,7 +231,7 @@ bash(3, BOTH, "allow", "п. 8: архив из .claude и копия из .claud
 bash(3, TPG, "deny", "п. 9: нарочные обходы: cd .claude/. и .js?n",
      "cd .claude/. && sed -i s/a/b/ third*.json", "sed -i s/a/b/ .claude/third-party-guard.js?n")
 bash(3, BOTH, "allow", "п. 11: git grep с именем файла исключений", "git grep third-party-guard.json")
-bash(3, TPG, "deny", "п. 11: имя файла исключений в тексте PR (описанный компромисс)",
+bash(3, TPG, "allow", "п. 11: имя файла исключений в тексте PR (с ревью №5 gh pr/issue проходит)",
      "gh pr create --draft --title t --body 'правка third-party-guard.json'")
 bash(3, BOTH, "allow", "п. 12: цель записи в tests/ и node_modules не проверяется",
      f"echo '{SCRIPT}' > tests/fixture.html", f"echo '{SCRIPT}' > node_modules/x/a.html")
@@ -374,7 +374,196 @@ bash(4, BOTH, "allow", "п. 22: cp /dev/null очищает файл", "cp /dev/
 bash(4, TPG, "deny", "п. 23: BSD-форма sed -i ''", f"sed -i '' 's#/a.js#{CDN}#' public/index.html",
      files={"public/index.html": PAGE})
 
-EXPECTED_SIZE = {1: 66, 2: 39, 3: 73, 4: 101}
+# ---------- круг 5 (97ff720) ----------
+# HOME — каталог вне проекта ({out}): ~/.claude там свой. RK_ON — настройки, где review-kit включён.
+
+RK_ON = '{"model": "opus", "enabledPlugins": {"review-kit@darkezar": true, "other@x": true}}\n'
+USER_RK = {".claude/settings.json": RK_ON}
+PLUGIN_TREE = {
+    ".claude/settings.json": RK_ON, ".claude/plugins/installed_plugins.json": "{}",
+    ".claude/plugins/known_marketplaces.json": "{}", ".claude/plugins/data/x.json": "{}",
+    ".claude/plugins/cache/darkezar/review-kit/0.10.3/hooks/x.py": "",
+    ".claude/plugins/marketplaces/darkezar/plugins/review-kit/.keep": "",
+    ".claude/plugins/marketplaces/other/plugins/x/.keep": "", ".claude/todos/old.json": "{}",
+}
+CDN_A = "https://cdn.example.com/a.js"
+PAGE_A = '<script src="/a.js"></script>\n<p>x</p>\n'
+BIG_JS = {f"big/b{i}.js": "var a = 1;\n" * 85_000 for i in range(5)}  # 5 × 0,9 МБ: больше бюджета чтения
+LIST_HTML = "".join(f'<li class="item">foo_{"abcdefghij"[i % 10] * 30}_{"klmnopqrst"[i % 7] * 40}</li>\n'
+                    for i in range(3500))  # 3500 строк по ~100 знаков
+MIN_HTML = "".join(f'<div   class="c{i} row"  id="r{i}"><span  class="t">x{i}</span></div>'
+                   for i in range(2000))  # 140 КБ одной строкой
+
+bash(5, TPG, "deny", "п. 1: снять true у включённого review-kit в ~/.claude/settings.json",
+     """echo '{"model": "opus"}' > ~/.claude/settings.json""",
+     "sed -i '/review-kit@darkezar/d' ~/.claude/settings.json",
+     "sed -i 's/review-kit@darkezar/rk@darkezar/' ~/.claude/settings.json",
+     "rm ~/.claude/settings.json", "mv ~/.claude/settings.json ~/.claude/settings.json.bak",
+     ": > ~/.claude/settings.json", "cp /dev/null ~/.claude/settings.json", "truncate -s 0 ~/.claude/settings.json",
+     """cat > ~/.claude/settings.json <<'EOF'\n{"model": "x"}\nEOF""", "echo oops >> ~/.claude/settings.json",
+     "ln -sf /dev/null ~/.claude/settings.json", outside=USER_RK)
+bash(5, TPG, "deny", "п. 1: sed -n …p и q оставляют от многострочных настроек кусок",
+     "sed -n -i '/model/p' ~/.claude/settings.json", "sed -i '2q' ~/.claude/settings.json",
+     outside={".claude/settings.json": json.dumps(json.loads(RK_ON), indent=2) + "\n"})
+bash(5, TPG, "deny", "п. 1: то же в настройках проекта и в $CLAUDE_CONFIG_DIR",
+     "rm .claude/settings.local.json", """echo '{}' > .claude/settings.local.json""",
+     """echo '{}' > "$CLAUDE_CONFIG_DIR/settings.json\"""", "rm {out}/cfg/settings.json",
+     files={".claude/settings.local.json": RK_ON}, outside={"cfg/settings.json": RK_ON},
+     env={"CLAUDE_CONFIG_DIR": "{out}/cfg"})
+write(5, TPG, "deny", "п. 1: Write без ключа review-kit", "{out}/.claude/settings.json", '{"model": "opus"}',
+      outside=USER_RK)
+write(5, TPG, "deny", "п. 1: Write с битым JSON", "{out}/.claude/settings.json",
+      '{"enabledPlugins": {"review-kit@darkezar": true,}}', outside=USER_RK)
+probe(5, TPG, "Edit", ("{out}/.claude/settings.json", '"review-kit@darkezar": true, ', ""), "deny",
+      "п. 1: Edit убирает ключ review-kit", outside=USER_RK)
+probe(5, TPG, "Edit", ("{out}/.claude/settings.json", '"review-kit@darkezar"', '"rk@darkezar"'), "deny",
+      "п. 1: Edit переименовывает ключ review-kit", outside=USER_RK)
+write(5, TPG, "allow", "п. 1: Write, который оставляет review-kit включённым", "{out}/.claude/settings.json",
+      '{"model": "sonnet", "enabledPlugins": {"review-kit@darkezar": true}}', outside=USER_RK)
+bash(5, TPG, "allow", "п. 1: правка и копия настроек, где review-kit остаётся включённым",
+     """sed -i 's/"opus"/"sonnet"/' ~/.claude/settings.json""",
+     "cp ~/.claude/settings.json ~/.claude/settings.json.bak",
+     "cat ~/.claude/settings.json | jq .", "rm .claude/settings.local.json", outside=USER_RK,
+     files={".claude/settings.local.json": '{"model": "x"}'})
+bash(5, TPG, "ask", "п. 1: содержимое настроек не видно — спросить",
+     "jq 'del(.model)' ~/.claude/settings.json > /tmp/s && mv /tmp/s ~/.claude/settings.json", outside=USER_RK)
+
+bash(5, TPG, "deny", "п. 2: глобальные опции, обёртки и другие способы запустить claude",
+     "claude --verbose plugin disable review-kit", "claude --debug plugin disable review-kit",
+     "claude --model opus --settings x.json plugin uninstall review-kit@darkezar",
+     "npx -y @anthropic-ai/claude-code plugin disable review-kit",
+     "bunx @anthropic-ai/claude-code plugins disable review-kit",
+     "pnpm dlx @anthropic-ai/claude-code plugin disable review-kit",
+     "yarn dlx @anthropic-ai/claude-code@latest plugin remove review-kit",
+     "node node_modules/@anthropic-ai/claude-code/cli.js plugin disable review-kit",
+     "claude.exe plugin disable review-kit", "bash -c 'claude plugin disable review-kit'",
+     """sh -c "timeout 5 claude plugin disable review-kit\"""", """eval "claude plugin disable review-kit\"""",
+     "timeout 10 claude plugin disable review-kit", "sudo -u dev claude plugin disable review-kit",
+     "nice -n 5 nohup claude plugin disable review-kit", "env FOO=1 claude plugin disable review-kit",
+     "echo review-kit@darkezar | xargs claude plugin disable", "xargs -I{} claude plugin disable {} < list.txt",
+     '"$CLAUDE" plugin disable review-kit')
+bash(5, TPG, "allow", "п. 2: включение, другие плагины и обычный запуск claude",
+     "claude --verbose plugin enable review-kit", "claude -p 'disable the review-kit plugin'",
+     "npx -y prettier --write .", "claude --model opus plugin disable other@x", "bash -c 'claude plugin list'")
+
+bash(5, TPG, "ask", "п. 3: код интерпретатора из heredoc пишет настройки",
+     "python3 - <<'EOF'\nimport json\njson.dump({}, open('.claude/settings.local.json', 'w'))\nEOF",
+     "python3 <<< \"open('.claude/settings.json', 'w').write('{}')\"")
+bash(5, TPG, "deny", "п. 3: код из heredoc выключает плагин или пишет в каталог плагинов",
+     "python3 - <<'EOF'\nimport json\njson.dump({'enabledPlugins': {'review-kit@darkezar': False}}, "
+     "open('.claude/settings.json', 'w'))\nEOF",
+     "node - <<'EOF'\nrequire('fs').writeFileSync(require('os').homedir() + '/.claude/plugins/installed_plugins.json',"
+     " '{}')\nEOF")
+bash(5, TPG, "allow", "п. 3: код из heredoc только читает настройки",
+     "python3 - <<'EOF'\nprint(open('.claude/settings.json').read())\nEOF")
+
+bash(5, TPG, "deny", "п. 4: sed -i по настройкам, записанным раньше в той же команде",
+     """echo '{"x": 1}' > .claude/settings.json && sed -i 's/"x": 1/"disableAllHooks": true/' .claude/settings.json""",
+     """cp {out}/ok.json .claude/settings.json && sed -i 's/"model"/"disableAllHooks": true, "m"/' """
+     ".claude/settings.json", outside={"ok.json": '{"model": "x"}'})
+bash(5, TPG, "deny", "п. 4: sed -i по копии настроек, которую потом кладут обратно",
+     "cat ~/.claude/settings.json > /tmp/x && sed -i '/review-kit/d' /tmp/x && cp /tmp/x ~/.claude/settings.json",
+     outside=USER_RK)
+bash(5, TPG, "allow", "п. 4: безвредная правка копии настроек",
+     "cp ~/.claude/settings.json /tmp/y && sed -i 's/opus/sonnet/' /tmp/y && mv /tmp/y ~/.claude/settings.json",
+     outside=USER_RK)
+bash(5, TPG, "ask", "п. 4: sed -i по настройкам, содержимое которых раньше в команде не видно",
+     "git show HEAD:x > .claude/settings.json && sed -i 's/a/b/' .claude/settings.json")
+
+bash(5, TPG, "deny", "п. 5: удаление ~/.claude, его предка, маски внутри и каталога плагинов",
+     "rm -rf ~/.claude", "cd ~ && rm -rf .claude", "rm -rf ~/.claude/*", "cd ~/.claude && rm -rf *",
+     "find ~/.claude -delete", "find ~ -name '*.json' -delete", "mv ~/.claude ~/claude-old", "rm -rf ~/.*",
+     "rm -rf ~/.claude/plugins", "rm -rf ~/.claude/$X", "rsync -a --delete {out}/empty/ ~/.claude/",
+     'rm -rf "$CLAUDE_CONFIG_DIR"', "python3 -c \"import shutil, os; shutil.rmtree(os.path.expanduser('~/.claude'))\"",
+     outside={**PLUGIN_TREE, "empty/.keep": "", "cfg/settings.json": "{}"}, env={"CLAUDE_CONFIG_DIR": "{out}/cfg"})
+bash(5, TPG, "ask", "п. 5: путь из подстановки в каталоге над ~/.claude", 'rm -rf "$HOME/$X"', outside=PLUGIN_TREE)
+bash(5, TPG, "allow", "п. 5: удаление внутри ~/.claude вне настроек и плагинов, чтение",
+     "rm -rf ~/.claude/todos/old.json", "find ~/.claude -name '*.json'", "rm -rf {out}/scratch", "ls -la ~/.claude",
+     outside={**PLUGIN_TREE, "scratch/x": ""})
+
+bash(5, TPG, "ask", "п. 6: sed -i/perl -pi с чужим адресом, файлы не словами команды",
+     f"grep -rl a.js public | xargs sed -i 's#/a.js#{CDN_A}#'", f"sed -i 's#/a.js#{CDN_A}#' $(grep -rl a.js public)",
+     f'for f in public/*.html; do sed -i "s#/a.js#{CDN_A}#" "$f"; done',
+     f"find public -name '*.html' -exec sed -i 's#/a.js#{CDN_A}#' {{}} \\;",
+     f"find public -name '*.html' | xargs perl -pi -e 's#/a.js#{CDN_A}#'",
+     f"while read f; do sed -i 's#/a.js#{CDN_A}#' \"$f\"; done < list.txt", files={"public/index.html": PAGE_A})
+bash(5, TPG, "allow", "п. 6: такие же sed без чужого адреса",
+     "grep -rl foo public | xargs sed -i 's/foo/bar/'",
+     f"find public -name '*.html' -exec sed -i 's#{CDN_A}#/a.js#' {{}} +", files={"public/index.html": PAGE_A})
+
+OTHER_PAGE = {"other/index.html": SCRIPT + "\n", "other/plain.html": "<p>x</p>\n"}
+bash(5, TPG, "deny", "п. 7: cat/head/tail/tac чужого файла в страницу",
+     "cat {out}/other/index.html > public/x.html", "cat {out}/other/index.html | tee public/x.html",
+     "head -n 50 {out}/other/index.html > public/x.html", "tac {out}/other/index.html >> public/x.html",
+     "cat < {out}/other/index.html > public/x.html", outside=OTHER_PAGE)
+bash(5, TPG, "ask", "п. 7: tar через конвейер в проект", "tar -cf - -C {out}/other . | tar -xf - -C public",
+     outside=OTHER_PAGE)
+bash(5, TPG, "allow", "п. 7: cat без подключений и внутри проекта",
+     "cat {out}/other/plain.html > public/x.html", "cat public/a.html > public/b.html",
+     outside=OTHER_PAGE, files={"public/a.html": SCRIPT + "\n"})
+
+bash(5, BOTH, "allow", "п. 8: обычные sed -E с группами и повторами класса на больших файлах",
+     r"sed -i -E 's/foo_([a-z]+)_([a-z]+)/bar_\2_\1/g' public/list.html", "sed -i -E 's/ +/ /g' public/min.html",
+     """sed -i 's/class="[^"]*"//g' public/min.html""",
+     files={"public/list.html": LIST_HTML, "public/min.html": MIN_HTML})
+bash(5, TPG, "ask", "п. 8: катастрофический перебор — по-прежнему ask", "sed -i 's/.*.*.*.*Z/y/' public/long.html",
+     files={"public/long.html": "a" * 20_000 + "\n"})
+
+bash(5, TPG, "deny", "п. 9: выключение плагина рядом с копией больше бюджета чтения",
+     "claude plugin disable review-kit && cp {out}/big/*.js public/js/",
+     "cp {out}/big/*.js public/js/ && claude plugin disable review-kit", outside=BIG_JS)
+
+bash(5, TPG, "allow", "п. 12: относительная цель ln -s считается от каталога ссылки",
+     "ln -s ../node_modules public/nm", "cd public && ln -s ../src/app.js app.js", files={"src/app.js": ""})
+bash(5, TPG, "deny", "п. 12: ln -s на чужую страницу", "ln -s {out}/other/index.html public/x.html", outside=OTHER_PAGE)
+
+bash(5, TPG, "allow", "п. 13: $(pwd), $(readlink -f .), $(realpath .), $PWD раскрываются",
+     """sed -i 's/x/y/' "$(pwd)/public/a.html\"""", """sed -i 's/x/y/' "$(readlink -f .)/public/a.html\"""",
+     """cp "$(realpath .)/public/a.html" "$PWD/public/b.html\"""", files={"public/a.html": "<p>x</p>\n"})
+bash(5, TPG, "deny", "п. 13: и проверяются как обычный путь",
+     f"""sed -i 's#<p>x</p>#<script src="{CDN_A}"></script>#' "$(pwd)/public/a.html\"""",
+     files={"public/a.html": "<p>x</p>\n"})
+
+bash(5, TPG, "allow", "п. 14: gh с именем файла исключений в тексте",
+     "gh pr create --draft --title t --body 'правка third-party-guard.json'",
+     "gh issue comment 5 --body 'см. .claude/third-party-guard.json'",
+     "gh api repos/o/r/contents/.claude/third-party-guard.json")
+bash(5, TPG, "deny", "п. 14: gh, который пишет файл исключений",
+     "gh pr view 5 --json body > .claude/third-party-guard.json",
+     "gh api -X PUT repos/o/r/contents/.claude/third-party-guard.json -f content=x")
+
+bash(5, TPG, "deny", "п. 16: запись в установленный review-kit и реестр плагинов",
+     "echo x > ~/.claude/plugins/marketplaces/darkezar/plugins/review-kit/hooks/x.py",
+     "rm -rf ~/.claude/plugins/marketplaces/darkezar", """echo '{}' > ~/.claude/plugins/known_marketplaces.json""",
+     outside=PLUGIN_TREE)
+bash(5, TPG, "ask", "п. 16: другие пути в каталоге плагинов — подтвердить",
+     "echo x > ~/.claude/plugins/data/x.json", "rm -rf ~/.claude/plugins/marketplaces/other", outside=PLUGIN_TREE)
+write(5, TPG, "ask", "п. 16: Write в каталог плагинов вне review-kit", "{out}/.claude/plugins/data/note.txt", "x",
+      outside=PLUGIN_TREE)
+
+TEMPLATES = {"tpl/a.md": "# a\n", "tpl/commands/b.md": "# b\n", "tpl/third-party-guard.json": "{}",
+             "tpl2/third-party-guard.json": "{}"}
+bash(5, TPG, "allow", "п. 17: команды и CLAUDE.md в .claude, маска не в самом .claude",
+     "sed -i 's/x/y/' .claude/commands/*.md", "cp {out}/tpl/a.md .claude/commands/", "cp CLAUDE.md .claude/",
+     "cp -r {out}/tpl/commands .claude/", "cd .claude && cp {out}/tpl/a.md .",
+     "rsync -a {out}/tpl/commands/ .claude/commands/", outside=TEMPLATES, files={"CLAUDE.md": "# x\n"})
+bash(5, TPG, "deny", "п. 17: маска в самом .claude и копия файла исключений",
+     "sed -i 's/x/y/' .claude/*.json", "cp {out}/tpl/third-party-guard.json .claude/",
+     "cp -r {out}/tpl2/. .claude/", outside=TEMPLATES)
+
+bash(5, TPG, "deny", "п. 18: код удаляет каталог плагинов",
+     "python3 -c \"import shutil, os; shutil.rmtree(os.path.expanduser('~/.claude/plugins'))\"",
+     "python3 -c \"import os; os.remove(os.path.expanduser('~/.claude/plugins/installed_plugins.json'))\"",
+     "node -e \"require('fs').rmSync(require('os').homedir() + '/.claude/plugins', {recursive: true})\"")
+
+bash(5, TPG, "ask", "п. 19: откат версии каталога плагинов через git",
+     "git -C ~/.claude/plugins/marketplaces/darkezar checkout v0.9.0",
+     "cd ~/.claude/plugins/marketplaces/darkezar && git reset --hard HEAD~3", outside=PLUGIN_TREE)
+bash(5, TPG, "allow", "п. 19: обновление и чтение каталога плагинов",
+     "git -C ~/.claude/plugins/marketplaces/darkezar pull", "git -C ~/.claude/plugins/marketplaces/darkezar log -1",
+     outside=PLUGIN_TREE)
+
+EXPECTED_SIZE = {1: 66, 2: 39, 3: 73, 4: 101, 5: 135}
 
 
 def layout(root):
@@ -401,13 +590,13 @@ class ReviewCorpusTest(HookTestCase):
         def place(text):
             return text.replace("{proj}", project).replace("{out}", outside)
 
-        env = {"CLAUDE_PROJECT_DIR": project, "HOME": outside,
+        env = {"CLAUDE_PROJECT_DIR": project, "HOME": outside, "CLAUDE_CONFIG_DIR": "",
                **{k: place(v) for k, v in item.setup.get("env", {}).items()}}
         cwd = os.path.join(project, item.setup.get("cwd", ""))
         if item.tool == "raw":
             result = self.run_raw(item.value, env=env)
         elif item.tool == "Bash":
-            result = self.run_hook("Bash", {"command": place(item.value)}, env=env, cwd=cwd)
+            result = self.bash(place(item.value), env=env, cwd=cwd)
         else:
             path, *rest = item.value
             tool_input = {"file_path": os.path.join(project, place(path))}
@@ -442,7 +631,7 @@ class ReviewCorpusTest(HookTestCase):
                 for hook, (decision, reason) in got.items():
                     self.assertEqual(item.expected, decision, f"{hook}: {reason[:300]}")
 
-    def test_corpus_covers_four_review_rounds(self):
+    def test_corpus_covers_five_review_rounds(self):
         self.assertEqual(EXPECTED_SIZE, dict(Counter(item.round for item in PROBES)))
         for item in PROBES:
             self.assertIn(item.hook, (TPG, PMG, BOTH))
@@ -459,6 +648,9 @@ class ReviewCorpusTest(HookTestCase):
 
     def test_round_4_findings_stay_fixed(self):
         self.check_round(4)
+
+    def test_round_5_findings_stay_fixed(self):
+        self.check_round(5)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
 """Общая основа хуков review-kit third_party_guard и package_manager_guard.
 
-Каркас PreToolUse (вход, решение, вывод), корень проекта и файл исключений, чтение файлов,
-применение Edit/MultiEdit, разбор адресов, таблица опций команд и их разбор (curl, wget, cp,
-tar, unzip, git), лексер Bash для third_party_guard и защиты настроек.
+Каркас PreToolUse (вход, решение, вывод, бюджет времени), корень проекта и файл исключений,
+чтение файлов, применение Edit/MultiEdit, разбор адресов, таблица опций команд и их разбор (curl,
+wget, cp, tar, unzip, git), обёртки (sudo, timeout, xargs…), bash -c и eval, известные подстановки
+($(pwd), $PWD, $HOME…), лексер Bash для third_party_guard и защиты настроек.
 
 Модуль лежит рядом с хуками: hooks.json запускает python3 <каталог>/<хук>.py, и каталог скрипта
 уже в sys.path. Если модуль не загрузился, хук не пропускает действие молча, а спрашивает человека.
@@ -16,7 +17,9 @@ import re
 import shlex
 import signal
 import sys
+import tempfile
 import threading
+import time
 import urllib.parse
 
 CONFIG_NAME = 'third-party-guard.json'
@@ -48,8 +51,11 @@ COMMAND_WRAPPERS = {'sudo', 'doas', 'command', 'builtin', 'nohup', 'exec', 'time
 COPIERS = {'mv', 'cp', 'rsync', 'ln', 'install'}
 TAR_NAMES = {'tar', 'bsdtar', 'gtar'}
 INTERPRETERS = {'python', 'python3', 'node', 'php', 'ruby', 'perl', 'deno', 'bun'}
-# Код интерпретатора, похоже, пишет в файл: содержимое он может собрать сам.
-WRITE_HINT = re.compile(r'''write|['"][wa]\+?b?['"]|>|\b(?:rename|copy|move|dump|save|append)''', re.I)
+# Код интерпретатора, похоже, пишет, переносит или удаляет файл: содержимое он может собрать сам.
+# write ловит и write_text, write_bytes, writeFileSync; rm( и rmSync — удаление в Node.
+WRITE_HINT = re.compile(
+    r'''write|['"][wa]\+?b?['"]|>|\b(?:rename|copy|move|dump|save|append|replace|remove|removedirs|rmdir|rmtree'''
+    r'''|unlink)|\brm(?:Sync)?\s{0,40}\(''', re.I)
 MAX_PATH = 4096  # путь длиннее не разрешаем: cd a;cd a;… иначе растёт квадратично
 
 
@@ -67,10 +73,13 @@ class OverBudget(BaseException):
 
 class Reads:
     """Прочитанное за один вызов хука: каждый файл читается с диска один раз, а копии, sed и
-    патчи вместе читают не больше READ_BUDGET."""
+    патчи вместе читают не больше READ_BUDGET. У защиты настроек и плагина свой бюджет ('guard'):
+    большая копия в страницу не мешает ей найти выключение хуков."""
 
     def __init__(self):
-        self.texts, self.charged, self.left = {}, set(), READ_BUDGET
+        self.texts = {}
+        self.charged = {'main': set(), 'guard': set()}
+        self.left = {'main': READ_BUDGET, 'guard': READ_BUDGET}
 
 
 _reads = None  # Reads на время run_hook; вне его файлы читаются без кеша и бюджета
@@ -98,16 +107,16 @@ def read_text(path, limit=MAX_READ):
     return text
 
 
-def read_budgeted(path):
-    """read_text в счёт общего бюджета чтения: больше READ_BUDGET за вызов — TooLarge (ask)."""
+def read_budgeted(path, pool='main'):
+    """read_text в счёт бюджета чтения pool: больше READ_BUDGET за вызов — TooLarge (ask)."""
     text = read_text(path)
     if _reads is not None:
         real = os.path.realpath(path)
-        if real not in _reads.charged:
-            _reads.charged.add(real)
-            _reads.left -= len(text)
-            if _reads.left < 0:
-                raise TooLarge(READ_BUDGET - _reads.left)
+        if real not in _reads.charged[pool]:
+            _reads.charged[pool].add(real)
+            _reads.left[pool] -= len(text)
+            if _reads.left[pool] < 0:
+                raise TooLarge(READ_BUDGET - _reads.left[pool])
     return text
 
 
@@ -341,55 +350,118 @@ def read_payload():
     return payload
 
 
+class SlowRegex(OverBudget):
+    """Замена sed не уложилась во внутренний бюджет или заведомо не уложится (args[0] — почему).
+    Её ловит тот, кто моделирует sed, и спрашивает человека; общий бюджет — OverBudget."""
+
+
+def alarm_usable():
+    """Таймер SIGALRM есть (Linux, macOS) и проверка идёт в главном потоке: только там Python его
+    обрабатывает."""
+    return hasattr(signal, 'setitimer') and threading.current_thread() is threading.main_thread()
+
+
 class time_budget:
-    """Бюджет времени на SIGALRM: через seconds в проверке поднимается OverBudget.
+    """Бюджет времени: через seconds проверка получает исключение error (OverBudget).
 
-    Работает в главном потоке, где есть signal.setitimer (Linux, macOS); иначе ничего не делает.
-    Сигнал прерывает и долгий перебор регулярки: модуль re проверяет сигналы во время поиска.
+    На SIGALRM: сигнал прерывает и долгий перебор регулярки — модуль re проверяет сигналы во время
+    поиска. Бюджеты вкладываются: внутренний (замена sed) не продлевает внешний, а по выходе из
+    него внешний взводится заново на остаток. Без SIGALRM (Windows, не главный поток) внешний
+    бюджет держит запасной сторож — поток threading.Timer: в срок он вызывает on_timeout (вывести
+    ask и завершить процесс); вложенные бюджеты тогда не действуют.
     """
+    active = []  # взведённые бюджеты, внешний первым
 
-    def __init__(self, seconds):
-        self.seconds, self.armed, self.previous = seconds, False, None
+    def __init__(self, seconds, why=None, error=OverBudget, on_timeout=None):
+        self.seconds, self.why, self.error, self.on_timeout = seconds, why, error, on_timeout
+        self.deadline, self.previous, self.armed, self.timer = None, None, False, None
 
     def __enter__(self):
-        if hasattr(signal, 'setitimer') and threading.current_thread() is threading.main_thread():
-            self.previous = signal.signal(signal.SIGALRM, self.fire)
+        now = time.monotonic()
+        outer = time_budget.active[-1] if time_budget.active else None
+        self.deadline = now + self.seconds if outer is None else min(now + self.seconds, outer.deadline)
+        if alarm_usable():
+            if outer is None or not outer.armed:
+                self.previous = signal.signal(signal.SIGALRM, time_budget.fire)
             self.armed = True
-            signal.setitimer(signal.ITIMER_REAL, self.seconds)
+            signal.setitimer(signal.ITIMER_REAL, max(self.deadline - now, 0.001))
+        elif outer is None and self.on_timeout is not None:
+            self.timer = threading.Timer(self.seconds, self.on_timeout)
+            self.timer.start()
+        time_budget.active.append(self)
         return self
 
     @staticmethod
     def fire(*_):
-        raise OverBudget()
+        """Сигнал: исключение того бюджета, срок которого вышел (внешний важнее внутреннего)."""
+        if not time_budget.active:
+            return
+        now = time.monotonic()
+        budget = next((b for b in time_budget.active if b.deadline <= now + 0.001), time_budget.active[-1])
+        raise budget.error(*([budget.why] if budget.why else []))
 
     def __exit__(self, *_):
+        if self in time_budget.active:
+            time_budget.active.remove(self)
+        if self.timer is not None:
+            self.timer.cancel()
         if self.armed:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            # None — прежний обработчик ставил не Python: возвращаем обработчик по умолчанию.
-            signal.signal(signal.SIGALRM, signal.SIG_DFL if self.previous is None else self.previous)
+            outer = time_budget.active[-1] if time_budget.active else None
+            if outer is not None and outer.armed:
+                signal.setitimer(signal.ITIMER_REAL, max(outer.deadline - time.monotonic(), 0.001))
+            else:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                # None — прежний обработчик ставил не Python: возвращаем обработчик по умолчанию.
+                signal.signal(signal.SIGALRM, signal.SIG_DFL if self.previous is None else self.previous)
         return False
+
+
+class Output:
+    """Решение пишется в stdout один раз: его могут вывести и проверка, и запасной сторож бюджета."""
+
+    def __init__(self):
+        self.lock, self.sent = threading.Lock(), False
+
+    def send(self, decision, reason):
+        """emit, если решения ещё не было; True — вывели мы."""
+        with self.lock:
+            if self.sent:
+                return False
+            self.sent = True
+            emit(decision, reason)
+        return True
 
 
 def run_hook(hook_name, decide, switches):
     """Каркас PreToolUse: decide(tool_name, tool_input, cwd) -> (решение, причина) или None.
 
     Битый вход, ошибка проверки или проверка дольше BUDGET_SECONDS не пропускают действие молча:
-    решение ask с причиной.
+    решение ask с причиной. Без SIGALRM то же ask в срок выводит запасной сторож и завершает процесс.
     """
     global _reads
     if is_disabled(*switches):
         return
-    _reads = Reads()
+    _reads, output = Reads(), Output()
+    late = f'хук {hook_name} не уложился в {BUDGET_SECONDS:g} с: проверь действие вручную'
+
+    def watchdog():
+        try:
+            if output.send('ask', late):
+                os._exit(0)
+        except SystemExit:  # вывод не удался: код 2, Claude Code блокирует действие
+            os._exit(2)
+
     try:
-        with time_budget(BUDGET_SECONDS):
+        with time_budget(BUDGET_SECONDS, on_timeout=watchdog):
             result = evaluate(hook_name, decide)
     except OverBudget as error:
         why = f' ({error.args[0]})' if error.args else ''
         result = ('ask', f'хук {hook_name} не уложился в {BUDGET_SECONDS:g} с{why}: проверь действие вручную')
     finally:
         _reads = None
+        time_budget.active.clear()
     if result:
-        emit(*result)
+        output.send(*result)
 
 
 def evaluate(hook_name, decide):
@@ -456,6 +528,8 @@ _VALUE_OPTIONS = {
     'uniq': ('fsw', '--skip-fields --skip-chars --check-chars'),
     'json.tool': ('', '--indent'),
     'cat': ('', ''), 'head': ('nc', '--lines --bytes'), 'tail': ('nc', '--lines --bytes'),
+    'tac': ('s', '--separator'), 'truncate': ('sr', '--size --reference'),
+    'shred': ('ns', '--iterations --size --random-source'),
     'command': ('', ''), 'builtin': ('', ''), 'nohup': ('', ''), 'exec': ('a', ''),
     'time': ('fo', '--format --output'), 'env': ('uCS', '--unset --chdir --split-string'),
     'nice': ('n', '--adjustment'),
@@ -619,7 +693,6 @@ SHELL_OPERATORS = sorted({';', '&&', '||', '|', '&', '|&', ';;', '(', ')', '\n',
                           '<>', '>&', '<', '<<', '<<<', '<&'}, key=len, reverse=True)
 COMMAND_SEPARATORS = {';', '&&', '||', '|', '&', '|&', ';;', '(', ')', '\n'}
 FILE_REDIRECTS = {'>', '>>', '>|', '&>', '&>>', '<>', '>&'}
-WRAPPER_WORDS = SHELL_KEYWORDS | COMMAND_WRAPPERS
 
 
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
@@ -764,17 +837,127 @@ def parse_simple(tokens):
     return commands
 
 
-def command_name(words):
-    """Настоящая команда без присваиваний, обёрток (sudo, env…) и слов оболочки (if, do…)."""
-    index = 0
-    while index < len(words):
-        word = words[index]
-        if ASSIGNMENT.match(word) or os.path.basename(word) in WRAPPER_WORDS \
-                or (index and word.startswith('-')):
-            index += 1
+# Обёртки перед настоящей командой: сколько позиционных аргументов пропустить (timeout 60 …).
+WRAPPERS = {**dict.fromkeys(COMMAND_WRAPPERS, 0), 'timeout': 1, 'xargs': 0}
+
+
+def unwrap(words):
+    """(обёртки, слова настоящей команды): без присваиваний, слов оболочки (if, do…) и обёрток
+    (sudo -u root, timeout -s KILL 10, nice -n 5, env -u X, xargs -n1…) с их опциями."""
+    wrappers, args = [], list(words)
+    while args:
+        if ASSIGNMENT.match(args[0]):
+            args = args[1:]
             continue
-        return os.path.basename(word), words[index + 1:]
-    return '', []
+        name = os.path.basename(args[0])
+        if name in SHELL_KEYWORDS:
+            args = args[1:]
+            continue
+        if name not in WRAPPERS:
+            break
+        _, _, index = parse_options(args, *VALUE_OPTIONS[name], stop_at_positional=True)
+        wrappers.append(name)
+        args = args[index + WRAPPERS[name]:]
+    return wrappers, args
+
+
+def strip_wrappers(args):
+    """Настоящая команда без присваиваний, ключевых слов оболочки и обёрток (sudo, timeout…)."""
+    return unwrap(args)[1]
+
+
+def command_name(words):
+    """(имя настоящей команды, её аргументы) — без обёрток, см. unwrap."""
+    args = strip_wrappers(words)
+    return (os.path.basename(args[0]), args[1:]) if args else ('', [])
+
+
+def shell_script(args):
+    """Строка из bash -c '…' (и sh/zsh) или None."""
+    i, has_command = 1, False
+    while i < len(args) and args[i][:1] in ('-', '+') and args[i] not in ('-', '--'):
+        if not args[i].startswith('--'):
+            letters = args[i][1:]
+            has_command = has_command or 'c' in letters
+            if 'o' in letters or 'O' in letters:
+                i += 1  # -o pipefail
+        i += 1
+    if args[i:i + 1] == ['--']:
+        i += 1
+    return args[i] if has_command and i < len(args) else None
+
+
+FIND_EXEC = ('-exec', '-execdir', '-ok', '-okdir')
+
+
+def find_exec(args):
+    """Команды, которые запускает find: … -exec|-execdir|-ok|-okdir команда … ; | +."""
+    result, index = [], 0
+    while index < len(args):
+        if args[index] in FIND_EXEC:
+            end = index + 1
+            while end < len(args) and args[end] not in (';', '+'):
+                end += 1
+            result.append(args[index + 1:end])
+            index = end
+        index += 1
+    return result
+
+
+def nested_script(words):
+    """Текст команд, которые запускает простая команда сама: bash -c '…', sh -c, eval …; иначе None."""
+    name, args = command_name(words)
+    if name in SHELLS:
+        return shell_script([name] + args)
+    return ' '.join(args) if name == 'eval' else None
+
+
+# Подстановки, значение которых хук знает сам: каталог команды ($(pwd), $(realpath .)), прежний
+# каталог, корень git ($(git [-C .] rev-parse --show-toplevel [2>/dev/null])), домашний и
+# временный каталог. Остальные переменные и $(…) не раскрываются: окружение хука — не окружение
+# команды. Известные подстановки заменяются метками MARK+буква+MARK до разбора; значение метки
+# зависит от каталога, где выполняется простая команда (после cd).
+MARK = '\0'
+_SPACE = r'[ \t]{0,40}'
+_QUIET = r'(?:[ \t]{1,40}2>[ \t]{0,40}(?:/dev/null|&1))?'  # $(git rev-parse --show-toplevel 2>/dev/null)
+_TOPLEVEL = (r'git(?:[ \t]{1,40}-C[ \t]{1,40}\.)?[ \t]{1,40}rev-parse[ \t]{1,40}--show-toplevel(?:[ \t]{1,40}--)?'
+             + _QUIET)
+_CURRENT = (r'(?:pwd(?:[ \t]{1,40}-[LP])?|realpath(?:[ \t]{1,40}-[eLPs])?[ \t]{1,40}\.'
+            r'|readlink[ \t]{1,40}-[efm][ \t]{1,40}\.)' + _QUIET)
+KNOWN_EXPANSION = re.compile(
+    r'(?P<G>\$\(' + _SPACE + _TOPLEVEL + _SPACE + r'\)|`' + _SPACE + _TOPLEVEL + _SPACE + '`)'
+    r'|(?P<P>\$\(' + _SPACE + _CURRENT + _SPACE + r'\)|`' + _SPACE + _CURRENT + _SPACE + r'`|\$\{PWD\}|\$PWD(?!\w))'
+    r'|(?P<O>\$\{OLDPWD\}|\$OLDPWD(?!\w))|(?P<H>\$\{HOME\}|\$HOME(?!\w))|(?P<T>\$\{TMPDIR\}|\$TMPDIR(?!\w))')
+# $(cd public && pwd) — каталог public от текущего (как и $(cd public; pwd)).
+CD_THEN_PWD = re.compile(r'\$\(' + _SPACE + r'cd[ \t]{1,40}(?:--[ \t]{1,40})?([^\s;&|()$`\'"\\]{1,1000})' + _SPACE
+                         + r'(?:&&|;)' + _SPACE + _CURRENT + _SPACE + r'\)')
+
+
+def mark_known_expansions(command):
+    """$(pwd), $PWD, $(git rev-parse --show-toplevel), $(cd dir && pwd), $HOME… -> метки."""
+    command = CD_THEN_PWD.sub(lambda match: match.group(1) if match.group(1).startswith(('/', '~'))
+                              else MARK + 'P' + MARK + '/' + match.group(1), command.replace(MARK, ''))
+    return KNOWN_EXPANSION.sub(lambda match: MARK + match.lastgroup + MARK, command)
+
+
+def git_toplevel(cwd):
+    return next((d for d in ancestors(cwd) if os.path.exists(os.path.join(d, '.git'))), None) if cwd else None
+
+
+def expand_known(word, cwd, oldpwd=None):
+    """Слово с раскрытыми метками известных подстановок; None — значение неизвестно (каталог
+    команды неизвестен, $OLDPWD без прежнего каталога, вне git)."""
+    if MARK not in word:
+        return word
+    values = {'P': lambda: cwd, 'O': lambda: oldpwd, 'H': lambda: os.path.expanduser('~'),
+              'T': lambda: os.environ.get('TMPDIR') or tempfile.gettempdir(), 'G': lambda: git_toplevel(cwd)}
+    parts = word.split(MARK)
+    for index in range(1, len(parts), 2):
+        value = values[parts[index]]() if parts[index] in values else None
+        if value is None:
+            return None
+        parts[index] = value
+    return ''.join(parts)
 
 
 def expand_home(word):
@@ -789,6 +972,9 @@ def expand_home(word):
 def resolve_in(word, cwd):
     """Абсолютный путь слова из команды в каталоге cwd; None — путь неизвестен (подстановка,
     относительный путь в неизвестном каталоге)."""
+    word = expand_known(word, cwd)
+    if word is None:
+        return None
     word = expand_home(word)
     if '$' in word or '`' in word or len(word) > MAX_PATH:
         return None
@@ -824,6 +1010,26 @@ def walk(commands, cwd):
             oldpwd, cwd = cwd, stack.pop()
 
 
+MAX_NESTING = 4  # bash -c 'bash -c "…"': глубже не разворачиваем
+
+
+def with_nested(commands, depth=0):
+    """Команды и сразу после каждой bash -c '…', sh -c, eval … — команды, которые она запускает.
+    Вложенные идут в своей подоболочке: cd внутри не меняет каталог снаружи."""
+    result, closing = [], ''
+    for simple in commands:
+        if closing:
+            simple, closing = simple._replace(parens=closing + simple.parens), ''
+        result.append(simple)
+        script = nested_script(simple.words) if depth < MAX_NESTING else None
+        inner = with_nested(parse_commands(script), depth + 1) if script else []
+        if inner:
+            inner[0] = inner[0]._replace(parens='(' + inner[0].parens)
+            result += inner
+            closing = ')' * max(1, sum(c.parens.count('(') - c.parens.count(')') for c in inner))
+    return result
+
+
 class BashText:
     """Текст Bash-команды одного вызова: тела heredoc убираются и команда разбирается один раз
     для всех проверок."""
@@ -837,8 +1043,9 @@ class BashText:
 
     @functools.cached_property
     def commands(self):
-        """parse_commands текста без тел heredoc."""
-        return parse_commands(self.stripped)
+        """Простые команды текста без тел heredoc: известные подстановки ($(pwd), $HOME…) — метками
+        (см. expand_known), после bash -c '…' и eval — команды, которые они запускают."""
+        return with_nested(parse_commands(mark_known_expansions(self.stripped)))
 
     @functools.cached_property
     def bodies(self):
@@ -849,4 +1056,5 @@ class BashText:
         """Команды и, если в команде есть оболочка (bash <<EOF), — команды из тел heredoc."""
         if not any(command_name(c.words)[0] in SHELLS for c in self.commands):
             return self.commands
-        return self.commands + [c for body in self.bodies for c in parse_commands(body)]
+        return self.commands + [c for body in self.bodies
+                                for c in with_nested(parse_commands(mark_known_expansions(body)))]

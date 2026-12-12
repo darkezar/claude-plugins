@@ -1,28 +1,30 @@
-"""Движок sed для хука third_party_guard: что sed-скрипт пишет и что он вставит в файл.
+"""Движок sed для хуков review-kit: что sed-скрипт пишет и что окажется в файле после sed -i.
 
-Разбирает скрипт (s, a/i/c, адреса), переводит образцы BRE/ERE в регулярки Python и моделирует
-построчную замену на тексте файла. Чего не моделирует — возвращает None: тогда хук спрашивает
-человека, а не пропускает команду.
+Разбирает скрипт (s, a/i/c, d, p, q, адреса), переводит образцы BRE/ERE в регулярки Python и
+моделирует sed построчно на тексте файла. Чего не моделирует — возвращает None: тогда хук
+спрашивает человека, а не пропускает команду.
 """
 import collections
 import re
 
-from _common import MAX_SCAN, OverBudget, TooLarge, command_options, option_values
+from _common import MAX_SCAN, SlowRegex, TooLarge, command_options, option_values, time_budget
 
 SED_ADDRESS = re.compile(r'''\s*(?:\d+(?:~\d+)?|\$|/(?:\\.|[^/\\\n])*/[IM]{0,2}|\\(.)(?:\\.|(?!\1).)*\1[IM]{0,2})''')
 SED_STEP = re.compile(r'\s*[+~]\d+')
 SED_FLAGS = re.compile(r'[^;\n}]*')
 SED_LABEL = re.compile(r'[^;\n]*')
 SED_SIMPLE = 'dDpPnNgGhHxlqQ=zF'
-# Команды, после которых моделирование построчной замены остаётся верным: они только удаляют
-# или печатают строки. N, D, G, H, x, n и переходы меняют, к чему применится s, — тогда ask.
-SED_HARMLESS = 'dpl=qQzF'
+# Команды, которые модель повторяет: d, p, q, Q, z, = (и s, a, i, c). N, D, G, H, x, n, l, F и
+# переходы меняют, к чему применится s, или что выйдет в файл, — тогда ask.
+SED_MODELED = 'dpqQz='
 # Перебор регулярки при неудаче растёт как длина строки в степени (число неограниченных повторов
-# *, +, {n,} плюс один). Замер на Python 3.12: (.*)(.*)Z — 1 с на строке в 1000 знаков и больше 5 с
-# на 2000, .*Z — 0,02 с на 8000. Если оценка суммы по строкам больше MAX_SED_COST (порядка
-# секунды и больше), замена не запускается: это тот же исход, что и у бюджета времени (OverBudget,
-# ask), только без ожидания.
+# «любого знака» .*, .+, .{n,} плюс один). Замер на Python 3.12: (.*)(.*)Z — 1 с на строке в 1000
+# знаков и больше 5 с на 2000, .*Z — 0,02 с на 8000. Повторы класса ([a-z]+, [^"]*, \s*) и литерала
+# ( +) в обычной замене линейны и в оценку не входят. Если оценка суммы по строкам под адресом
+# больше MAX_SED_COST (порядка секунды и больше), замена не запускается (SlowRegex, ask). Всё
+# остальное, что всё же окажется долгим, останавливает внутренний бюджет SED_SECONDS.
 MAX_SED_COST = 10 ** 9
+SED_SECONDS = 1.0  # одна модель sed (из общего бюджета хука 2,5 с): дольше — ask
 # -z/--null-data и -s/--separate меняют, что sed считает строкой: построчная модель им не верна.
 UNMODELED_OPTIONS = {'-z', '--null-data', '-s', '--separate'}
 MODELED_FLAGS = re.compile(r'[gpIi]*')
@@ -104,7 +106,8 @@ def sed_split(script, position, delimiter):
 
 
 def sed_commands(script):
-    """Команды sed-скрипта: ('s', образец, замена, флаги, адрес), ('text', текст), (буква, адрес).
+    """Команды sed-скрипта: ('s', образец, замена, флаги, адрес), ('text', текст, a|i|c, адрес),
+    (буква, адрес).
 
     Адрес — текст адреса ('' — все строки). None — в скрипте есть то, что хук не разбирает
     (r/w/e/y, неизвестная команда): содержимое не видно.
@@ -152,7 +155,8 @@ def sed_commands(script):
                 end = newline + 1
             end = size if newline < 0 else newline
             text = script[position + 1:end].lstrip()
-            result.append(('text', (text[1:] if text.startswith('\\') else text).replace('\\\n', '\n')))
+            result.append(('text', (text[1:] if text.startswith('\\') else text).replace('\\\n', '\n'),
+                           command, address))
             position = end
         elif command in SED_SIMPLE or command in 'btT:':
             result.append((command, address))
@@ -162,11 +166,12 @@ def sed_commands(script):
     return result
 
 
-SedCall = collections.namedtuple('SedCall', 'scripts files extended unmodeled')
+SedCall = collections.namedtuple('SedCall', 'scripts files extended unmodeled quiet')
 
 
 def sed_script_and_files(args):
-    """SedCall: скрипты, файлы, ERE ли и опция, с которой модель неверна (-z, -s; '' — нет).
+    """SedCall: скрипты, файлы, ERE ли, опция, с которой модель неверна (-z, -s; '' — нет), и
+    -n (или #n в начале скрипта): в файл идёт только напечатанное p.
 
     None — скрипт из файла (-f). BSD-форма sed -i '' 's/…/' файл: пустой суффикс — не скрипт.
     """
@@ -175,10 +180,12 @@ def sed_script_and_files(args):
     names = {name for name, _ in options}
     if names & {'-f', '--file'}:
         return None
-    scripts = option_values(options, '-e', '--expression')
-    files = positional if scripts else positional[1:]
+    expressions = option_values(options, '-e', '--expression')
+    scripts = expressions or positional[:1]
+    files = positional if expressions else positional[1:]
     unmodeled = next(iter(sorted(names & UNMODELED_OPTIONS)), '')
-    return SedCall(scripts or positional[:1], files, bool(names & {'-E', '-r', '--regexp-extended'}), unmodeled)
+    quiet = bool(names & {'-n', '--quiet', '--silent'}) or bool(scripts and re.match(r'#n(?:\n|$)', scripts[0]))
+    return SedCall(scripts, files, bool(names & {'-E', '-r', '--regexp-extended'}), unmodeled, quiet)
 
 
 # ---------- модель замены ----------
@@ -259,14 +266,18 @@ def sed_regex(pattern, extended, ignore_case=False):
 
 
 def check_cost(regex, lines):
-    """Оценка перебора регулярки по строкам больше MAX_SED_COST — OverBudget: не уложится в бюджет."""
-    power = unbounded_repeats(regex.pattern) + 1
+    """Оценка перебора регулярки по строкам больше MAX_SED_COST — SlowRegex: не уложится в бюджет."""
+    power = any_char_repeats(regex.pattern) + 1
     if power > 1 and sum(len(line) ** power for line in lines) > MAX_SED_COST:
-        raise OverBudget(f'перебор регулярки sed {regex.pattern[:60]!r} на длинных строках')
+        raise SlowRegex(f'перебор регулярки sed {regex.pattern[:60]!r} на длинных строках')
 
 
-def unbounded_repeats(regex):
-    """Число неограниченных повторов (*, +, {n,}) в регулярке Python вне скобочных выражений."""
+UNBOUNDED = re.compile(r'[*+]|\{\d*,\}')
+
+
+def any_char_repeats(regex):
+    """Число неограниченных повторов «любого знака» (.*, .+, .{n,}) в регулярке Python вне
+    скобочных выражений: [^"]*, [a-z]+, \\s* и литерал с повтором в оценку перебора не входят."""
     count, position, size = 0, 0, len(regex)
     while position < size:
         char = regex[position]
@@ -281,7 +292,7 @@ def unbounded_repeats(regex):
                 position += 1
             while position < size and regex[position] != ']':
                 position += 2 if regex[position] == '\\' else 1
-        elif char in '*+' or (char == '{' and re.match(r'\{\d*,\}', regex[position:position + 12])):
+        elif char == '.' and UNBOUNDED.match(regex, position + 1):
             count += 1
         position += 1
     return count
@@ -312,50 +323,114 @@ def sed_replacement(replacement):
 
 
 def sed_line_filter(address, extended, lines):
-    """Номера строк (с 0), к которым применится команда; None — адрес не моделируем."""
+    """Отбор строк: (номер с 0, текст строки) -> bool; None — адрес не моделируем. Номер строки,
+    $, /образец/ и отрицание «!»; диапазоны и шаги — нет."""
+    address, negate = address.strip(), False
+    if address.endswith('!'):
+        address, negate = address.rstrip('! \t'), True
     if not address:
-        return lambda index, line: True
-    if re.fullmatch(r'\d+', address):
-        return lambda index, line: index == int(address) - 1
-    if address == '$':
-        return lambda index, line: index == len(lines) - 1
-    match = re.fullmatch(r'/((?:\\.|[^/\\])*)/(I?)', address)
-    regex = match and sed_regex(match.group(1).replace('\\/', '/'), extended, bool(match.group(2)))
-    if not regex:
-        return None
-    check_cost(regex, lines)
-    return lambda index, line: bool(regex.search(line))
+        base = lambda index, line: True  # noqa: E731
+    elif re.fullmatch(r'\d+', address):
+        base = lambda index, line: index == int(address) - 1  # noqa: E731
+    elif address == '$':
+        base = lambda index, line: index == len(lines) - 1  # noqa: E731
+    else:
+        match = re.fullmatch(r'/((?:\\.|[^/\\])*)/(I?)', address)
+        regex = match and match.group(1) and sed_regex(match.group(1).replace('\\/', '/'), extended,
+                                                       bool(match.group(2)))
+        if not regex:
+            return None
+        check_cost(regex, lines)
+        base = lambda index, line: bool(regex.search(line))  # noqa: E731
+    return (lambda index, line: not base(index, line)) if negate else base
 
 
-def apply_sed(text, commands, extended):
-    """Текст после sed-скрипта: построчные замены s; None — смоделировать нельзя.
+def sed_program(commands, extended, lines, text):
+    """Скомпилированный скрипт: [(буква, отбор строк, данные)]; None — смоделировать нельзя.
+    Замена литерала, которого нет в тексте, до первой меняющей команды скрипта не собирается."""
+    program = []
+    for command in commands:
+        letter = command[2] if command[0] == 'text' else command[0]
+        address = command[4] if command[0] == 's' else command[-1]
+        if letter not in 'saic' + SED_MODELED:
+            return None
+        selected = sed_line_filter(address, extended, lines)
+        if selected is None:
+            return None
+        if letter != 's':
+            program.append((letter, selected, command[1] if command[0] == 'text' else None))
+            continue
+        _, pattern, replacement, flags, _ = command
+        if not pattern or not MODELED_FLAGS.fullmatch(flags):
+            return None  # s//…/ (прошлый образец), N-е вхождение, w файл, e, m — не моделируем
+        ignore_case = 'I' in flags or 'i' in flags
+        if not ignore_case and PLAIN_PATTERN.fullmatch(pattern) and pattern not in text \
+                and not any(step[0] in 'saicz' for step in program):
+            continue  # литерала нет в тексте, а меняющих команд до неё нет: замена ничего не сделает
+        regex = sed_regex(pattern, extended, ignore_case)
+        replace = sed_replacement(replacement)
+        if regex is None or replace is None:
+            return None
+        check_cost(regex, [line for index, line in enumerate(lines) if selected(index, line)])
+        # Образец без особых знаков — просто строка: где её нет, регулярка не запускается.
+        plain = pattern if not ignore_case and PLAIN_PATTERN.fullmatch(pattern) else None
+        program.append(('s', selected, (regex, replace, 0 if 'g' in flags else 1, 'p' in flags, plain)))
+    return program
 
-    Замену, перебор которой на этом файле заведомо не уложится в бюджет времени (MAX_SED_COST),
-    хук не запускает: OverBudget, как при исчерпании бюджета.
+
+def run_sed(program, lines, quiet):
+    """Строки, которые sed выведет в файл: каждая строка проходит команды по очереди."""
+    out = []
+    for index, line in enumerate(lines):
+        space, deleted, queued, stop = line, False, [], ''
+        for letter, selected, data in program:
+            if not selected(index, space):
+                continue
+            if letter == 's':
+                regex, replace, count, show, plain = data
+                if plain is not None and plain not in space:
+                    continue
+                space, made = regex.subn(replace, space, count=count)
+                if made and show:
+                    out.append(space)
+            elif letter == 'p':
+                out.append(space)
+            elif letter == 'z':
+                space = ''
+            elif letter == '=':
+                out.append(str(index + 1))
+            elif letter == 'i':
+                out.append(data)
+            elif letter == 'a':
+                queued.append(data)
+            else:  # d, c, q, Q: строка кончилась
+                if letter == 'c':
+                    out.append(data)
+                deleted, stop = letter in 'dcQ', letter if letter in 'qQ' else ''
+                break
+        if not deleted and not quiet:
+            out.append(space)
+        if stop != 'Q':
+            out += queued
+        if stop:
+            break  # q, Q: остаток файла sed -i не выводит
+    return out
+
+
+def apply_sed(text, commands, extended, quiet=False):
+    """Текст после sed-скрипта; None — смоделировать нельзя.
+
+    Модель построчная, как сам sed: s (флаги g, p, I), d, p, q, Q, z, =, a/i/c; адреса — номер
+    строки, $, /образец/ и их отрицание; quiet — -n. Перебор, который на этом файле заведомо не
+    уложится (MAX_SED_COST), не запускается, а модель дольше SED_SECONDS останавливается: SlowRegex.
     """
     if len(text) > MAX_SCAN:
         raise TooLarge(len(text))
-    lines = text.split('\n')
-    for command in commands:
-        if command[0] == 'text':
-            continue
-        if command[0] != 's':
-            if command[0] not in SED_HARMLESS:
-                return None
-            continue
-        _, pattern, replacement, flags, address = command
-        if not MODELED_FLAGS.fullmatch(flags):
-            return None  # N-е вхождение, w файл, e, m — не моделируем
-        ignore_case = 'I' in flags or 'i' in flags
-        if pattern and not ignore_case and PLAIN_PATTERN.fullmatch(pattern) and pattern not in text:
-            continue  # строки нет в файле: замена ничего не меняет, регулярку не собираем
-        regex = sed_regex(pattern, extended, ignore_case)
-        replace = sed_replacement(replacement)
-        selected = sed_line_filter(address, extended, lines)
-        if regex is None or replace is None or selected is None:
+    trailing = text.endswith('\n')
+    lines = (text[:-1] if trailing else text).split('\n') if text else []
+    with time_budget(SED_SECONDS, why='замена sed не уложилась в бюджет времени', error=SlowRegex):
+        program = sed_program(commands, extended, lines, text)
+        if program is None:
             return None
-        check_cost(regex, lines)
-        count = 0 if 'g' in flags else 1
-        lines = [regex.sub(replace, line, count=count) if selected(index, line) else line
-                 for index, line in enumerate(lines)]
-    return '\n'.join(lines)
+        out = run_sed(program, lines, quiet)
+    return '\n'.join(out) + ('\n' if trailing and out else '')

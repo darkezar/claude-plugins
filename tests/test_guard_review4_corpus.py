@@ -174,7 +174,7 @@ class GuardReview4CorpusTest(HookTestCase):
             return text.replace("{proj}", project).replace("{out}", outside)
 
         if item.tool == "Bash":
-            result = self.run_hook("Bash", {"command": fill(item.value)}, env=env, cwd=cwd)
+            result = self.bash(fill(item.value), env=env, cwd=cwd)
         else:
             path, *rest = item.value
             tool_input = {"file_path": os.path.join(project, fill(path))}

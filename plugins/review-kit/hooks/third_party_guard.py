@@ -15,8 +15,9 @@
 нашёлся или файла нет, сравниваются old_string и new_string. Edit, который убирает старое
 подключение, проходит, а Write поверх файла не спотыкается о то, что в нём уже было.
 Bash проверяется, когда команда пишет в файл вёрстки, стилей или скриптов (пути — от каталога
-после cd). Если содержимое не видно (копия из подстановки, curl -o, dd, patch без файла, sed,
-который модель не повторит), хук спрашивает человека.
+после cd; cat/head/tail файла в страницу — как копия). Если содержимое не видно (копия из
+подстановки, curl -o, dd, patch без файла, sed, который модель не повторит, sed -i с чужим адресом
+по файлам из xargs или $(…)), хук спрашивает человека.
 
 Исключения проекта — `.claude/third-party-guard.json`:
   {"allow_hosts": ["pay.example.com", "*.example.net"], "ignore_paths": ["legacy/selenium/**"]}
@@ -29,13 +30,16 @@ ignore_paths — шаблоны fnmatch относительно корня пр
 Конфиг выше корня git не действует; если не нашлось ни того ни другого, корень —
 CLAUDE_PROJECT_DIR или рабочий каталог. Исключения вносит человек, а не агент: правку этого
 файла (Write, Edit, MultiEdit и любую Bash-команду с его именем, кроме чтения) хук отклоняет,
-как и выключение хуков в настройках Claude Code (settings*.json), выключение или удаление
-плагина review-kit и запись в каталог плагинов.
+как и выключение хуков в настройках Claude Code (settings*.json, в том числе снятие true у
+включённого review-kit в enabledPlugins), выключение или удаление плагина review-kit, удаление
+~/.claude и запись в установленный review-kit в каталоге плагинов (другие пути там — ask).
+Эта защита проверяется первой и со своим бюджетом чтения.
 
 Общий код обоих хуков — в _common.py, защита файла исключений, .claude, настроек и плагина —
 в _settings_guard.py, движок sed — в _sed.py (рядом в этом каталоге).
-Если проверка упала, вход не разобрался или проверка не уложилась в бюджет времени (2,5 с),
-хук не пропускает действие молча, а просит человека проверить его.
+Если проверка упала, вход не разобрался или проверка не уложилась в бюджет времени (2,5 с;
+без SIGALRM его держит поток-сторож), хук не пропускает действие молча, а просит человека
+проверить его.
 
 Переменные окружения:
   THIRD_PARTY_GUARD=off   выключить проверку
@@ -72,11 +76,11 @@ def _fallback(error):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from _common import (  # noqa: E402
-        COPIERS, FILE_TOOLS, INTERPRETERS, MAX_READ, MAX_SCAN, REMOTE_TARGET, SCRIPT_EXTENSIONS, STYLE_EXTENSIONS,
-        TAR_NAMES, WRITE_HINT, BashText, TooLarge, changed_texts, command_name, command_options, config_list,
-        copy_parts, curl_outputs, emit, file_path_of, git_subcommand, in_vendor_dir, option_values,
-        project_root, read_budgeted, read_config, read_text, readable, run_hook, tar_extract, text_of, unzip_extract,
-        url_host, walk, wget_outputs, within,
+        BUDGET_SECONDS, COPIERS, FILE_TOOLS, INTERPRETERS, MARK, MAX_READ, MAX_SCAN, REMOTE_TARGET, SCRIPT_EXTENSIONS,
+        STYLE_EXTENSIONS, TAR_NAMES, WRITE_HINT, BashText, OverBudget, SlowRegex, TooLarge, changed_texts,
+        command_options, config_list, copy_parts, curl_outputs, expand_known, file_path_of, find_exec, git_subcommand,
+        in_vendor_dir, option_values, project_root, read_budgeted, read_config, read_text, readable, run_hook,
+        tar_extract, text_of, unwrap, unzip_extract, url_host, walk, wget_outputs, within,
     )
     from _sed import apply_sed, sed_commands, sed_script_and_files  # noqa: E402
     from _settings_guard import guard_claude  # noqa: E402
@@ -85,7 +89,7 @@ except Exception as _error:  # noqa: BLE001
         raise
     _fallback(_error)
 
-__all__ = ['emit', 'findings', 'check', 'decide', 'main', 'MAX_SCAN']  # имена, которые зовут и подменяют тесты
+__all__ = ['findings', 'check', 'decide', 'main', 'MAX_SCAN']  # имена, которые зовут и подменяют тесты
 
 MAX_FINDINGS = 5000  # столько подключений в одной правке не бывает; дальше — ask, а не перебор
 MAX_COMMAND = 256 * 1024  # Bash без тел heredoc: shlex разбирает ~5 мкс на символ
@@ -204,6 +208,9 @@ BASH_ESCAPE = re.compile(r'''\\(["'/`])''')
 INPLACE_FLAG = re.compile(r'(?:^|\s)(?:-[^\s-]{0,20}i|--in-place)')
 EVAL_FLAG = re.compile(r'^(?:-[A-Za-z]{0,5}[ceEr]|--eval|--print|-p)$')
 INTERPRETER_HEREDOC = re.compile(r'\b(?:python3?|node|php|ruby|perl)\b[^|;&<]{0,2000}<<')
+# Адрес чужого хоста в скрипте замены sed/perl, цели которой не видны: имя хоста с точкой.
+FOREIGN_URL = re.compile(r'''(?:https?:)?//(?:[a-z0-9-]{1,63}\.){1,10}[a-z]{2,63}(?![\w.-])''', re.I)
+READ_STREAM = ('cat', 'head', 'tail', 'tac')  # отдают в stdout свои файлы или то, что пришло на вход
 
 
 # ---------- поиск подключений ----------
@@ -360,31 +367,43 @@ def is_web_file(word):
 
 
 def absolute(word, cwd):
-    """Абсолютный путь слова из команды; подстановку и адрес другого хоста оставляем словом."""
-    if re.search(r'[$`]', word) or REMOTE_TARGET.match(word):
-        return word
-    return os.path.abspath(os.path.join(cwd, os.path.expanduser(word)))
+    """Абсолютный путь слова из команды; подстановку и адрес другого хоста оставляем словом.
+    Известные подстановки ($(pwd), $PWD, $(realpath .), $HOME…) раскрываются от каталога команды."""
+    expanded = expand_known(word, cwd)
+    if expanded is None:
+        return word.replace(MARK, '$')
+    if re.search(r'[$`]', expanded) or REMOTE_TARGET.match(expanded):
+        return expanded
+    return os.path.abspath(os.path.join(cwd, os.path.expanduser(expanded)))
+
+
+def is_unknown(path):
+    """Путь из подстановки, «{}» find -exec или адрес другого хоста: что за файл, не видно."""
+    return bool(re.search(r'[$`]|\{\}', path))
 
 
 def copy_pairs(name, args, cwd):
     """(слово источника, источник, цель, каталог ли) для cp/mv/install/rsync/ln по copy_parts;
-    цель-каталог — с именем источника. Пути — абсолютные от каталога команды. Цель на другой
-    машине не проверяется."""
+    цель-каталог — с именем источника. Пути — абсолютные от каталога команды; относительная цель
+    ln -s — от каталога ссылки. Цель на другой машине не проверяется."""
     sources, target, recursive, into_dir = copy_parts(name, [name] + args)
     if not target or not sources or REMOTE_TARGET.match(target):
         return []
-    if not into_dir and len(sources) == 1 and is_web_file(target):
-        return [(sources[0], absolute(sources[0], cwd), absolute(target, cwd), False)]
+    symbolic = name == 'ln' and {'-s', '--symbolic'} & {o for o, _ in command_options('ln', ['ln'] + args)[0]}
+    single = not into_dir and len(sources) == 1 and is_web_file(target)
     into_dir = into_dir or target.endswith('/') or os.path.isdir(absolute(target, cwd))
+    base = (absolute(target, cwd) if into_dir else os.path.dirname(absolute(target, cwd))) if symbolic else cwd
+    if single:
+        return [(sources[0], absolute(sources[0], base), absolute(target, cwd), False)]
     pairs = []
     for source in sources:
         dest = os.path.join(target, os.path.basename(source.rstrip('/'))) \
             if into_dir and not source.endswith('/') else target
         if is_web_file(source.rstrip('/')) and into_dir:
-            pairs.append((source, absolute(source, cwd), absolute(dest, cwd), False))
+            pairs.append((source, absolute(source, base), absolute(dest, cwd), False))
         elif recursive or source.endswith('/') or re.search(r'[*?\[$`]', source) or REMOTE_TARGET.match(source) \
-                or os.path.isdir(absolute(source, cwd)):
-            pairs.append((source, absolute(source, cwd), absolute(dest, cwd), True))  # каталог, glob или другой хост
+                or os.path.isdir(absolute(source, base)):
+            pairs.append((source, absolute(source, base), absolute(dest, cwd), True))  # каталог, glob или другой хост
     return pairs
 
 
@@ -431,7 +450,7 @@ def patch_changes(text, reverse=False):
     return targets, '\n'.join(removed), '\n'.join(added)
 
 
-SedTarget = collections.namedtuple('SedTarget', 'paths commands extended touched unmodeled')
+SedTarget = collections.namedtuple('SedTarget', 'paths commands extended touched unmodeled quiet')
 
 
 class BashPlan:
@@ -440,12 +459,14 @@ class BashPlan:
     неизвестен (cd "$X"), — от рабочего каталога, как без cd."""
 
     def __init__(self, bash, cwd):
-        self.command, self.cwd = bash.command, cwd
+        self.command, self.cwd, self.bodies = bash.command, cwd, bash.bodies
         self.whole = []       # цели, содержимое которых — в тексте команды
         self.sed = []         # SedTarget по порядку
         self.seds = set()     # уже записанные SedTarget
-        self.copies = []      # (источник, цель, каталог ли)
+        self.copies = []      # (источник, цель, каталог ли, создан ли этой же командой)
         self.unseen = []      # (вид, цель): содержимое не видно
+        self.unseen_dirs = []  # (вид, каталог): распаковка в каталог того, что не видно
+        self.blind = []       # (вид, текст скрипта): sed/perl -i, файлы которых не видны
         self.downloads = []   # (вид, цель): curl/wget в страницу; вне проекта цели не проверяется
         self.patches = []     # (текст патча или None, reverse, каталог)
         self.touched = set()  # что команды до текущей уже записали (файлы и каталоги)
@@ -454,12 +475,16 @@ class BashPlan:
             raise TooLarge(len(bash.command))
         self.whole += [absolute(m.group(1), cwd) for m in BASH_REDIRECT.finditer(bash.stripped)
                        if is_web_file(m.group(1))]
+        stream = []  # источники того, что предыдущая команда отдала в конвейер: cat файл | tee …
         for simple, here in walk(bash.commands, cwd):
             here = here or cwd
             outputs = [absolute(o, here) for o in simple.outputs]
-            self.whole += [o for o, word in zip(outputs, simple.outputs)
-                           if word not in simple.streams and is_web_file(word)]
-            self.add(simple.words, simple.inputs, here)
+            written = [o for o, word in zip(outputs, simple.outputs)
+                       if word not in simple.streams and is_web_file(word)]
+            self.whole += written
+            stream = self.add(simple.words, here, simple, stream if simple.piped else [])
+            for target in written:
+                self.copy_stream(stream, target)
             self.touched.update(outputs)
         heredoc = INTERPRETER_HEREDOC.search(bash.command)
         if heredoc:
@@ -470,18 +495,40 @@ class BashPlan:
         """Путь уже записан раньше в этой же команде (сам или каталог над ним)."""
         return self.all_touched or any(within(path, t) for t in self.touched)
 
-    def add(self, words, inputs, here):
-        name, args = command_name(words)
+    def copy_stream(self, sources, target):
+        """cat/head/tail/tac файла в веб-файл (> или tee) — как копия этого файла."""
+        self.copies += [(path, target, False, self.written_before(path) or self.command.count(word) > 1)
+                        for word, path in sources]
+
+    def add(self, words, here, simple=None, stream=(), blind=False):
+        """Одна простая команда; возвращает источники её stdout [(слово, путь)] для конвейера."""
+        wrappers, real = unwrap(words)
+        if not real:
+            return []
+        name, args = os.path.basename(real[0]), real[1:]
+        blind = blind or 'xargs' in wrappers  # xargs допишет файлы, которых в команде не видно
+        inputs = list(simple.inputs) if simple else []
+        if name in READ_STREAM:
+            files = [f for f in command_options(name, [name] + args)[1] if f != '-']
+            return [(f, absolute(f, here)) for f in files or inputs] if files or inputs else list(stream)
         if name in ('tee', 'sponge'):
             targets = [absolute(a, here) for a in command_options('tee', ['tee'] + args)[1]]
+            sources = [(f, absolute(f, here)) for f in inputs] or list(stream)
             self.whole += [t for t in targets if is_web_file(t)]
+            for target in targets:
+                if is_web_file(target):
+                    self.copy_stream(sources, target)
             self.touched.update(targets)
-        elif name in ('sed', 'perl') and any(INPLACE_FLAG.match(a) for a in args):
-            self.inplace(name, args, here)
-        elif name in INTERPRETERS and any(EVAL_FLAG.match(a) for a in args):
-            targets = [absolute(w, here) for a in args for w in BASH_WORD.findall(a) if is_web_file(w)]
+            return sources
+        if name in ('sed', 'perl') and any(INPLACE_FLAG.match(a) for a in args):
+            self.inplace(name, args, here, blind)
+        elif name in INTERPRETERS and (any(EVAL_FLAG.match(a) for a in args)
+                                       or (simple and (simple.heredoc or simple.herestrings))):
+            # Код — в аргументах и в теле heredoc или строке <<<: пути веб-файлов в нём — цели.
+            code = ' '.join(args + (simple.herestrings + (self.bodies if simple.heredoc else []) if simple else []))
+            targets = [absolute(w, here) for w in BASH_WORD.findall(code) if is_web_file(w)]
             self.whole += targets
-            if WRITE_HINT.search(' '.join(args)):
+            if WRITE_HINT.search(code):
                 self.unseen += [(f'{name} пишет в файл кодом', t) for t in targets]
                 self.touched.update(targets)
         elif name in COPIERS:
@@ -493,6 +540,9 @@ class BashPlan:
             target = copy_parts(name, [name] + args)[1]
             if target and not REMOTE_TARGET.match(target):
                 self.touched.add(absolute(target, here))
+        elif name == 'find':
+            for inner in find_exec(args):
+                self.add(inner, here, blind=True)  # {} — файлы, которых в команде не видно
         elif name == 'dd':
             targets = [absolute(a[3:], here) for a in args if a.startswith('of=')]
             self.unseen += [('dd of=', t) for t in targets if is_web_file(t)]
@@ -508,13 +558,17 @@ class BashPlan:
         elif name in TAR_NAMES or name == 'unzip':
             parts = unzip_extract([name] + args) if name == 'unzip' else tar_extract([name] + args)
             if parts:
-                self.touched.add(absolute(parts[1], here))
+                destination = absolute(parts[1], here)
+                self.touched.add(destination)
+                if name != 'unzip' and parts[0] in (None, '-') and simple and (simple.piped or simple.inputs):
+                    self.unseen_dirs.append(('tar распаковывает поток из конвейера', destination))
         elif name == 'patch':
             reverse = bool({'-R', '--reverse'} & set(args))
             self.patches.append((patch_text(name, args, inputs, self.command, here), reverse, here))
             self.all_touched = True
         elif name == 'git':
             self.git(args, inputs, here)
+        return []
 
     def git(self, args, inputs, here):
         sub = git_subcommand(['git'] + args)[1]
@@ -536,7 +590,7 @@ class BashPlan:
             else:
                 self.all_touched = True
 
-    def inplace(self, name, args, here):
+    def inplace(self, name, args, here, blind=False):
         call = sed_script_and_files(args) if name == 'sed' else None
         commands = [sed_commands(s) for s in call.scripts] if call else None
         if not call or any(c is None for c in commands):
@@ -545,7 +599,14 @@ class BashPlan:
             self.whole += targets
             self.unseen += [(f'{name} -i: результат хук не моделирует', t) for t in targets]
             self.touched.update(targets)
+            if blind or not targets or any(is_unknown(absolute(a, here)) for a in args if not a.startswith('-')):
+                self.blind.append((f'{name} -i', ' '.join(args)))
             return
+        commands = tuple(c for cs in commands for c in cs)
+        if blind or not call.files or any(is_unknown(absolute(word, here)) for word in call.files):
+            # Файлы — из xargs, find -exec, $(…), "$f" цикла: модель на файлах невозможна.
+            self.blind.append(('sed -i', '\n'.join(c[2] if c[0] == 's' else c[1] for c in commands
+                                                   if c[0] in ('s', 'text'))))
         paths, too_many = [], []
         for word in call.files:
             if GLOB.search(word):
@@ -558,8 +619,7 @@ class BashPlan:
         paths = [p for p in paths if is_web_file(p)]
         touched = frozenset(p for p in paths if self.written_before(p))
         self.unseen += [(f'sed -i по маске: больше {MAX_COPY_FILES} файлов', p) for p in too_many]
-        target = SedTarget(tuple(paths), tuple(c for cs in commands for c in cs), call.extended, touched,
-                           call.unmodeled)
+        target = SedTarget(tuple(paths), commands, call.extended, touched, call.unmodeled, call.quiet)
         if target not in self.seds:  # одинаковые sed в одной команде проверяются один раз
             self.seds.add(target)
             self.sed.append(target)
@@ -626,9 +686,29 @@ class BashCheck:
         for kind, target in plan.downloads:
             if self.checked(target) and self.in_project(target):
                 found.append(Finding(kind, '', f'{target}: содержимое хук не видит', False, 'ask'))
+        for kind, directory in plan.unseen_dirs:
+            probe = os.path.join(directory, 'index.html')
+            if self.checked(probe) and self.in_project(probe):
+                found.append(Finding(kind, '', f'{directory}: содержимое хук не видит', False, 'ask'))
         for text, reverse, here in plan.patches:
             found += self.patch_findings(text, reverse, here)
+        hosts = self.hosts([self.path('index.html')])
+        for kind, script in plan.blind:
+            foreign = self.foreign_hosts(script, hosts)
+            if foreign:
+                found.append(Finding(f'{kind}: замена вставляет подключение со стороннего хоста, а файлы не видны',
+                                     foreign[0], script[:160], False, 'ask'))
         return found
+
+    @staticmethod
+    def foreign_hosts(text, hosts):
+        """Адреса чужих хостов в тексте скрипта замены: не свои (localhost) и не из allow_hosts."""
+        result = []
+        for match in FOREIGN_URL.finditer(text):
+            host = url_host(match.group(0))
+            if host and host != 'localhost' and not host.endswith('.localhost') and not host_allowed(host, hosts):
+                result.append(match.group(0))
+        return result
 
     def sed_findings(self, target, texts):
         """Вставки a/i/c — как текст; замены s — моделируются на файле (после sed, что шли раньше).
@@ -648,8 +728,14 @@ class BashCheck:
                 found.append(Finding(f'{why}: результат хук не моделирует', '', path, False, 'ask'))
                 continue
             before = texts[path] if path in texts else read_budgeted(path)
-            after = apply_sed(before, target.commands, target.extended) \
-                if path in texts or os.path.isfile(path) else None
+            try:
+                after = apply_sed(before, target.commands, target.extended, target.quiet) \
+                    if path in texts or os.path.isfile(path) else None
+            except SlowRegex as error:
+                why = error.args[0] if error.args else 'замена sed'
+                found += replaced + [Finding(f'{why}: хук не уложился бы в бюджет времени, результат не проверен',
+                                             '', path, False, 'ask')]
+                continue
             if after is None:
                 found += replaced + [Finding('sed: результат хук не моделирует', '', path, False, 'ask')]
                 continue
@@ -844,22 +930,40 @@ def ask_reason(found):
 
 
 def decide(tool_name, tool_input, cwd):
+    """Сначала защита файла исключений, настроек и плагина (свой бюджет чтения): найденное
+    выключение — отказ, даже если проверка подключений не уложится в пределы. Затем подключения."""
     bash = BashText(text_of(tool_input.get('command'))) if tool_name == 'Bash' else None
+    if bash and len(bash.stripped) > MAX_COMMAND:
+        return 'ask', too_large_reason(TooLarge(len(bash.command)))  # такую команду не разобрать в бюджет
+    try:
+        verdict = guard_claude(tool_name, tool_input, cwd, bash)
+    except TooLarge as error:
+        return 'ask', too_large_reason(error)
+    if verdict and verdict[0] == 'deny':
+        return verdict
+    also = f'\n\nКроме того: {verdict[1]}' if verdict else ''
     try:
         found = check(tool_name, tool_input, cwd, bash)
     except TooLarge as error:
-        return 'ask', (f'Правка слишком большая для хука third_party_guard ({error.args[0]} символов) или '
-                       'в ней слишком много адресов: проверь вручную, что она не подключает ресурсы со '
-                       'сторонних серверов.')
+        return 'ask', too_large_reason(error) + also
+    except OverBudget:
+        if not verdict:
+            raise
+        return 'ask', f'Хук third_party_guard не уложился в {BUDGET_SECONDS:g} с: проверь действие вручную.' + also
     denied = [f for f in found if f.level == 'deny']
     if denied:
         return 'deny', reason(tool_name, denied)
-    verdict = guard_claude(tool_name, tool_input, cwd, bash)
     if verdict:
         return verdict
     if found:
         return 'ask', ask_reason(found)
     return None
+
+
+def too_large_reason(error):
+    return (f'Правка слишком большая для хука third_party_guard ({error.args[0]} символов) или '
+            'в ней слишком много адресов: проверь вручную, что она не подключает ресурсы со '
+            'сторонних серверов.')
 
 
 def main():

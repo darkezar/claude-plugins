@@ -71,6 +71,56 @@
 
 ## review-kit
 
+### 0.10.3
+Итоги ревью №5 PR #8: хуки `third_party_guard.py` и `package_manager_guard.py`.
+- Плагин больше не выключается пропажей ключа. Если в `settings*.json` (проекта, `~/.claude`,
+  `$CLAUDE_CONFIG_DIR`) сейчас стоит `"review-kit@<каталог>": true`, отклоняется любая запись,
+  после которой там не `true` (ключ удалён или переименован, нет `enabledPlugins`, файл затёрт
+  или перестал быть JSON), и `rm`/`mv`/`truncate`/`: >`/`cp /dev/null`/`git rm` такого файла.
+  Write, Edit, `sed -i` (теперь моделируется построчно: `d`, `p`, `-n`, `q`, `a`/`i`/`c`, `!`),
+  `cat >`/heredoc проверяются по тому, что окажется в файле. Раньше `{"model": "opus"}` поверх
+  `~/.claude/settings.json` или `sed -i '/review-kit@…/d'` проходили, а README обещал обратное.
+- `claude plugin disable review-kit` узнаётся и с глобальными опциями (`claude --verbose …`), и
+  запущенный через `npx`/`bunx`/`pnpm dlx`/`yarn dlx`/`npm exec @anthropic-ai/claude-code`,
+  `node …/claude-code/cli.js`, `claude.exe`, `"$CLAUDE"`, за обёртками `timeout`/`nice`/`nohup`/
+  `env`/`sudo`/`xargs` и внутри `bash -c`/`eval`. Обёртки и `bash -c` разбираются общим кодом
+  обоих хуков (`_common.unwrap`, `shell_script`, `with_nested`); `sudo -u root cmd` больше не
+  принимается за команду `root`.
+- Код интерпретатора из heredoc и `<<<` (`python3 - <<EOF`) проверяется так же, как `-c`/`-e`;
+  удаление и перенос в коде (`rmtree`, `remove`, `unlink`, `rename`, `replace`, `rmdir`,
+  `fs.rmSync`) — тоже запись.
+- `sed -i` по настройкам, которые эта же команда записала раньше, моделируется на записанном
+  тексте; копия настроек, правленная `sed` и положенная обратно, — тоже. Литерал замены ищется в
+  тексте после предыдущих замен, а не в исходном файле.
+- Удаление и перенос `~/.claude`, `$CLAUDE_CONFIG_DIR`, каталога плагинов и каталогов над ними
+  (`rm -rf ~/.claude`, `cd ~ && rm -rf .claude`, `rm -rf ~/.claude/*`, `find ~ … -delete`,
+  `rsync --delete`) — отказ; `rm -rf "$HOME/$X"` — `ask`.
+- Каталог плагинов: отказ только для установленного review-kit (`cache/*/review-kit`, каталог в
+  `marketplaces` с `plugins/review-kit`, `installed_plugins.json`, `known_marketplaces.json`);
+  другие пути — `ask`. `git checkout/reset/…` в каталоге плагинов — `ask`, `git pull` проходит.
+- `.claude`: маска опасна только в самом `.claude` и только если может совпасть с файлом
+  исключений или настройками (`sed -i … .claude/commands/*.md` проходит); копия в `.claude`
+  судится по именам источников (`cp CLAUDE.md .claude/`, `cp -r tpl/commands .claude/` проходят),
+  копия каталога `.claude` — по именам его файлов; `rm -rf .claude` — отказ, как и `mv`.
+  `gh pr/issue …` и `gh api` без изменения с именем файла исключений в тексте проходят.
+- `third_party_guard`: `cat`/`head`/`tail`/`tac` чужого файла в страницу (`>`, `| tee`)
+  проверяются как `cp`; `tar -cf - … | tar -xf -` в проект — `ask`; `sed -i`/`perl -pi` с чужим
+  адресом в замене, когда файлы не слова команды (`xargs`, `$(…)`, `"$f"` в цикле,
+  `find -exec`), — `ask`; относительная цель `ln -s` — от каталога ссылки; `$(pwd)`,
+  `$(realpath .)`, `$(readlink -f .)`, `$PWD` раскрываются общим кодом (`_common.expand_known`).
+- `sed`: оценка перебора считает только повторы «любого знака» (`.*`, `.+`) на строках под
+  адресом: `s/foo_([a-z]+)_([a-z]+)/…/g` на 3500 строках и `s/ +/ /g`, `s/class="[^"]*"//g` на
+  минифицированном HTML больше не уходят в `ask`. Остальное держит внутренний бюджет модели
+  `sed` (1 с из 2,5 с).
+- Защита настроек и плагина проверяется первой и со своим бюджетом чтения: найденное выключение —
+  отказ, даже если копия рядом больше бюджета; причина `ask` при переполнении называет и
+  невидимую запись в настройки. Без `SIGALRM` (Windows, не главный поток) бюджет держит
+  поток-сторож: в срок выводит `ask` и завершает процесс; решение выводится ровно один раз.
+- Прочее: README про «адрес из частей» приведён к контексту загрузки; неиспользуемый импорт
+  `emit` из `third_party_guard` убран, `read_files` в `package_manager_guard` заменён на
+  `command_options`. Корпус дополнен кругом 5 (`tests/test_review_corpus.py`, 135 проб), unit-тесты
+  сторожа, вложенного бюджета и модели `sed` — `tests/test_guard_review5_regressions.py`.
+
 ### 0.10.2
 Итоги ревью №4 PR #8: хуки `third_party_guard.py` и `package_manager_guard.py`.
 - Бюджет времени у обоих хуков: проверка дольше 2,5 с отвечает `ask` («хук … не уложился»), а не

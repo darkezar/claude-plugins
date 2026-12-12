@@ -631,7 +631,7 @@ class ExceptionsFileTest(GuardCase):
             f"cat {CONFIG} > /tmp/copy.json",
             f"cat /tmp/x.json | tee {CONFIG}",
             "cd .claude && echo '{}' > third-party-*.json",
-            "cd .claude && cp /tmp/x.json .",
+            "cd .claude && cp /tmp/third-party-guard.json .",
             "cd .claude && tar xf /tmp/x.tar",
             "cd .claude && git checkout -- .",
             "cd .claude/agents && sed -i s/a/b/ ../third*.json",
@@ -651,7 +651,7 @@ class ExceptionsFileTest(GuardCase):
             with self.subTest(command=command):
                 self.assertIsNone(self.bash(command))
         for command in ("git -C sub checkout -- .claude/", "git -c core.x=y restore .claude",
-                        "git -C .claude checkout -- .", "cp -t .claude /tmp/x.json"):
+                        "git -C .claude checkout -- .", "cp -t .claude /tmp/third-party-guard.json"):
             with self.subTest(command=command):
                 self.assertDenied(self.bash(command))
 
@@ -725,9 +725,12 @@ class SettingsTest(GuardCase):
                 self.assertDenied(self.bash(command))
         # Запись не в настройки не выключает хуки, о чём бы ни шла речь в тексте команды.
         self.assertIsNone(self.bash("jq '.disableAllHooks=true' .claude/settings.json > /tmp/s && mv /tmp/s x"))
-        # Включение, другие плагины, disableAllHooks: false и удаление ключа проходят.
+        # Включение, другие плагины и disableAllHooks: false проходят, пока review-kit остаётся true.
         self.assertIsNone(self.edit(".claude/settings.json", '"other@darkezar": true', '"other@darkezar": false'))
-        self.assertIsNone(self.write(".claude/settings.json", '{"disableAllHooks": false}'))
+        self.assertIsNone(self.write(".claude/settings.json",
+                                     '{"disableAllHooks": false, "enabledPlugins": {"review-kit@darkezar": true}}'))
+        # Снять true у включённого review-kit — выключить его: удаление ключа или файла не проходит.
+        self.assertDenied(self.write(".claude/settings.json", '{"disableAllHooks": false}'))
         self.put(".claude/settings.json", '{"disableAllHooks": true, "enabledPlugins": {"review-kit@darkezar": false}}')
         self.assertIsNone(self.write(".claude/settings.json", '{"enabledPlugins": {"review-kit@darkezar": true}}'))
         self.assertIsNone(self.write(".claude/settings.json", "{}"))
@@ -781,7 +784,7 @@ class RobustnessTest(GuardCase):
         broken.write.side_effect = OSError("stdout closed")
         with mock.patch("sys.stdout", broken), mock.patch("sys.stderr", io.StringIO()), \
                 self.assertRaises(SystemExit) as stop:
-            guard.emit("deny", "отказ")
+            sys.modules["_common"].emit("deny", "отказ")
         self.assertEqual(2, stop.exception.code)
 
     def test_crafted_input_is_checked_within_hook_timeout(self):

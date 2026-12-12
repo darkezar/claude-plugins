@@ -60,10 +60,11 @@ def _fallback(error):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from _common import (  # noqa: E402
-        ASSIGNMENT, COMMAND_WRAPPERS, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELL_KEYWORDS, STYLE_EXTENSIONS,
-        VALUE_OPTIONS, ancestors, config_list, copy_parts, curl_outputs, edit_pairs, file_path_of, in_vendor_dir,
-        last_value, parse_options, project_root, read_config, read_text, run_hook, split_operators,
-        strip_heredocs, tar_extract, text_of, unzip_extract, url_host, wget_outputs, within,
+        MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELLS, STYLE_EXTENSIONS, VALUE_OPTIONS, ancestors,
+        command_options, config_list, copy_parts, curl_outputs, edit_pairs, file_path_of, git_toplevel,
+        in_vendor_dir, last_value, mark_known_expansions, parse_options, project_root, read_config, read_text,
+        run_hook, shell_script, split_operators, strip_heredocs, strip_wrappers, tar_extract, text_of,
+        unzip_extract, url_host, wget_outputs, within,
     )
 except Exception as _error:  # noqa: BLE001 — без общего модуля проверить нечем: спросить человека
     if __name__ != '__main__':
@@ -92,13 +93,12 @@ OPERATORS = sorted(SEPARATORS | REDIRECTS | INPUTS, key=len, reverse=True)
 PUNCTUATION = set('();<>|&')
 QUOTING = re.compile(r'["\'\\\\]')
 PLAIN_TOKEN = re.compile(r'[();<>|&]+|[^ \t\r\n();<>|&]+')  # слова как у shlex: пробел, таб, перевод строки
-SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 PASS_THROUGH = {'cat', 'tee', 'head', 'tail'}  # отдают дальше то, что пришло на вход
 
-# Опции со значением (VALUE_OPTIONS) и их разбор, адреса (url_host), REMOTE_TARGET и выходы
-# curl/wget/cp — в общем модуле _common.
-# Обёртки перед настоящей командой: сколько позиционных аргументов пропустить (timeout 60 …).
-WRAPPERS = {**dict.fromkeys(COMMAND_WRAPPERS, 0), 'timeout': 1, 'xargs': 0}
+# Опции со значением (VALUE_OPTIONS) и их разбор, адреса (url_host), REMOTE_TARGET, выходы
+# curl/wget/cp, обёртки (strip_wrappers), bash -c (shell_script) и известные подстановки ($(pwd),
+# $PWD, $(git rev-parse --show-toplevel), $(cd dir && pwd), $HOME… — метки MARK, см.
+# mark_known_expansions) — в общем модуле _common.
 
 STRING = re.compile(r'''"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`''')
 CSS_URL = re.compile(r'url\([^)]{0,2000}\)', re.I)
@@ -110,24 +110,6 @@ BANNER_MARK = re.compile(r'^/\*!|@license(?![\w-])|@preserve(?![\w-])', re.I)
 VERSION = re.compile(r'\bv?\d+\.\d+')
 COPYRIGHT = re.compile(r'\(c\)|©|copyright', re.I)
 
-# Подстановки, значение которых хук знает сам: каталог команды ($(pwd), $(realpath .)), прежний
-# каталог, корень git ($(git [-C .] rev-parse --show-toplevel [2>/dev/null])), домашний и
-# временный каталог. Остальные переменные и $(…) не раскрываются: окружение хука —
-# не окружение команды. Известные подстановки заменяются метками MARK+буква+MARK до разбора.
-MARK = '\0'
-_SPACE = r'[ \t]{0,40}'
-_QUIET = r'(?:[ \t]{1,40}2>[ \t]{0,40}(?:/dev/null|&1))?'  # $(git rev-parse --show-toplevel 2>/dev/null)
-_TOPLEVEL = (r'git(?:[ \t]{1,40}-C[ \t]{1,40}\.)?[ \t]{1,40}rev-parse[ \t]{1,40}--show-toplevel(?:[ \t]{1,40}--)?'
-             + _QUIET)
-_CURRENT = (r'(?:pwd(?:[ \t]{1,40}-[LP])?|realpath(?:[ \t]{1,40}-[eLPs])?[ \t]{1,40}\.'
-            r'|readlink[ \t]{1,40}-[efm][ \t]{1,40}\.)' + _QUIET)
-KNOWN_EXPANSION = re.compile(
-    r'(?P<G>\$\(' + _SPACE + _TOPLEVEL + _SPACE + r'\)|`' + _SPACE + _TOPLEVEL + _SPACE + '`)'
-    r'|(?P<P>\$\(' + _SPACE + _CURRENT + _SPACE + r'\)|`' + _SPACE + _CURRENT + _SPACE + r'`|\$\{PWD\}|\$PWD(?!\w))'
-    r'|(?P<O>\$\{OLDPWD\}|\$OLDPWD(?!\w))|(?P<H>\$\{HOME\}|\$HOME(?!\w))|(?P<T>\$\{TMPDIR\}|\$TMPDIR(?!\w))')
-# $(cd public && pwd) — каталог public от текущего (как и $(cd public; pwd)).
-CD_THEN_PWD = re.compile(r'\$\(' + _SPACE + r'cd[ \t]{1,40}(?:--[ \t]{1,40})?([^\s;&|()$`\'"\\]{1,1000})' + _SPACE
-                         + r'(?:&&|;)' + _SPACE + _CURRENT + _SPACE + r'\)')
 # Путь длиннее или глубже не разрешаем через realpath: cd a;cd a;… иначе растёт квадратично.
 MAX_PATH = 4096
 MAX_DEPTH = 200
@@ -260,14 +242,6 @@ def shlex_tokens(line):
         return line.split()
 
 
-def mark_known_expansions(command):
-    """$(pwd), $PWD, $(git rev-parse --show-toplevel), $(cd dir && pwd), $HOME… -> метки, которые
-    раскроет resolve."""
-    command = CD_THEN_PWD.sub(lambda match: match.group(1) if match.group(1).startswith(('/', '~'))
-                              else MARK + 'P' + MARK + '/' + match.group(1), command.replace(MARK, ''))
-    return KNOWN_EXPANSION.sub(lambda match: MARK + match.lastgroup + MARK, command)
-
-
 def events(command):
     """Простые команды по порядку: ('cmd', слова, после | ли) и ('(' | ')', [], False)."""
     command = strip_heredocs(mark_known_expansions(command))
@@ -312,38 +286,6 @@ def split_redirects(words):
     return args, stdout, stdin
 
 
-def strip_wrappers(args):
-    """Настоящая команда без присваиваний, ключевых слов оболочки и обёрток (sudo, timeout…)."""
-    while args:
-        if ASSIGNMENT.match(args[0]):
-            args = args[1:]
-            continue
-        name = os.path.basename(args[0])
-        if name in SHELL_KEYWORDS:
-            args = args[1:]
-            continue
-        if name not in WRAPPERS:
-            break
-        _, _, index = parse_options(args, *VALUE_OPTIONS[name], stop_at_positional=True)
-        args = args[index + WRAPPERS[name]:]
-    return args
-
-
-def shell_script(args):
-    """Строка из bash -c '…' (и sh/zsh) или None."""
-    i, has_command = 1, False
-    while i < len(args) and args[i][:1] in ('-', '+') and args[i] not in ('-', '--'):
-        if not args[i].startswith('--'):
-            letters = args[i][1:]
-            has_command = has_command or 'c' in letters
-            if 'o' in letters or 'O' in letters:
-                i += 1  # -o pipefail
-        i += 1
-    if args[i:i + 1] == ['--']:
-        i += 1
-    return args[i] if has_command and i < len(args) else None
-
-
 def is_local_url(url):
     """Адрес своей машины. С userinfo (http://localhost:x@evil.example.net/) — не свой: хост там другой.
     С обратной косой чертой тоже: curl и wget, в отличие от браузера, не читают «\\» как «/», и для
@@ -371,11 +313,6 @@ def vendored_source(path, recursive):
             return False
         return has_ext(path, VENDORED_EXTENSIONS) or recursive or has_glob(path)
     return False
-
-
-def read_files(name, args):
-    """Файлы, которые читают cat/head/tail ('-' — stdin)."""
-    return parse_options(args, *VALUE_OPTIONS[name])[1]
 
 
 class Fetched:
@@ -492,7 +429,7 @@ class BashScan:
             return None
         if inherited[0] == 'download':
             return inherited  # скачанное остаётся скачанным до конца конвейера
-        if name == 'tee' or (name in PASS_THROUGH and set(read_files(name, args)) <= {'-'}):
+        if name == 'tee' or (name in PASS_THROUGH and set(command_options(name, args)[1]) <= {'-'}):
             return inherited
         return None
 
@@ -507,7 +444,7 @@ class BashScan:
         if is_unknown(cwd):
             return None
         if cwd not in self.git_roots:
-            self.git_roots[cwd] = next((d for d in ancestors(cwd) if os.path.exists(os.path.join(d, '.git'))), None)
+            self.git_roots[cwd] = git_toplevel(cwd)
         return self.git_roots[cwd]
 
     def expand(self, text, cwd):
@@ -718,7 +655,7 @@ class BashScan:
         return None
 
     def on_read(self, name, args, piped, stdin, *_):
-        files = [f for f in read_files(name, args) if f != '-']
+        files = [f for f in command_options(name, args)[1] if f != '-']
         if any(vendored_source(f, False) for f in files):
             return 'vendored', name, ()
         paths = [self.resolve(f) for f in files]
