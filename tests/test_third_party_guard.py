@@ -360,6 +360,7 @@ class ThirdPartyGuardTest(HookTestCase):
         self.assertEqual(2, stop.exception.code)
 
     def test_crafted_input_is_checked_within_hook_timeout(self):
+        # Порог 5 с при таймауте хука 10 с: запас на медленный CI. Тот же ввод в 1 МБ — меньше 5 с.
         size = 300_000
         for name, content in {
             "imports.js": "import a\n" * (size // 9),
@@ -368,17 +369,134 @@ class ThirdPartyGuardTest(HookTestCase):
             "tags.html": "<script <img <iframe " * (size // 21),
             "calls.js": "import(/* importScripts( url( " * (size // 30),
             "blank.css": "url(" + " " * size,
+            "at-imports.css": "@import url(//cdn.example.com/a.css);\n" * (size // 38),
+            "froms.js": "import a\n" + 'from "//x" ' * (size // 11),
         }.items():
             with self.subTest(file=name):
                 started = time.monotonic()
                 self.write(name, content)
-                self.assertLess(time.monotonic() - started, 3)
+                self.assertLess(time.monotonic() - started, 5)
         for command in ("sed -i " * (size // 7), "> " * (size // 2), "tee " * (size // 4),
-                        "python3 <<" + "a " * (size // 2)):
+                        "python3 <<" + "a " * (size // 2), "echo x > a.html;" * (size // 16),
+                        f"cat {CONFIG} | sort;" * (size // 44), "cd .claude;" + "cd a;" * (size // 5)):
             with self.subTest(command=command[:20]):
                 started = time.monotonic()
                 self.bash(command)
-                self.assertLess(time.monotonic() - started, 3)
+                self.assertLess(time.monotonic() - started, 5)
+
+    # Регрессии полного ревью PR #8, круг 3
+
+    def test_reading_exceptions_file_passes(self):
+        for command in (
+            f"cat {CONFIG} || true",
+            f"test -f {CONFIG} && cat {CONFIG}",
+            f"[ -f {CONFIG} ] && jq . {CONFIG}",
+            f"[[ -f {CONFIG} ]] || echo missing",
+            f"cat {CONFIG} | jq . | sort",
+            f"grep -rn allow {CONFIG} | sort | uniq -c",
+            f"cut -c1-80 {CONFIG} | tr a-z A-Z",
+            f"git grep -n allow_hosts -- {CONFIG}",
+            "git grep -n third-party-guard.json",
+            f"git ls-files {CONFIG}",
+            f"git check-ignore -v {CONFIG}",
+            "find . -name third-party-guard.json",
+            f"sed -n '1,5p' {CONFIG}",
+            f"sed -n '/allow_hosts/,/]/p' {CONFIG}",
+            f"sed 's/a/b/' {CONFIG}",
+            f"python3 -m json.tool {CONFIG}",
+            f"python3 -m json.tool --indent 2 {CONFIG}",
+            f"wc -l {CONFIG} > /dev/null",
+            "cd .claude && git status",
+            "cd .claude && ls -la && cat settings.json > /tmp/settings.json",
+            "cd .claude && cd .. && npm test",
+            "pushd .claude && popd && npm run build > build.log",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+    def test_commands_that_may_write_exceptions_file_are_denied(self):
+        for command in (
+            f"sort -o {CONFIG} {CONFIG}",
+            f"sort -uo {CONFIG} {CONFIG}",
+            f"sed -i 's/a/b/' {CONFIG}",
+            f"sed -ni 's/a/b/p' {CONFIG}",
+            f"sed -n 'w {CONFIG}' /tmp/x",
+            f"sed 's/a/b/w {CONFIG}' /tmp/x",
+            f"sed '1e touch {CONFIG}' /tmp/x",
+            f"sed -f /tmp/script.sed {CONFIG}",
+            f"uniq /tmp/x {CONFIG}",
+            f"python3 -m json.tool /tmp/x.json {CONFIG}",
+            f"find . -name x -exec cp /tmp/x {CONFIG} \\;",
+            f"find .claude -name third-party-guard.json -delete",
+            f"git -c core.pager='tee {CONFIG}' log",
+            f"git grep -Otee x -- {CONFIG}",
+            f"cat {CONFIG} > /tmp/copy.json",
+            f"cat /tmp/x.json | tee {CONFIG}",
+            "cd .claude && echo '{}' > settings.local.json",
+            "cd .claude && cp /tmp/x.json .",
+            "cd .claude && tar xf /tmp/x.tar",
+            "cd .claude && git checkout -- .",
+            "cd .claude/agents && sed -i s/a/b/ ../third*.json",
+        ):
+            with self.subTest(command=command):
+                decision = self.bash(command)
+                self.assertDenied(decision)
+                self.assertIn("Команда может изменить", self.reason(decision))
+                self.assertIn("исключения вносит человек", self.reason(decision))
+        decision = self.write(CONFIG, "{}")
+        self.assertIn("Действие меняет", self.reason(decision))
+
+    def test_option_values_are_not_operands(self):
+        for command in ("rsync -avz --exclude .claude ./ server:/var/www/", "rsync -a --exclude=.claude ./ build/",
+                        "rsync -a --filter='- .claude' ./ build/", "cp -S .claude.bak a.txt b.txt",
+                        "tar -czf /tmp/claude.tgz -C .claude .", "unzip -l backup.zip -d .claude"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+        for command in ("git -C sub checkout -- .claude/", "git -c core.x=y restore .claude",
+                        "git -C .claude checkout -- .", "cp -t .claude /tmp/x.json"):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+
+    def test_claude_dir_rewritten_without_file_name_is_denied(self):
+        for command in (
+            "tar xf backup.tar -C .claude",
+            "tar -x -f backup.tar --directory=.claude",
+            "unzip backup.zip -d .claude",
+            "echo '{}' > .claude/third-party-*.json",
+            "cat /tmp/x.json | tee .claude/t*.json",
+            "cd .claude/. && sed -i s/a/b/ third*.json",
+            "sed -i s/a/b/ .claude/third-party-guard.js?n",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+
+    def test_es_import_with_long_name_list_is_denied(self):
+        names = [f"componentNumber{i:02d}" for i in range(60)]
+        for content in ("import {\n" + ",\n".join(f"  {n}" for n in names) + "\n} from 'https://esm.sh/chart.js@4';\n",
+                        "import { " + ", ".join(names) + " } from \"https://esm.sh/chart.js@4\";\n",
+                        "export {\n" + ",\n".join(f"  {n}" for n in names) + "\n} from '//cdn.example.com/lib.mjs';\n"):
+            with self.subTest(content=content[:30]):
+                self.assertGreater(len(content), 1000)
+                decision = self.write("src/charts.js", content)
+                self.assertDenied(decision)
+                self.assertIn("ES-импорт", self.reason(decision))
+
+    def test_bash_targets_follow_ignored_paths(self):
+        self.put(CONFIG, json.dumps({"ignore_paths": ["legacy/**"]}))
+        line = '<script src="https://cdn.example.com/x.js"></script>'
+        for target in ("tests/fixture.html", "node_modules/x/a.html", "legacy/old.html", "public/app.min.js"):
+            with self.subTest(target=target):
+                self.assertIsNone(self.bash(f"echo '{line}' > {target}"))
+        self.assertDenied(self.bash(f"echo '{line}' | tee tests/fixture.html page.html"))
+
+    def test_every_stdout_redirect_is_a_write(self):
+        line = '<script src="https://cdn.example.com/x.js"></script>'
+        for redirect in ("&>", "&>>", "1>", "1>>", ">|"):
+            with self.subTest(redirect=redirect):
+                self.assertDenied(self.bash(f"echo '{line}' {redirect} page.html"))
+        for command in (f"echo '{line}' 2> errors.html", f"echo '{line}' >&2"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
 
     def test_hook_error_asks_human_instead_of_passing(self):
         with mock.patch.object(guard, "findings", side_effect=RuntimeError("boom")):

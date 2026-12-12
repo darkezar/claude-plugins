@@ -13,7 +13,7 @@ lock; в Yii2 — asset-packagist: npm-asset/*, bower-asset/*). Тогда ве�
   - Bash: cp/rsync/mv/install/cat/head/tail из node_modules/ или vendor/ в другое место
     репозитория (пакет или файл, а не каталог пакетов целиком), копию ассетов из временного
     каталога или ~/Downloads и копию в проект файла, скачанного или распакованного в этой же
-    команде (curl -o ~/x.js && cp ~/x.js public/, mv x.part x.js);
+    команде, или каталога с ним (curl -o ~/x.js && cp ~/x.js public/, mv x.part x.js);
   - Bash: *.min.*, текст которого агент вводит сам (echo, printf, cat/tee с heredoc);
   - Write/Edit/MultiEdit: минифицированный бандл (*.min.js, строки длиннее ~1000 символов
     кода) или файл с лицензионной шапкой чужой библиотеки вне node_modules/vendor.
@@ -44,7 +44,8 @@ SWITCHES = ('THIRD_PARTY_GUARD', 'PACKAGE_MANAGER_GUARD')
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from third_party_guard import (  # noqa: E402
-        config_list, edit_pairs, file_path_of, project_root, read_config, read_text, run_hook, text_of,
+        VALUE_OPTIONS, config_list, edit_pairs, file_path_of, last_value, option_values, parse_options,
+        project_root, read_config, read_text, run_hook, tar_extract, text_of, unzip_extract,
     )
 except Exception as error:  # noqa: BLE001 — без общего модуля проверить нечем; спросим человека в main()
     IMPORT_ERROR = error
@@ -91,55 +92,10 @@ ANY_SCHEME = r'^[a-z][\w+.-]*://'
 # Цель копирования на другой машине: scheme://…, host:путь, user@host:путь.
 REMOTE_TARGET = re.compile(ANY_SCHEME + r'|^(?:[^/\s@:]+@)?[^/\s:]+:', re.I)
 
-# Опции со значением: команда -> (буквы коротких, длинные через пробел). У каждой команды свои:
-# -f у rsync — фильтр, у cp — флаг. Обёртки дополнительно знают, сколько позиционных пропустить.
-_VALUE_OPTIONS = {
-    'curl': ('AbcCdDeEFHKmoPQrtTuUwxXyYz', '''
-        --output --output-dir --url --header --data --data-raw --data-binary --data-urlencode --data-ascii
-        --json --form --form-string --user --user-agent --referer --proxy --proxy-user --request --cookie
-        --cookie-jar --config --max-time --connect-timeout --range --upload-file --write-out --cert --key
-        --cacert --capath --retry --retry-delay --retry-max-time --resolve --connect-to --dump-header --trace
-        --trace-ascii --stderr --limit-rate --max-filesize --interface --continue-at --time-cond
-        --oauth2-bearer --variable'''),
-    'wget': ('OPoaitTwUBeQlARDXI', '''
-        --output-document --directory-prefix --output-file --append-output --input-file --tries --timeout
-        --wait --waitretry --user-agent --base --execute --quota --level --accept --reject --domains
-        --exclude-domains --exclude-directories --include-directories --header --user --password
-        --http-user --http-password --referer --post-data --post-file --body-data --body-file --method
-        --load-cookies --save-cookies --ca-certificate --certificate --private-key --limit-rate
-        --dns-timeout --connect-timeout --read-timeout'''),
-    'tar': ('fCTXbHKNVgFL', '''
-        --file --directory --files-from --exclude-from --exclude --transform --xform --strip-components
-        --use-compress-program --format --owner --group --mode --blocking-factor --newer --label
-        --listed-incremental --warning --to-command'''),
-    'unzip': ('dxP', ''),
-    'cp': ('tS', '--target-directory --suffix --no-preserve --sparse'),
-    'mv': ('tS', '--target-directory --suffix'),
-    'install': ('tSmog', '--target-directory --suffix --mode --owner --group --strip-program'),
-    'rsync': ('efTBM', '''
-        --rsh --filter --exclude --include --exclude-from --include-from --files-from --chmod --chown
-        --temp-dir --compare-dest --copy-dest --link-dest --partial-dir --backup-dir --suffix --rsync-path
-        --log-file --log-file-format --password-file --bwlimit --timeout --contimeout --max-size --min-size
-        --max-delete --block-size --usermap --groupmap --out-format --remote-option --port --address
-        --sockopts --modify-window --compress-level --compress-choice --checksum-choice --info --debug
-        --iconv --skip-compress --outbuf --stop-after --stop-at --protocol'''),
-    'npm': ('w', '--pack-destination --workspace --registry --tag'),
-    'cat': ('', ''), 'head': ('nc', '--lines --bytes'), 'tail': ('nc', '--lines --bytes'),
-    'command': ('', ''), 'builtin': ('', ''), 'nohup': ('', ''), 'exec': ('a', ''),
-    'time': ('fo', '--format --output'), 'env': ('uCS', '--unset --chdir --split-string'),
-    'nice': ('n', '--adjustment'),
-    'sudo': ('ugCDhprtUT', '''--user --group --close-from --chdir --host --prompt --role --type --other-user
-        --command-timeout'''),
-    'doas': ('uC', ''), 'timeout': ('sk', '--signal --kill-after'),
-    'xargs': ('adEILnPs', '--arg-file --delimiter --max-args --max-procs --max-chars --process-slot-var'),
-    'stdbuf': ('ioe', '--input --output --error'),
-}
-VALUE_OPTIONS = {name: (short, frozenset(long.split())) for name, (short, long) in _VALUE_OPTIONS.items()}
+# Опции со значением (VALUE_OPTIONS) и их разбор — в общем модуле third_party_guard.
 # Обёртки перед настоящей командой: сколько позиционных аргументов пропустить (timeout 60 …).
 WRAPPERS = {'command': 0, 'builtin': 0, 'nohup': 0, 'exec': 0, 'time': 0, 'env': 0, 'nice': 0, 'sudo': 0,
             'doas': 0, 'timeout': 1, 'xargs': 0, 'stdbuf': 0}
-TAR_EXTRACT = {'-x', '--extract', '--get'}
-UNZIP_LISTING = {'-l', '-t', '-v', '-Z', '-z'}
 RECURSIVE_FLAGS = {'-r', '-R', '-a', '--recursive', '--archive'}
 
 STRING = re.compile(r'''"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`''')
@@ -151,6 +107,24 @@ BLOCK_COMMENT = re.compile(r'/\*[\s\S]*?(?:\*/|$)')
 BANNER_MARK = re.compile(r'^/\*!|@license(?![\w-])|@preserve(?![\w-])', re.I)
 VERSION = re.compile(r'\bv?\d+\.\d+')
 COPYRIGHT = re.compile(r'\(c\)|©|copyright', re.I)
+
+# Подстановки, значение которых хук знает сам: каталог команды, прежний каталог, корень git,
+# домашний и временный каталог. Остальные переменные и $(…) не раскрываются: окружение хука —
+# не окружение команды. Известные подстановки заменяются метками MARK+буква+MARK до разбора.
+MARK = '\0'
+_SPACE = r'[ \t]{0,40}'
+KNOWN_EXPANSION = re.compile(
+    r'(?P<G>\$\(' + _SPACE + r'git[ \t]{1,40}rev-parse[ \t]{1,40}--show-toplevel(?:[ \t]{1,40}--)?' + _SPACE + r'\)'
+    r'|`' + _SPACE + r'git[ \t]{1,40}rev-parse[ \t]{1,40}--show-toplevel(?:[ \t]{1,40}--)?' + _SPACE + '`)'
+    r'|(?P<P>\$\(' + _SPACE + r'pwd(?:[ \t]{1,40}-[LP])?' + _SPACE + r'\)|`' + _SPACE + r'pwd(?:[ \t]{1,40}-[LP])?'
+    + _SPACE + r'`|\$\{PWD\}|\$PWD(?!\w))'
+    r'|(?P<O>\$\{OLDPWD\}|\$OLDPWD(?!\w))|(?P<H>\$\{HOME\}|\$HOME(?!\w))|(?P<T>\$\{TMPDIR\}|\$TMPDIR(?!\w))')
+# Путь длиннее или глубже не разрешаем через realpath: cd a;cd a;… иначе растёт квадратично.
+MAX_PATH = 4096
+MAX_DEPTH = 200
+# Маска сверяется со скачанным в своём каталоге; если его там больше, маска считается задевающей
+# скачанное: перебор не растёт квадратично на тысячах curl и cp с масками.
+GLOB_LIMIT = 64
 
 
 # ---------- пути ----------
@@ -171,39 +145,40 @@ def drop_zones():
     return temp_roots() | {downloads_dir()}
 
 
-def resolve(path, cwd):
-    """Абсолютный путь или None: неизвестная переменная, подстановка или относительный путь
-    при неизвестном текущем каталоге (cwd None — после cd "$X" или cd -)."""
-    if not path:
-        return None
-    path = os.path.expandvars(os.path.expanduser(path))
-    if '$' in path or '`' in path:
-        return None
-    if not os.path.isabs(path):
-        if cwd is None:
-            return None
-        path = os.path.join(cwd, path)
-    return os.path.realpath(path)
+def is_unknown(path):
+    """Псевдопуть неизвестного каталога: MARK + /…; не совпадает ни с одним настоящим путём."""
+    return bool(path) and path.startswith(MARK)
+
+
+def pseudo(path):
+    """Псевдопуть: «..» не выводит за его корень."""
+    return MARK + os.path.normpath('/' + path.lstrip('/'))
+
+
+def too_long(path):
+    return len(path) > MAX_PATH or path.count('/') > MAX_DEPTH
 
 
 def within(path, root):
     return path == root or path.startswith(root.rstrip('/') + '/')
 
 
-def in_project(path, root, session_root=None):
+def in_project(path, root, session_root=None, zones=None):
     """Путь внутри своего корня root. Временные каталоги и ~/Downloads — вне проекта, если
-    сама сессия (session_root, корень от рабочего каталога) не работает в них."""
-    if not path or not within(path, root):
+    сама сессия (session_root, корень от рабочего каталога) не работает в них. Псевдопуть
+    неизвестного каталога — вне проекта."""
+    if not path or is_unknown(path) or not within(path, root):
         return False
     session_root = session_root or root
     return all(within(session_root, zone) and within(path, session_root)
-               for zone in drop_zones() if within(path, zone))
+               for zone in (drop_zones() if zones is None else zones) if within(path, zone))
 
 
-def in_drop_zone(path, root, session_root=None):
+def in_drop_zone(path, root, session_root=None, zones=None):
     """Временный каталог или ~/Downloads вне проекта: туда кладут скачанное."""
-    return bool(path) and any(within(path, zone) for zone in drop_zones()) \
-        and not in_project(path, root, session_root)
+    zones = drop_zones() if zones is None else zones
+    return bool(path) and any(within(path, zone) for zone in zones) \
+        and not in_project(path, root, session_root, zones)
 
 
 def in_vendor_dir(path, root):
@@ -335,9 +310,14 @@ def strip_heredocs(command):
     return ''.join(parts)
 
 
+def mark_known_expansions(command):
+    """$(pwd), $PWD, $(git rev-parse --show-toplevel), $HOME… -> метки, которые раскроет resolve."""
+    return KNOWN_EXPANSION.sub(lambda match: MARK + match.lastgroup + MARK, command.replace(MARK, ''))
+
+
 def events(command):
     """Простые команды по порядку: ('cmd', слова, после | ли) и ('(' | ')', [], False)."""
-    command = strip_heredocs(command)
+    command = strip_heredocs(mark_known_expansions(command))
     for line in logical_lines(command):
         words, piped = [], False
         for token in tokens(line):
@@ -377,53 +357,6 @@ def split_redirects(words):
             continue
         i += 2
     return args, stdout, stdin
-
-
-def parse_options(args, short_value='', long_value=(), stop_at_positional=False):
-    """Опции [(имя, значение)], позиционные аргументы и индекс, где разбор остановился.
-
-    args[0] — имя команды. short_value — буквы коротких опций со значением (-oX, -o X,
-    -sSLo X), long_value — длинные опции со значением (--opt X, --opt=X).
-    """
-    options, positional, i = [], [], 1
-    while i < len(args):
-        arg = args[i]
-        if arg == '--':
-            i += 1
-            if not stop_at_positional:
-                positional += args[i:]
-                i = len(args)
-            break
-        if arg.startswith('--'):
-            name, eq, value = arg.partition('=')
-            if not eq and name in long_value:
-                value = args[i + 1] if i + 1 < len(args) else ''
-                i += 1
-            options.append((name, value if eq or name in long_value else None))
-        elif arg.startswith('-') and len(arg) > 1:
-            for k in range(1, len(arg)):
-                if arg[k] in short_value:
-                    value = arg[k + 1:]
-                    if not value and i + 1 < len(args):
-                        value = args[i + 1]
-                        i += 1
-                    options.append(('-' + arg[k], value))
-                    break
-                options.append(('-' + arg[k], None))
-        elif stop_at_positional:
-            break
-        else:
-            positional.append(arg)
-        i += 1
-    return options, positional, i
-
-
-def option_values(options, *names):
-    return [value for name, value in options if name in names and value is not None]
-
-
-def last_value(options, default, *names):
-    return (option_values(options, *names) or [default])[-1]
 
 
 def strip_wrappers(args):
@@ -497,27 +430,6 @@ def wget_outputs(args):
     return [os.path.join(prefix, url_basename(u)) for u in urls], False, urls
 
 
-def tar_extract(args):
-    """(архив или None для stdin, каталог) для распаковки tar; None, если это не распаковка."""
-    rest, options = list(args[1:]), []
-    short, long = VALUE_OPTIONS['tar']
-    if rest and re.fullmatch(r'[A-Za-z]+', rest[0]):  # старый стиль: tar xzf архив
-        for letter in rest.pop(0):
-            value = rest.pop(0) if letter in short and rest else None
-            options.append(('-' + letter, value))
-    options += parse_options([args[0]] + rest, short, long)[0]
-    if not TAR_EXTRACT & {name for name, _ in options}:
-        return None
-    return last_value(options, None, '-f', '--file'), last_value(options, '.', '-C', '--directory')
-
-
-def unzip_extract(args):
-    options, positional, _ = parse_options(args, *VALUE_OPTIONS['unzip'])
-    if UNZIP_LISTING & {name for name, _ in options} or not positional:
-        return None
-    return positional[0], last_value(options, '.', '-d')
-
-
 def copy_parts(name, args):
     """(источники, назначение, рекурсивно ли, назначение — каталог ли) для cp/rsync/mv/install."""
     options, positional, _ = parse_options(args, *VALUE_OPTIONS[name])
@@ -528,13 +440,13 @@ def copy_parts(name, args):
     return positional, target, recursive, target is not None
 
 
-def vendored_source(path, recursive, renaming=False):
+def vendored_source(path, recursive):
     """Источник из node_modules/vendor, копия которого — сторонний код в обход менеджера.
 
-    Каталог пакетов целиком (cp -r node_modules dist/, mv node_modules x) — бэкап или сборка
-    артефакта, а не копия пакета: не считаем. Пакет или файл внутри — считаем.
+    Каталог пакетов целиком (cp -r node_modules dist/, cp -r vendor/. build/, mv node_modules x) —
+    бэкап или сборка артефакта, а не копия пакета: не считаем. Пакет или файл внутри — считаем.
     """
-    parts = path.replace(os.sep, '/').split('/')
+    parts = os.path.normpath(path.replace(os.sep, '/')).split('/')
     for marker in ('node_modules', 'vendor'):
         if marker not in parts:
             continue
@@ -560,18 +472,25 @@ class BashScan:
     """Проход по простым командам Bash: текущий каталог, стек pushd, подоболочки и то,
     откуда идут данные в конвейере (скачаны, взяты из пакетов, введены агентом).
 
-    Корень и исключения ищутся от каждой цели записи, как для Write. Текущий каталог None —
-    неизвестен (cd "$X", cd -): относительные пути тогда не проверяются, абсолютные — да.
+    Корень и исключения ищутся от каждой цели записи, как для Write. Неизвестный каталог
+    (cd "$X", cd "$(mktemp -d)", cd - без известного прежнего) — псевдокаталог: относительные
+    пути разрешаются в него и отслеживаются как скачанные или распакованные, но в проект не
+    попадают. Относительная цель записи, первый компонент которой есть в каталоге сессии,
+    проверяется от каталога сессии: cd "$X" && curl -o public/js/x.js.
     """
 
     def __init__(self, cwd):
         self.base_cwd = cwd
         self.session_root = project_root(cwd, cwd)
+        self.zones = drop_zones()
         self.cwd, self.oldpwd = cwd, None
-        self.found = []
+        self.found, self.seen = [], set()
         self.dir_stack, self.subshells = [], []
         self.downloaded, self.extracted, self.packed_dirs = set(), set(), set()
-        self.configs = {}
+        self.fetched_dirs = set()  # каталоги, внутри которых лежит скачанный ассет или распакованное
+        self.by_dir = {}  # каталог -> скачанное и распакованное прямо в нём (для масок)
+        self.configs, self.roots, self.dirs, self.resolved, self.git_roots = {}, {}, {}, {}, {}
+        self.unknowns = 0
         self.stream = None  # (вид, команда-источник, пути) для следующей команды конвейера
 
     def run(self, command):
@@ -623,12 +542,98 @@ class BashScan:
             return inherited
         return None
 
+    # Пути
+
+    def unknown(self):
+        """Новый псевдокаталог: cd - без известного прежнего, слишком длинный путь."""
+        self.unknowns += 1
+        return f'{MARK}/{MARK}{self.unknowns}'
+
+    def git_root(self, cwd):
+        if is_unknown(cwd):
+            return None
+        if cwd not in self.git_roots:
+            directory, root = cwd, None
+            while True:
+                if os.path.exists(os.path.join(directory, '.git')):
+                    root = directory
+                    break
+                parent = os.path.dirname(directory)
+                if parent == directory:
+                    break
+                directory = parent
+            self.git_roots[cwd] = root
+        return self.git_roots[cwd]
+
+    def expand(self, text, cwd):
+        """Текст с раскрытыми метками известных подстановок; None, если значение неизвестно."""
+        if MARK not in text:
+            return text
+        values = {'P': lambda: cwd, 'O': lambda: self.oldpwd, 'H': lambda: os.path.expanduser('~'),
+                  'T': lambda: os.environ.get('TMPDIR') or tempfile.gettempdir(),
+                  'G': lambda: self.git_root(cwd)}
+        parts = text.split(MARK)
+        for index in range(1, len(parts), 2):
+            value = values[parts[index]]() if parts[index] in values else None
+            if value is None:
+                return None
+            parts[index] = value
+        return ''.join(parts)
+
+    def resolve(self, path, cwd=None):
+        """Абсолютный путь, псевдопуть неизвестного каталога или None для пустого пути."""
+        if not path:
+            return None
+        cwd = self.cwd if cwd is None else cwd
+        key = (path, cwd, self.oldpwd if MARK + 'O' in path else None)
+        if key not in self.resolved:
+            if len(self.resolved) > 50_000:
+                self.resolved.clear()
+            self.resolved[key] = self.resolve_uncached(path, cwd)
+        return self.resolved[key]
+
+    def resolve_uncached(self, text, cwd):
+        path = self.expand(text, cwd)
+        if path is None or '$' in path or '`' in path or MARK in path[1:]:
+            # Неизвестная переменная или подстановка: псевдопуть по тексту, тот же текст — тот же путь.
+            base = '' if text.startswith(('/', '~', '$', '`', MARK)) else cwd.lstrip(MARK)
+            return self.bounded(pseudo(base + '/' + text))
+        if is_unknown(path):
+            return self.bounded(pseudo(path[1:]))
+        path = os.path.expanduser(path)
+        if not os.path.isabs(path):
+            if is_unknown(cwd):
+                return self.bounded(pseudo(cwd[1:] + '/' + path))
+            path = os.path.join(cwd, path)
+        return self.unknown() if too_long(path) else os.path.realpath(path)
+
+    def bounded(self, path):
+        return self.unknown() if too_long(path) else path
+
+    def target(self, path):
+        """Путь цели записи. При неизвестном каталоге относительную цель, первый компонент которой
+        есть в каталоге сессии (public/js/x.js), проверяем от каталога сессии."""
+        absolute = self.resolve(path)
+        if is_unknown(absolute) and is_unknown(self.cwd) and not path.startswith(('/', '~')) \
+                and not any(char in path for char in '$`' + MARK):
+            first = os.path.normpath(path).split('/')[0]
+            if first not in ('.', '..') and os.path.lexists(os.path.join(self.base_cwd, first)):
+                return self.resolve(path, self.base_cwd)
+        return absolute
+
+    def is_dir(self, path):
+        if path not in self.dirs:
+            self.dirs[path] = bool(path) and not is_unknown(path) and os.path.isdir(path)
+        return self.dirs[path]
+
     # Корень и исключения цели
 
     def root_of(self, absolute):
         """Корень проекта для абсолютного пути: от самого каталога или от его родителя."""
-        start = absolute if os.path.isdir(absolute) else os.path.dirname(absolute)
-        return project_root(start, self.base_cwd)
+        if absolute not in self.roots:
+            start = absolute if self.is_dir(absolute) else os.path.dirname(absolute)
+            self.roots[absolute] = project_root(start, self.base_cwd)
+        return self.roots[absolute]
 
     def allow_paths(self, root):
         if root not in self.configs:
@@ -638,58 +643,96 @@ class BashScan:
     def check_write(self, name, target, stream):
         kind, source, paths = stream or (None, None, ())
         if kind in ('download', 'fetched'):
-            self.mark_downloaded(target)
+            self.mark(self.downloaded, target)
             if has_ext(target, ASSET_EXTENSIONS):
                 what = f'{name} скачивает файл в проект' if kind == 'download' and name == source \
                     else f'{source} | {name} пишет скачанное в проект' if kind == 'download' \
                     else f'{source} копирует в проект скачанное в этой же команде'
-                self.report_if_in_project(target, what)
+                self.report(self.target(target), what)
         elif kind == 'vendored':
-            self.report_if_in_project(target, f'{source} копирует из node_modules/vendor', skip_vendor=True)
+            self.report(self.target(target), f'{source} копирует из node_modules/vendor', skip_vendor=True)
         elif kind == 'drop':
-            absolute = resolve(target, self.cwd)
-            if absolute and any(in_drop_zone(p, self.root_of(absolute), self.session_root) for p in paths):
-                self.report_if_in_project(
-                    target, f'{source} копирует в проект файл из временного каталога или загрузок')
+            absolute = self.target(target)
+            if not is_unknown(absolute) and any(
+                    in_drop_zone(p, self.root_of(absolute), self.session_root, self.zones) for p in paths):
+                self.report(absolute, f'{source} копирует в проект файл из временного каталога или загрузок')
         elif kind == 'agent' and MINIFIED_NAME.search(target):
-            self.report_if_in_project(target, f'{name} пишет минифицированный файл')
+            self.report(self.target(target), f'{name} пишет минифицированный файл')
 
-    def report_if_in_project(self, path, what, skip_vendor=False):
-        absolute = resolve(path, self.cwd)
-        if not absolute:
+    def report(self, absolute, what, skip_vendor=False):
+        if not absolute or is_unknown(absolute):
             return
         root = self.root_of(absolute)
-        if not in_project(absolute, root, self.session_root) \
+        if not in_project(absolute, root, self.session_root, self.zones) \
                 or is_allowed(absolute, root, self.allow_paths(root)) \
                 or (skip_vendor and in_vendor_dir(absolute, root)):
             return
         entry = (what, os.path.relpath(absolute, root))
-        if entry not in self.found:
+        if entry not in self.seen:
+            self.seen.add(entry)
             self.found.append(entry)
 
     # Скачанное в этой команде
 
-    def mark_downloaded(self, path):
-        absolute = resolve(path, self.cwd)
-        if absolute:
-            self.downloaded.add(absolute)
+    def remember(self, collection, path):
+        """Запомнить скачанное или распакованное; для ассета и распакованного — и каталоги над ним."""
+        if not path:
+            return
+        collection.add(path)
+        self.by_dir.setdefault(os.path.dirname(path), set()).add(path)
+        if collection is self.downloaded and not has_ext(path, ASSET_EXTENSIONS):
+            return
+        directory = path if collection is self.extracted else os.path.dirname(path)
+        while directory and directory not in self.fetched_dirs:
+            self.fetched_dirs.add(directory)
+            parent = os.path.dirname(directory)
+            if parent == directory:
+                break
+            directory = parent
 
-    def fetched(self, absolute):
-        """Путь скачан в этой команде или лежит в каталоге, куда распаковали скачанный архив."""
+    def mark(self, collection, path):
+        """Запомнить путь из команды: и в текущем каталоге, и цель, проверяемую от каталога сессии."""
+        for absolute in {self.resolve(path), self.target(path)}:
+            self.remember(collection, absolute)
+
+    def under_extracted(self, absolute):
+        directory = absolute
+        while directory:
+            if directory in self.extracted:
+                return True
+            parent = os.path.dirname(directory)
+            if parent == directory:
+                break
+            directory = parent
+        return False
+
+    def fetched(self, absolute, bulk=False):
+        """Путь скачан в этой команде или лежит в каталоге, куда распаковали скачанный архив.
+        Для копии каталога (bulk) — и каталог, внутри которого лежит скачанный ассет."""
         if not absolute:
             return False
-        if absolute in self.downloaded or any(within(absolute, d) for d in self.extracted):
+        if absolute in self.downloaded or (self.extracted and self.under_extracted(absolute)):
             return True
-        return has_glob(absolute) and any(fnmatch.fnmatch(d, absolute) for d in self.downloaded)
+        if bulk and absolute in self.fetched_dirs:
+            return True
+        if not has_glob(absolute):
+            return False
+        directory = os.path.dirname(absolute)
+        if has_glob(directory):
+            if len(self.downloaded) + len(self.extracted) > GLOB_LIMIT:
+                return True
+            candidates = self.downloaded | self.extracted
+        else:
+            candidates = self.by_dir.get(directory, ())
+        return len(candidates) > GLOB_LIMIT or any(fnmatch.fnmatch(d, absolute) for d in candidates)
 
     def downloaded_archive(self, archive, inherited, root):
         if archive in (None, '-'):
             return bool(inherited) and inherited[0] in ('download', 'fetched')
-        absolute = resolve(archive, self.cwd)
-        return bool(absolute) and (
-            self.fetched(absolute)
-            or (absolute.endswith('.tgz') and os.path.dirname(absolute) in self.packed_dirs)
-            or in_drop_zone(absolute, root, self.session_root))
+        absolute = self.resolve(archive)
+        return self.fetched(absolute) \
+            or (absolute.endswith('.tgz') and os.path.dirname(absolute) in self.packed_dirs) \
+            or in_drop_zone(absolute, root, self.session_root, self.zones)
 
     # Обработчики: (self, имя, аргументы, после | ли, stdin, поток на входе) -> поток на выходе.
 
@@ -699,15 +742,15 @@ class BashScan:
     def on_cd(self, name, args, *_):
         positional = [a for a in args[1:] if a == '-' or not a.startswith('-')]
         if positional[:1] == ['-']:
-            self.change_dir(self.oldpwd)  # прежний каталог не отслежен — текущий неизвестен
+            self.change_dir(self.oldpwd or self.unknown())
         else:
-            self.change_dir(resolve(positional[0] if positional else '~', self.cwd))
+            self.change_dir(self.resolve(positional[0] if positional else '~') or self.cwd)  # cd '' — на месте
 
     def on_pushd(self, name, args, *_):
         positional = [a for a in args[1:] if not a.startswith(('-', '+'))]
         if positional:
             self.dir_stack.append(self.cwd)
-            self.change_dir(resolve(positional[0], self.cwd))
+            self.change_dir(self.resolve(positional[0]) or self.cwd)
 
     def on_popd(self, *_):
         if self.dir_stack:
@@ -718,9 +761,9 @@ class BashScan:
         if all(is_local_url(u) for u in urls):
             return None
         for path in files:
-            self.mark_downloaded(path)
+            self.mark(self.downloaded, path)
             if has_ext(path, ASSET_EXTENSIONS):
-                self.report_if_in_project(path, f'{name} скачивает файл в проект')
+                self.report(self.target(path), f'{name} скачивает файл в проект')
         return ('download', name, ()) if to_stdout else None
 
     def on_npm(self, name, args, *_):
@@ -730,56 +773,57 @@ class BashScan:
         if '--dry-run' in {o for o, _ in options}:
             return None
         if any(not p.startswith(('.', '/', '~')) for p in positional):  # пакет, а не свой каталог
-            destination = resolve(last_value(options, '.', '--pack-destination'), self.cwd)
-            if destination:
-                self.packed_dirs.add(destination)
+            self.packed_dirs.add(self.resolve(last_value(options, '.', '--pack-destination')))
         return None
 
     def on_extract(self, name, args, piped, stdin, inherited):
         parts = unzip_extract(args) if name == 'unzip' else tar_extract(args)
-        destination = resolve(parts[1], self.cwd) if parts else None
-        if destination and self.downloaded_archive(parts[0], inherited, self.root_of(destination)):
-            self.extracted.add(destination)
-            self.report_if_in_project(destination, f'{name} распаковывает скачанный архив в проект')
+        if not parts:
+            return None
+        destination = self.target(parts[1])
+        root = self.session_root if is_unknown(destination) else self.root_of(destination)
+        if self.downloaded_archive(parts[0], inherited, root):
+            self.mark(self.extracted, parts[1])
+            self.report(destination, f'{name} распаковывает скачанный архив в проект')
         return None
 
     def on_copy(self, name, args, *_):
         sources, target, recursive, into_dir = copy_parts(name, args)
         if not target or REMOTE_TARGET.match(target):
             return None
-        destination = resolve(target, self.cwd)
-        if not destination:
-            return None
-        into_dir = into_dir or target.endswith('/') or os.path.isdir(destination)
-        root = self.root_of(destination)
+        destination = self.target(target)
+        known = not is_unknown(destination)
+        into_dir = into_dir or target.endswith('/') or self.is_dir(destination)
+        root = self.root_of(destination) if known else None
         for source in sources:
-            absolute = resolve(source, self.cwd)
+            absolute = self.resolve(source)
             # mv переносит каталог целиком; каталога из только что распакованного архива ещё нет
             # на диске — имя без расширения считаем каталогом.
-            deep = recursive or (name == 'mv' and bool(absolute) and (
-                os.path.isdir(absolute)
-                or (any(within(absolute, d) for d in self.extracted) and '.' not in os.path.basename(absolute))))
+            deep = recursive or (name == 'mv' and (
+                self.is_dir(absolute)
+                or (self.under_extracted(absolute) and '.' not in os.path.basename(absolute))))
             final = os.path.join(destination, os.path.basename(source.rstrip('/'))) if into_dir else destination
             bulk = deep or has_glob(source)
-            if vendored_source(source, deep, renaming=name == 'mv'):
-                self.report_if_in_project(target, f'{name} копирует из node_modules/vendor', skip_vendor=True)
-            elif self.fetched(absolute):
-                self.downloaded.add(final)
+            if vendored_source(source, deep):
+                self.report(destination, f'{name} копирует из node_modules/vendor', skip_vendor=True)
+            elif self.fetched(absolute, bulk):
+                self.remember(self.extracted if deep else self.downloaded, final)
                 if bulk or has_ext(source, ASSET_EXTENSIONS) or has_ext(final, ASSET_EXTENSIONS):
-                    self.report_if_in_project(target, f'{name} копирует в проект скачанное в этой же команде')
-            elif in_drop_zone(absolute, root, self.session_root) and (bulk or has_ext(source, ASSET_EXTENSIONS)):
-                self.report_if_in_project(
-                    target, f'{name} копирует в проект файл из временного каталога или загрузок')
+                    self.report(destination, f'{name} копирует в проект скачанное в этой же команде')
+            elif known and in_drop_zone(absolute, root, self.session_root, self.zones) \
+                    and (bulk or has_ext(source, ASSET_EXTENSIONS)):
+                self.report(destination, f'{name} копирует в проект файл из временного каталога или загрузок')
         return None
 
     def on_read(self, name, args, piped, stdin, *_):
         files = [f for f in read_files(name, args) if f != '-']
         if any(vendored_source(f, False) for f in files):
             return 'vendored', name, ()
-        paths = [resolve(f, self.cwd) for f in files]
+        paths = [self.resolve(f) for f in files]
         if any(self.fetched(p) for p in paths):
             return 'fetched', name, ()
-        drops = [p for f, p in zip(files, paths) if p and (has_ext(f, ASSET_EXTENSIONS) or has_glob(f))]
+        drops = [p for f, p in zip(files, paths)
+                 if not is_unknown(p) and (has_ext(f, ASSET_EXTENSIONS) or has_glob(f))]
         if drops:
             return 'drop', name, drops  # временный ли это каталог, решает корень цели записи
         if name == 'cat' and not files and not piped and stdin != 'file':

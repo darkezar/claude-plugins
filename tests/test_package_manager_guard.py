@@ -605,16 +605,91 @@ class PackageManagerGuardTest(HookTestCase):
         self.assertAsks(self.run_command(command, None, raw=b"\xff\xfe not json"))
 
     def test_crafted_heredocs_and_lines_are_checked_within_hook_timeout(self):
+        # Порог 5 с при таймауте хука 10 с: запас на медленный CI. Тот же ввод в 1 МБ — меньше 5 с.
         size = 300_000
-        for command in ("cat <<A\n" * (size // 8), "".join(f"cat <<a{i}\n" for i in range(size // 12)),
-                        "cat > x.js <<'EOF'\n" + "x\n" * (size // 2) + "EOF\n"):
+        half = size // 2
+        for command in ("cat <<A\n" * (size // 8), "cat <<A" * (size // 7),
+                        "".join(f"cat <<a{i}\n" for i in range(size // 12)),
+                        "cat > x.js <<'EOF'\n" + "x\n" * (size // 2) + "EOF\n", "cp a b;" * (size // 7),
+                        "cd a;" * (size // 5), 'cd "$X";' + "cd a;" * (size // 5),
+                        "".join(f"curl -o ~/dl/a{i}.js https://x.io/a;" for i in range(half // 40))
+                        + "cp ~/dl/*.css x/;" * (half // 18)):
             with self.subTest(command=command[:20]):
                 started = time.monotonic()
                 self.bash(command)
-                self.assertLess(time.monotonic() - started, 3)
+                self.assertLess(time.monotonic() - started, 5)
         started = time.monotonic()
         self.write("public/css/site.css", "a{b:url(" * (size // 8))
-        self.assertLess(time.monotonic() - started, 3)
+        self.assertLess(time.monotonic() - started, 5)
+
+    # Регрессии полного ревью PR #8, круг 3
+
+    def test_known_directory_expansions_keep_directory_known(self):
+        Path(self.cwd, ".git").mkdir()
+        Path(self.cwd, "src").mkdir()
+        # $PWD окружения хука — не каталог команды: раскрываем сами, от отслеживаемого каталога.
+        env = {"PWD": self.outside.name}
+        for command in (
+            f"cd $(git rev-parse --show-toplevel) && curl -o public/js/a.js {JQUERY}",
+            f'cd "$(git rev-parse --show-toplevel)" && curl -o public/js/a.js {JQUERY}',
+            f"cd `git rev-parse --show-toplevel` && curl -o public/js/a.js {JQUERY}",
+            f'cd -- "$(git rev-parse --show-toplevel)/public/js" && curl -LO {JQUERY}',
+            f'cd "$(pwd)" && curl -o public/js/a.js {JQUERY}',
+            f"cd $PWD && curl -o public/js/a.js {JQUERY}",
+            f"cd ${{PWD}}/public/js && curl -LO {JQUERY}",
+            f"curl -o $PWD/public/js/a.js {JQUERY}",
+            f"cd {self.outside.name} && cd $OLDPWD && curl -o public/js/a.js {JQUERY}",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command, env=env))
+        self.assertDenied(self.bash(f'cd "$(git rev-parse --show-toplevel)" && curl -o public/js/a.js {JQUERY}',
+                                    cwd=os.path.join(self.cwd, "src"), env=env))
+        self.assertIsNone(self.bash(f'cd "$HOME" && curl -o public/js/a.js {JQUERY}', env={"HOME": self.outside.name}))
+
+    def test_unknown_directory_still_tracks_downloads(self):
+        Path(self.cwd, "public").mkdir()
+        project = self.cwd
+        for command in (
+            f'cd "$(mktemp -d)" && curl -LO {JQUERY} && cp jquery-3.7.1.min.js {project}/public/js/',
+            f'cd "$(mktemp -d)" && curl -LO https://example.com/lib.tgz && tar xzf lib.tgz -C {project}/public/lib',
+            f'cd "$(mktemp -d)" && curl -LO https://example.com/lib.zip && unzip lib.zip '
+            f'&& cp dist/lib.js {project}/public/js/',
+            f'cd "$(mktemp -d)" && npm pack jquery && tar -xzf jquery-3.7.1.tgz -C {project}/public/js',
+            f'cd "$D" && curl -o x.tgz https://example.com/x.tgz && cd {project} && tar xzf "$D/x.tgz" -C public/lib',
+            # Цель от неизвестного каталога, первый компонент которой есть в каталоге сессии.
+            f'cd "$PMG_TEST_DIR" && curl -o public/js/a.js {JQUERY}',
+            f"cd - && wget -O public/js/a.js {JQUERY}",
+        ):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command, env={"PMG_TEST_DIR": self.outside.name}))
+        for command in (f'cd "$(mktemp -d)" && curl -o jq.js {JQUERY}',
+                        f'cd "$(mktemp -d)" && curl -LO {JQUERY} && cp jquery-3.7.1.min.js ../backup/'):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+    def test_copying_directory_with_downloaded_asset_is_denied(self):
+        with self.no_temp():
+            for command in (
+                f"wget -P ~/dl {JQUERY} && rsync -a ~/dl/ public/js/",
+                f"wget -P ~/dl {JQUERY} && cp -r ~/dl public/",
+                f"curl -o ~/dl/a.js {JQUERY} && cp -r ~/dl/ ~/stage && cp ~/stage/a.js public/js/",
+            ):
+                with self.subTest(command=command):
+                    self.assertDenied(self.bash(command, env={"HOME": self.outside.name}))
+            for command in ("rsync -a ~/dl/ public/js/",
+                            "curl -o ~/dl/notes.txt https://example.com/notes.txt && cp -r ~/dl docs/"):
+                with self.subTest(command=command):
+                    self.assertIsNone(self.bash(command, env={"HOME": self.outside.name}))
+
+    def test_package_directory_with_trailing_dot_is_the_whole_directory(self):
+        self.put("composer.json", "{}")
+        for command in ("cp -r vendor/. build/", "cp -a node_modules/. bak/",
+                        "rsync -a node_modules/./ build/node_modules/"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+        for command in ("cp -r node_modules/./jquery public/", "cp node_modules/@types/x/index.d.ts src/types/"):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
 
     # Регистрация и запуск настоящей командой
 
