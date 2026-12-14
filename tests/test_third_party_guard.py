@@ -845,7 +845,7 @@ class RobustnessTest(GuardCase):
         self.assertIn("ModuleNotFoundError", self.reason(decision))
 
     def test_hook_is_registered_for_writing_tools(self):
-        self.assertIn('python3 "${CLAUDE_PLUGIN_ROOT}/hooks/third_party_guard.py"', hook_commands())
+        self.assertIn('python3 -E -s "${CLAUDE_PLUGIN_ROOT}/hooks/third_party_guard.py"', hook_commands())
 
     def test_pathological_input_from_review_fits_timeout(self):
         self.put("big.html", "<script <img " * 8000)

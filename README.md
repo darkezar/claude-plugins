@@ -464,11 +464,22 @@ $context-kit:context-refresh backend/AGENTS.md
   — с `--no-pager --no-optional-locks --literal-pathspecs -c core.hooksPath=/dev/null -c
   core.fsmonitor=false -c core.useBuiltinFSMonitor=false -c protocol.allow=never`, без оболочки,
   stdin из `/dev/null`, без `GIT_*` и `PAGER` в окружении (`GIT_NO_LAZY_FETCH=1`,
-  `GIT_TERMINAL_PROMPT=0`), git — из абсолютных каталогов `PATH` (не `.`, не пустой элемент: проект
-  не подсовывает свой `git`; на Windows — только `git.exe`). Ревизия из команды агента, которая
-  начинается с `-` или содержит пробелы и управляющие знаки (`git restore --source=--output=файл .`),
-  в git не уходит вовсе — сразу `ask`; путь всегда после `--`. Совпадение байтов хук проверяет
-  хешем объекта сам; git не ответил — `ask`.
+  `GIT_TERMINAL_PROMPT=0` и пустой `GIT_ALLOW_PROTOCOL` — ни одного протокола, даже с
+  `protocol.<имя>.allow=always` в `.git/config` и на git старше 2.39.4 без `GIT_NO_LAZY_FETCH`:
+  частичный клон не догружает объект и не запускает команду `ext::`), git — из абсолютных
+  каталогов `PATH` (не `.`, не пустой элемент: проект не подсовывает свой `git`; на Windows —
+  только `git.exe`). Ревизия из команды агента, которая начинается с `-` или содержит пробелы и
+  управляющие знаки (`git restore --source=--output=файл .`), в git не уходит вовсе — сразу `ask`;
+  путь всегда после `--`. Совпадение байтов хук проверяет
+  хешем объекта сам; git не ответил — `ask`. `{` в разборе git — часть ревизии, а не маска
+  (`git checkout @{-1} .`, `checkout -f HEAD@{1}`, `checkout off^{commit} .`); первый аргумент
+  `checkout`, которого нет на диске, сначала пробуется как ревизия. Явный путь к настройкам (`git
+  restore .claude/settings.json`, `git checkout HEAD -- .claude/settings.json`) сверяется так же: та
+  же версия по смыслу проходит, другая — `ask`. Причина `ask` у git своя на каждый случай: «удалит
+  неотслеживаемый файл» или «откатит к версии, где review-kit выключен или файл отличается». Чтобы
+  `git clean -fd` и `git stash -u` не спрашивали из-за локальных настроек, добавьте
+  `.claude/settings.local.json` в `.gitignore` (`git clean -x`/`-X` и `stash --all` игнорируемые всё
+  равно удаляют — для них `ask` остаётся).
   Не ловится подмена без `.claude` в тексте команды и без видимых имён: `git apply`/`patch`,
   `git stash pop`, архив с `.claude/` внутри, имя из переменных (`D=.cla; … "${D}ude/…"`).
 - Выключить хуки агент тоже не может. В настройки Claude Code (`settings*.json` в `.claude/`
@@ -493,8 +504,10 @@ $context-kit:context-refresh backend/AGENTS.md
   же команда записала в файл раньше: `echo … > settings.json && sed -i …`, и на копии, которую
   потом кладут обратно: `cat settings.json > /tmp/s && sed -i … /tmp/s && cp /tmp/s
   settings.json`). Если содержимое не видно — результат `jq` или `git show`, файл из подстановки,
-  скачанный, нечитаемый источник, `git checkout` настроек, путь в коде `python3 - <<EOF` — в том
-  числе собранный из частей (код пишет в файл и упоминает `settings` вместе с `.claude` или
+  скачанный, нечитаемый источник, `git checkout` настроек к другой по смыслу версии, путь в коде
+  `python3 - <<EOF` — в том числе собранный из частей (код пишет в файл — в том числе
+  `os.truncate`/`truncateSync`, `os.open`, `os.link`/`symlink`, `os.system`/`subprocess`/`spawn` —
+  и упоминает `settings` вместе с `.claude` или
   `CLAUDE_CONFIG_DIR`, либо идёт внутри `.claude`: `os.path.join(home, '.claude', 'settings.json')`,
   `Path.home() / '.claude' / …`, `cd ~/.claude && python3 -c "open('settings.json', 'w')…"`), — хук
   спрашивает человека; если в тексте команды, которая его делает, видно выключение
@@ -503,8 +516,9 @@ $context-kit:context-refresh backend/AGENTS.md
   плагинов, другие плагины, `disableAllHooks: false`, удаление ключей и файла, где review-kit не
   включён, проходят; слова `review-kit`, `settings`, `false` в тексте коммита, PR или `grep`
   ничего не значат. Если значение непонятно (`"disableAllHooks": 1`), хук спрашивает человека.
-  Запись, которая добавляет или меняет в `env` настроек `PATH`, `PYTHONPATH`, `PYTHONHOME`,
-  `PYTHONSAFEPATH` или `PYTHONSTARTUP` (с ними `python3` хуков может не запуститься), `HOME` или
+  Запись, которая добавляет или меняет в `env` настроек `PATH`, любую `PYTHON*` (`PYTHONPATH`,
+  `PYTHONUSERBASE`…), `LD_*`/`DYLD_*` (`LD_PRELOAD`) (с ними `python3` хуков может не запуститься
+  или исполнить чужой код), `HOME` или
   `CLAUDE_CONFIG_DIR` (другой `~/.claude`), `GIT_DIR`, `GIT_WORK_TREE`, `GIT_CONFIG*`,
   `GIT_EXEC_PATH` (git команды агента смотрит в другой репозиторий или с другими настройками), —
   `ask`. Замена `perl -pi`, которая по модели ничего не меняет, а в тексте замены `false`, `0`,
@@ -521,10 +535,12 @@ $context-kit:context-refresh backend/AGENTS.md
   скрипта из каталога плагинов и команды с операндами вне охраняемого проходят. Код `python3 -c`
   и `python3 - <<EOF`, где строки с `.claude`, `settings` или `CLAUDE_CONFIG_DIR` стоят только в
   пути `open(…)` на чтение или `Path(…).read_text()`/`read_bytes()`, настройки не пишет: запись в
-  другой файл проходит; путь в переменной (`p = '…'; open(p, 'w')`), `mode` не строкой, `exec` —
-  по-прежнему `ask`. Свой скрипт с операндом-настройками (`python3 tool.py .claude/settings.json`,
-  `node x.js --config ~/.claude/settings.json`) хук спрашивает каждый раз: что скрипт делает с
-  файлом, не видно. Если скрипт только читает, передайте файл через stdin (`python3 tool.py <
+  другой файл проходит; путь в переменной (`p = '…'; open(p, 'w')`), `mode` не строкой и любой код,
+  где есть `exec`, `eval`, `compile`, `os.system`, `os.popen`, `subprocess` или `__import__` (даже
+  если путь к настройкам собран вне строки), — по-прежнему `ask`. Свой скрипт с
+  операндом-настройками (`python3 tool.py .claude/settings.json`, `node x.js --config
+  ~/.claude/settings.json`) хук спрашивает каждый раз: что скрипт делает с файлом, не видно. Если
+  скрипт только читает, передайте файл через stdin (`python3 tool.py <
   .claude/settings.json`) или копию (`cp .claude/settings.json /tmp/s.json && python3 tool.py
   /tmp/s.json`) — так вопроса нет.
 - Выключить или удалить сам плагин тоже нельзя: `claude plugin disable|uninstall|remove` с
@@ -594,10 +610,14 @@ $context-kit:context-refresh backend/AGENTS.md
   - файл настроек, который Claude Code отвергает по своей схеме (неизвестный тип значения, ошибка
     в другом ключе): Claude Code пропускает такой файл целиком, и `true` у review-kit в нём уже
     не действует — хук проверяет JSON и ключ review-kit, а не всю схему;
-  - `env` в настройках, которое ломает запуск самого хука: `PATH`, `PYTHONPATH`, `PYTHONHOME`,
-    `PYTHONSAFEPATH`, `PYTHONSTARTUP` (запись их через Write, Edit и Bash — `ask`, но правка
-    настроек вне Claude Code или уже записанное значение не проверяются; Python падает до
-    проверки с кодом 1, и Claude Code действие пропускает);
+  - `env` в настройках, которое ломает запуск самого хука: `PATH`, `LD_PRELOAD` и другие
+    `LD_*`/`DYLD_*` (запись их через Write, Edit и Bash — `ask`, но правка настроек вне Claude Code
+    или уже
+    записанное значение не проверяются; Python падает до проверки с кодом 1, и Claude Code
+    действие пропускает). `PYTHON*` и пользовательский `site-packages` (`usercustomize.py`) хук не
+    задевают: `hooks.json` запускает его как `python3 -E -s "${CLAUDE_PLUGIN_ROOT}/hooks/…"`;
+  - `git` хука ищется в абсолютных каталогах `PATH`: подложенный `git` в таком каталоге внутри
+    проекта (`$PWD/.venv/bin` в `PATH` активированного окружения) хук запустит;
   - инструменты MCP, которые пишут файлы: хук стоит только на `Write|Edit|MultiEdit|Bash`;
   - managed-настройки (`/etc/claude-code/managed-settings.json` и подобные) и
     `extraKnownMarketplaces`: маркетплейс, подключённый путём (`directory`) или из настроек,

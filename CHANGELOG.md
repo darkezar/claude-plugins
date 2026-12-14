@@ -71,6 +71,37 @@
 
 ## review-kit
 
+### 0.10.6
+Итоги ревью №8 PR #8: хуки `third_party_guard.py` и `package_manager_guard.py`. Только точечные
+правки, без новых механизмов.
+- git хука получает пустой `GIT_ALLOW_PROTOCOL` — ни одного протокола даже при
+  `protocol.<имя>.allow=always` в `.git/config`. Раньше на git без `GIT_NO_LAZY_FETCH` (старше
+  2.39.4/2.45.1 без патчей) `git cat-file` в частичном клоне догружал объект через `ext::` и
+  исполнял команду из конфига до вопроса человеку.
+- `{` в разборе git — часть ревизии, а не маска пути: `git checkout @{-1} .`, `checkout -f @{-1}`,
+  `checkout -f HEAD@{1}`, `checkout -f off^{commit}`, `checkout off^{commit} .` к ветке, где
+  review-kit выключен, раньше проходили — теперь `ask`. Первый аргумент `checkout`, которого нет на
+  диске, сначала пробуется как ревизия.
+- `hooks.json` запускает хуки как `python3 -E -s "…"`: `PYTHON*` и `usercustomize.py` из
+  `PYTHONUSERBASE` их не задевают. В `env` настроек `ask` теперь и на любую `PYTHON*`, `LD_*`
+  (`LD_PRELOAD`), `DYLD_*`.
+- Подсказки записи в коде интерпретатора: `truncate`/`truncateSync`, `os.open`/`O_TRUNC`,
+  `link(`/`symlink`/`hardlink_to`, `system`, `popen`, `subprocess`, `spawn`.
+- `git restore .claude/settings.json`, `git checkout HEAD -- .claude/settings.json`: та же версия по
+  смыслу проходит (прежнее сравнение `git reset --hard`), другая — `ask`, как раньше.
+- Код `python3`, который читает настройки, «только чтением» не считается, если в нём есть `exec`,
+  `eval`, `compile`, `os.system`, `os.popen`, `subprocess` или `__import__` — `ask`. В 0.10.5
+  «`exec` — `ask`» было верно лишь для пути к настройкам внутри строки `exec`.
+- У git две причины `ask`: «удалит неотслеживаемый файл» (с советом добавить
+  `.claude/settings.local.json` в `.gitignore`) и «откатит к другой версии».
+- README: `GIT_ALLOW_PROTOCOL`, ревизии с `{`, явный путь к настройкам, `.gitignore` для
+  `settings.local.json`; в «Граница защиты» — подложенный `git` в абсолютном каталоге `PATH` внутри
+  проекта (`.venv/bin`), `python3 -E -s`.
+- Тесты: круг 8 в `tests/test_review_corpus.py` (43 пробы),
+  `tests/test_guard_review8_regressions.py` (частичный клон с `ext::` и обёрткой git без
+  `GIT_NO_LAZY_FETCH`, `usercustomize.py`/`sitecustomize.py` через настоящую команду из
+  `hooks.json`, причины git, разбор ревизий с `{`, подсказки записи).
+
 ### 0.10.5
 Итоги ревью №7 PR #8: хуки `third_party_guard.py` и `package_manager_guard.py`.
 - Критично: проверка `git reset --hard`/`checkout`/`restore`/`stash`/`clean` больше не отдаёт git

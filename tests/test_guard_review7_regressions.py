@@ -247,7 +247,8 @@ class RunGitTest(GitRepoCase):
         self.assertEqual(subprocess.DEVNULL, seen["stdin"])
         self.assertFalse(seen.get("shell"))
         self.assertFalse([k for k in seen["env"] if k.upper().startswith("GIT_") and k not in
-                          ("GIT_NO_LAZY_FETCH", "GIT_TERMINAL_PROMPT")])
+                          ("GIT_NO_LAZY_FETCH", "GIT_TERMINAL_PROMPT", "GIT_ALLOW_PROTOCOL")])
+        self.assertEqual("", seen["env"]["GIT_ALLOW_PROTOCOL"])
         self.assertNotIn("PAGER", seen["env"])
 
     def test_run_git_without_answer(self):

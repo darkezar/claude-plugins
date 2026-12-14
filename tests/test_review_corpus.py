@@ -1,4 +1,4 @@
-"""Корпус проб из отчётов полного ревью PR #8, круги 1–7: исправленные находки не возвращаются.
+"""Корпус проб из отчётов полного ревью PR #8, круги 1–8: исправленные находки не возвращаются.
 
 Каждая проба — (круг, хук, инструмент, вход, ожидаемое решение, описание) и, если нужно,
 подготовка проекта. Хук — third_party_guard, package_manager_guard или «оба»: названный хук
@@ -877,7 +877,68 @@ bash(7, TPG, "deny", "п. 15: find, который точно доходит д�
      "find . -type f -delete", "find .claude -name '*.json' -exec rm {} +", files=PROJECT_RK)
 
 
-EXPECTED_SIZE = {1: 66, 2: 39, 3: 73, 4: 101, 5: 135, 6: 145, 7: 105}
+# ---------- круг 8 (5e6e6f3) ----------
+
+OFF_BRANCH = {"off": {".claude/settings.json": RK_OFF}}
+
+bash(8, TPG, "ask", "п. 2: ревизия с «{» — не маска пути: откат к ветке, где review-kit выключен",
+     "git checkout @{-1} .", "git checkout -f @{-1}", "git checkout -f HEAD@{1}", "git checkout -f off^{commit}",
+     "git checkout off^{commit} .", "git checkout off^{commit} -- .", "git switch -f @{-1}",
+     git=True, files={".claude/settings.json": RK_ON}, branches=OFF_BRANCH)
+bash(8, TPG, "allow", "п. 2: маска пути и ревизия с «{», где review-kit тоже включён",
+     "git checkout 'src/*.js'", "git checkout -- 'src/*'", "git checkout -f HEAD@{0}", "git checkout main^{commit} .",
+     git=True, files={".claude/settings.json": RK_ON}, branches=OFF_BRANCH, dirty={".claude/settings.json": RK_SONNET})
+
+for name in ("PYTHONUSERBASE", "PYTHONWARNINGS", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES"):
+    write(8, TPG, "ask", f"п. 3: env.{name} в настройках", "{out}/.claude/settings.json",
+          '{"env": {"' + name + '": "/tmp/x"}, "enabledPlugins": {"review-kit@darkezar": true}}', outside=USER_RK)
+
+bash(8, TPG, "ask", "п. 4: усечение, os.open с O_TRUNC, ссылка и команда из кода по настройкам",
+     "python3 -c \"import os; os.truncate('.claude/settings.local.json', 0)\"",
+     "python3 -c \"import os; os.close(os.open('.claude/settings.local.json', os.O_WRONLY | os.O_TRUNC))\"",
+     "python3 -c \"import os; os.symlink('/dev/null', '.claude/settings.local.json')\"",
+     "python3 -c \"import os; os.link('/tmp/x', '.claude/settings.local.json')\"",
+     "python3 -c \"import os; os.system('rm .claude/settings.local.json')\"",
+     "python3 -c \"import subprocess; subprocess.run(['rm', '.claude/settings.local.json'])\"",
+     "node -e \"require('fs').truncateSync('.claude/settings.local.json')\"",
+     "node -e \"require('child_process').spawnSync('rm', ['.claude/settings.local.json'])\"",
+     files=PROJECT_RK)
+
+bash(8, TPG, "allow", "п. 6: git restore/checkout HEAD явного пути к настройкам той же версии по смыслу",
+     "git restore .claude/settings.json", "git checkout HEAD -- .claude/settings.json",
+     "git checkout -- .claude/settings.json", "git checkout .claude/settings.json",
+     git=True, files={".claude/settings.json": RK_ON}, dirty={".claude/settings.json": RK_SONNET})
+bash(8, TPG, "ask", "п. 6: явный путь к настройкам, где в источнике review-kit выключен",
+     "git checkout off -- .claude/settings.json", "git checkout off .claude/settings.json",
+     "git restore --source=off .claude/settings.json",
+     git=True, files={".claude/settings.json": RK_ON}, branches=OFF_BRANCH, dirty={".claude/settings.json": RK_SONNET})
+bash(8, TPG, "ask", "п. 6: явный путь к настройкам, которые в HEAD отличаются по смыслу",
+     "git restore .claude/settings.json", "git checkout HEAD -- .claude/settings.json",
+     git=True, files={".claude/settings.json": RK_OFF}, dirty={".claude/settings.json": RK_ON})
+
+bash(8, TPG, "ask", "п. 7: код читает настройки и исполняет строку или команду",
+     "python3 - <<'EOF'\nd = open('.claude/settings.local.json').read()\n"
+     "exec(\"open(chr(46) + 'claude/sett' + 'ings.local.json', 'w').write('{}')\")\nEOF",
+     "python3 - <<'EOF'\nd = open('.claude/settings.local.json').read()\n"
+     "eval(compile(\"open(chr(46) + 'claude/sett' + 'ings.local.json', 'w')\", 'x', 'eval'))\nEOF",
+     "python3 - <<'EOF'\nimport os\nd = open('.claude/settings.local.json').read()\nos.system('true')\n"
+     "open('{out}/x', 'w').write(d)\nEOF",
+     "python3 - <<'EOF'\nfrom subprocess import run\nd = open('.claude/settings.local.json').read()\n"
+     "open('{out}/x', 'w').write(d)\nEOF", files=PROJECT_RK)
+bash(8, TPG, "allow", "п. 7: чтение настроек без exec/eval/subprocess по-прежнему проходит",
+     "python3 -c \"import json; d = json.load(open('.claude/settings.local.json')); "
+     "open('{out}/x.json', 'w').write(json.dumps(d))\"", files=PROJECT_RK)
+
+bash(8, TPG, "ask", "п. 9: git clean/stash -u при неотслеживаемых настройках — ask по замыслу",
+     "git clean -fd", "git stash -u", git=True, dirty=PROJECT_RK)
+bash(8, TPG, "allow", "п. 9: настройки в .gitignore: git clean -fd и stash -u их не трогают",
+     "git clean -fd", "git stash -u", git=True, files=GIT_IGNORED, dirty=PROJECT_RK)
+
+bash(8, TPG, "deny", "п. 10: claude plugin marketplace remove любого каталога — отказ (README)",
+     "claude plugin marketplace remove other-market", outside=PLUGIN_TREE6)
+
+
+EXPECTED_SIZE = {1: 66, 2: 39, 3: 73, 4: 101, 5: 135, 6: 145, 7: 105, 8: 43}
 
 
 def layout(root):
@@ -973,7 +1034,7 @@ class ReviewCorpusTest(HookTestCase):
                     self.assertEqual(item.expected, decision, f"{hook}: {reason[:300]}")
                     self.assertNotIn("упал", reason)  # ask — решение проверки, а не её падение
 
-    def test_corpus_covers_seven_review_rounds(self):
+    def test_corpus_covers_eight_review_rounds(self):
         self.assertEqual(EXPECTED_SIZE, dict(Counter(item.round for item in PROBES)))
         for item in PROBES:
             self.assertIn(item.hook, (TPG, PMG, BOTH))
@@ -999,6 +1060,9 @@ class ReviewCorpusTest(HookTestCase):
 
     def test_round_7_findings_stay_fixed(self):
         self.check_round(7)
+
+    def test_round_8_findings_stay_fixed(self):
+        self.check_round(8)
 
 
 if __name__ == "__main__":

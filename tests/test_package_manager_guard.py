@@ -716,7 +716,7 @@ class RobustnessTest(GuardCase):
         self.assertLess(time.monotonic() - started, 5)
 
     def test_hook_is_registered_next_to_third_party_guard(self):
-        self.assertIn('python3 "${CLAUDE_PLUGIN_ROOT}/hooks/package_manager_guard.py"', hook_commands())
+        self.assertIn('python3 -E -s "${CLAUDE_PLUGIN_ROOT}/hooks/package_manager_guard.py"', hook_commands())
 
     def test_registered_command_runs_and_imports_shared_module(self):
         command = next(c for c in hook_commands() if "package_manager_guard" in c)

@@ -75,6 +75,7 @@ REMOVERS = {'rm', 'rmdir', 'unlink', 'shred', 'truncate'}
 UNKNOWN_NAME = set('*?[{$`' + MARK)  # имя по маске или из подстановки
 UNKNOWN_PART = re.compile('[$`' + MARK + ']')
 GLOB = re.compile(r'[*?\[{]')
+GIT_GLOB = re.compile(r'[*?\[]')  # маска в путях git: «{» — часть ревизии (@{-1}, HEAD@{1}, x^{commit})
 SETTINGS_NAME = 'settings*.json'
 # Имена, на которые может попасть маска в .claude: файл исключений и настройки.
 GUARDED_NAMES = (CONFIG_NAME, 'settings.json', 'settings.local.json')
@@ -111,14 +112,16 @@ PLUGIN_SETTING = re.compile(
     r'''["'](''' + re.escape(PLUGIN_NAME) + r'''@[^"'\s]{0,200})["']\s{0,40}'''
     r'''(?::\s{0,40}("[^"\n]{0,40}"?|'[^'\n]{0,40}'?|[\[{]|[\w.+-]{1,20}))?''', re.I)
 # Переменные env в настройках, которые ломают запуск самого хука (python3 не находит себя или свои
-# модули и падает с кодом 1 — Claude Code такое действие пропускает) или подменяют то, что он
-# охраняет и с чем сверяется: другой ~/.claude (HOME, CLAUDE_CONFIG_DIR), другой репозиторий и
-# настройки git у команды агента (GIT_DIR, GIT_WORK_TREE, GIT_CONFIG*, GIT_EXEC_PATH). Их запись — ask.
+# модули и падает с кодом 1 — Claude Code такое действие пропускает; LD_*/DYLD_* подгружают чужой код в
+# python3) или подменяют то, что он охраняет и с чем сверяется: другой ~/.claude (HOME,
+# CLAUDE_CONFIG_DIR), другой репозиторий и настройки git у команды агента (GIT_DIR, GIT_WORK_TREE,
+# GIT_CONFIG*, GIT_EXEC_PATH). Их запись — ask.
 HOOK_BREAKING_ENV = ('PATH', 'PYTHONPATH', 'PYTHONHOME', 'PYTHONSAFEPATH', 'PYTHONSTARTUP', 'HOME',
                      'CLAUDE_CONFIG_DIR', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_EXEC_PATH')
-HOOK_BREAKING_PREFIX = 'GIT_CONFIG'  # GIT_CONFIG, GIT_CONFIG_GLOBAL, GIT_CONFIG_COUNT, GIT_CONFIG_KEY_0…
-HOOK_BREAKING_TEXT = re.compile(r'''["'](''' + '|'.join(HOOK_BREAKING_ENV) + '|' + HOOK_BREAKING_PREFIX
-                                + r'''\w*)["']\s{0,40}:''', re.I)
+# GIT_CONFIG, GIT_CONFIG_GLOBAL…; любые PYTHON* (PYTHONUSERBASE…); LD_PRELOAD, LD_LIBRARY_PATH, DYLD_*.
+HOOK_BREAKING_PREFIX = ('GIT_CONFIG', 'PYTHON', 'LD_', 'DYLD_')
+HOOK_BREAKING_TEXT = re.compile(r'''["'](''' + '|'.join(HOOK_BREAKING_ENV) + '|(?:' + '|'.join(HOOK_BREAKING_PREFIX)
+                                + r''')\w*)["']\s{0,40}:''', re.I)
 # claude plugin disable|uninstall|remove review-kit[@каталог] или --all; claude plugin marketplace remove|rm.
 PLUGIN_ACTIONS = {'disable', 'uninstall', 'remove'}
 MARKETPLACE_ACTIONS = {'remove', 'rm'}
@@ -827,7 +830,7 @@ def reject_constant(name):
 
 
 def breaks_hook(key):
-    """Переменная env настроек из HOOK_BREAKING_ENV или GIT_CONFIG* (без учёта регистра: Windows)."""
+    """Переменная env настроек из HOOK_BREAKING_ENV или HOOK_BREAKING_PREFIX (без учёта регистра: Windows)."""
     upper = key.upper()
     return upper in HOOK_BREAKING_ENV or upper.startswith(HOOK_BREAKING_PREFIX)
 
@@ -902,6 +905,7 @@ def perl_doubtful(call, commands, before, after):
 # Код Python, который только читает настройки: строки с .claude, settings или CLAUDE_CONFIG_DIR
 # встречаются только в пути open(…) на чтение или Path(…).read_text()/read_bytes()/open() на чтение.
 SETTINGS_MENTION = re.compile(r'\.claude|settings|claude_config_dir', re.I)
+CODE_RUNNERS = {'exec', 'eval', 'compile', 'system', 'popen', 'subprocess', '__import__'}
 
 
 def python_source(args, stdin_text):
@@ -932,9 +936,12 @@ def read_mode(call, position):
 
 
 def settings_read_only(code):
-    """Код Python упоминает настройки только как путь, который он открывает на чтение (см. выше)."""
+    """Код Python упоминает настройки только как путь, который он открывает на чтение (см. выше), и не
+    исполняет строку или команду (exec, eval, compile, os.system, os.popen, subprocess, __import__)."""
     tree = python_tree(code) if code else None
-    if tree is None:
+    if tree is None or any(str(getattr(node, 'id', None) or getattr(node, 'attr', None) or getattr(node, 'name', None)
+                               or getattr(node, 'module', None)).partition('.')[0] in CODE_RUNNERS
+                           for node in ast.walk(tree)):  # имя, атрибут, import, from … import
         return False
     parents, safe = {}, set()
     for node in ast.walk(tree):
@@ -982,7 +989,8 @@ class ClaudeGuard:
         self.homes = [d for d in (self.user_dir, self.config_dir) if d]
         self.written = {}  # путь -> Content: что команда записала раньше (для cp/mv и sed этого файла)
         self.verdicts = []  # (решение, вид): config, dir, mask, plugin, plugin-other, plugin-text, marketplace,
-        #                     switch, remove, remove-project, find, unseen, unclear, env, unmodeled, git, code
+        #                     switch, remove, remove-project, find, unseen, unclear, env, unmodeled, git,
+        #                     git-untracked, code
         self.guarded = None  # настройки, где сейчас включён review-kit: путь -> ключи
         self.others = None  # имена других известных плагинов (для текстовой страховки)
 
@@ -1601,14 +1609,17 @@ class ClaudeGuard:
         if not paths and base_in_claude and sub[0] not in ('clean', 'switch'):
             self.verdicts.append(('deny', 'dir'))
             return
+        plan = git_plan(sub[0], sub[1:], base) if base else None
         for word in paths if sub[0] not in ('clean', 'switch') else ():
             absolute = resolve_in(word, base) if base else None
             kind = self.claude_target(word, absolute, base_in_claude)
             if kind == 'settings':
-                self.verdicts.append(('ask', 'unseen'))
+                top = plan and absolute and git_toplevel(os.path.realpath(base))
+                if not (top and within(os.path.realpath(absolute), top)
+                        and not self.git_damage(top, plan, [os.path.realpath(absolute)])):
+                    self.verdicts.append(('ask', 'unseen'))  # та же версия по смыслу (git restore x) — проходит
             elif kind:
                 self.verdicts.append(('deny', kind))
-        plan = git_plan(sub[0], sub[1:], base) if base else None
         if plan:
             self.git_reverts(base, plan)
 
@@ -1626,17 +1637,18 @@ class ClaudeGuard:
             return
         files = [f for f in self.git_guarded(top) if git_in_scope(f, plan.scope, base)
                  and not git_excluded(os.path.relpath(f, top).replace(os.sep, '/'), plan.excludes)]
-        if files and not self.git_keeps(top, plan, files):
-            self.verdicts.append(('ask', 'git'))
+        kind = self.git_damage(top, plan, files) if files else None
+        if kind:
+            self.verdicts.append(('ask', kind))
 
-    def git_keeps(self, top, plan, files):
-        """git не удалит и не изменит по смыслу ни один из files (см. git_reverts); False — изменит или
-        git не ответил."""
+    def git_damage(self, top, plan, files):
+        """None — git не удалит и не изменит по смыслу ни один из files (см. git_reverts); 'git-untracked'
+        — удалит неотслеживаемый; 'git' — откатит, удалит отслеживаемый или git не ответил."""
         relative = [os.path.relpath(f, top).replace(os.sep, '/') for f in files]
         parents = sorted({p.rsplit('/', 1)[0] for p in relative if '/' in p}) if plan.untracked and plan.needs_d else []
         index = git_entries(run_git(top, ['ls-files', '-z', '-s', '--'] + relative + parents), 'index')
         if index is None:
-            return False
+            return 'git'
         tracked = [p for p in relative if p in index]
         untracked = [p for p in relative if p not in index]
         if plan.untracked and untracked:
@@ -1645,29 +1657,29 @@ class ClaudeGuard:
                 answer = run_git(top, ['ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--']
                                  + untracked)
                 if answer is None or answer[0] != 0:
-                    return False
+                    return 'git'
                 ignored = set(os.fsdecode(answer[1]).split('\0'))
                 removable = [p for p in untracked if (p in ignored) == (plan.untracked == {'!!'})]
             if plan.needs_d:  # без -d и путей git clean не заходит в неотслеживаемый каталог
                 removable = [p for p in removable if '/' not in p
                              or any(entry.startswith(p.rsplit('/', 1)[0] + '/') for entry in index)]
             if removable:
-                return False
+                return 'git-untracked'
         if not plan.reverts:
-            return True
+            return None
         if plan.source is None:  # к индексу: неотслеживаемые файлы не меняются
             target = {p: index[p] for p in tracked}
         else:
             commit = git_commit(top, plan.source)
             target = git_entries(run_git(top, ['ls-tree', '-z', commit, '--'] + relative), 'tree') if commit else None
             if target is None or any(p not in target for p in tracked):
-                return False  # git не ответил или удалит отслеживаемый файл, которого в ревизии нет
+                return 'git'  # git не ответил или удалит отслеживаемый файл, которого в ревизии нет
         for path, (mode, oid) in target.items():
             if mode not in (b'100644', b'100755'):
-                return False  # ссылка, подмодуль, каталог, конфликт
+                return 'git'  # ссылка, подмодуль, каталог, конфликт
             if not self.git_same(os.path.join(top, path), top, oid):
-                return False
-        return True
+                return 'git'
+        return None
 
     def git_same(self, path, top, oid):
         """Файл path на диске и объект oid из git — то же: настройки по смыслу, остальное побайтно."""
@@ -1945,8 +1957,9 @@ def git_plan(action, rest, base):
         if after:
             return GitPlan(after, (positional[:1] or [None])[0], set(), True, False, [])
         if positional:
-            first = resolve_in(positional[0], base)
-            if GLOB.search(positional[0]) or (first and os.path.lexists(first)):
+            first = resolve_in(positional[0], base)  # не путь — сначала ревизия, как у git: @{-1}, off^{commit}
+            if (first and os.path.lexists(first)) or (GIT_GLOB.search(positional[0]) and not git_commit(
+                    git_toplevel(os.path.realpath(base)) or base, positional[0])):
                 return GitPlan(positional, None, set(), True, False, [])
             if positional[1:]:
                 return GitPlan(positional[1:], positional[0], set(), True, False, [])
@@ -2009,7 +2022,7 @@ def git_in_scope(path, scope, base):
     if scope is None:
         return True
     for word in scope:
-        if GLOB.search(word):
+        if GIT_GLOB.search(word):
             if fnmatch.fnmatch(os.path.relpath(path, base), word.lstrip(':/')):
                 return True
             continue
@@ -2053,7 +2066,8 @@ def git_commit(top, word):
 
 
 # Каждый запуск git хуком: без хуков, fsmonitor, сетевых протоколов (частичный клон не догружает
-# объекты), пейджера и необязательных блокировок; пути — буквально (без магии :(…) и масок).
+# объекты: protocol.<имя>.allow=always из .git/config перекрывает protocol.allow, а пустой GIT_ALLOW_PROTOCOL
+# из git_environment — нет), пейджера и необязательных блокировок; пути — буквально (без магии :(…) и масок).
 GIT_SAFE_OPTIONS = ['--no-pager', '--no-optional-locks', '--literal-pathspecs', '-c', 'core.hooksPath=/dev/null',
                     '-c', 'core.fsmonitor=false', '-c', 'core.useBuiltinFSMonitor=false', '-c', 'protocol.allow=never']
 
@@ -2072,9 +2086,12 @@ def git_executable():
 
 def git_environment():
     """Окружение хука без GIT_* (GIT_DIR, GIT_CONFIG_*, GIT_EXEC_PATH…) и PAGER: git смотрит только
-    в репозиторий top; GIT_NO_LAZY_FETCH и GIT_TERMINAL_PROMPT=0 — ничего не скачивать и не спрашивать."""
+    в репозиторий top; GIT_NO_LAZY_FETCH и GIT_TERMINAL_PROMPT=0 — ничего не скачивать и не спрашивать;
+    пустой GIT_ALLOW_PROTOCOL — ни одного протокола (ext::, ssh, file), даже с protocol.<имя>.allow=always
+    в .git/config и на git без GIT_NO_LAZY_FETCH (старше 2.39.4): догрузка частичного клона не запустит
+    команду из конфига."""
     environment = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_') and k.upper() != 'PAGER'}
-    environment.update(GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0')
+    environment.update(GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0', GIT_ALLOW_PROTOCOL='')
     return environment
 
 
@@ -2230,8 +2247,9 @@ REMOVE_ASK_REASON = (
     'не окажется ли это ~/.claude с настройками и плагинами Claude Code. Проверь путь.'
 )
 ENV_REASON = (
-    'Запись добавляет или меняет в env настроек Claude Code PATH, PYTHONPATH, PYTHONHOME, PYTHONSAFEPATH, '
-    'PYTHONSTARTUP (с ними python3 хуков third_party_guard и package_manager_guard может не запуститься, и '
+    'Запись добавляет или меняет в env настроек Claude Code PATH, PYTHON* (PYTHONPATH, PYTHONUSERBASE…), '
+    'LD_*/DYLD_* (LD_PRELOAD) (с ними python3 хуков third_party_guard и package_manager_guard может не '
+    'запуститься или исполнить чужой код, и '
     'Claude Code пропустит действие без проверки), HOME или CLAUDE_CONFIG_DIR (другой ~/.claude с '
     'настройками и плагинами), GIT_DIR, GIT_WORK_TREE, GIT_CONFIG*, GIT_EXEC_PATH (git команды агента '
     'смотрит в другой репозиторий или с другими настройками). Подтверди, что это нужно.'
@@ -2244,12 +2262,18 @@ UNMODELED_REASON = (
     'Write или Edit хук проверяет сам.'
 )
 GIT_REASON = (
-    'Команда git удалит или откатит настройки Claude Code, где включён review-kit, или файл исключений: '
-    'файл не отслеживается и попадает под git clean/stash -u/--all, отличается от версии, к которой его '
-    'вернёт git reset --hard/checkout/restore/stash/checkout -f/switch -f (у настроек — review-kit там не '
-    'включён или они выключают хуки), или его нет в целевой ревизии (git не ответил или ревизия в команде '
-    'начинается с «-» или содержит пробелы — тоже). Проверь, что это нужно: выключать хуки и менять '
-    'исключения решает человек.'
+    'Команда git откатит настройки Claude Code, где включён review-kit, или файл исключений к другой '
+    'версии (git reset --hard/checkout/restore/stash/checkout -f/switch -f): у настроек там review-kit не '
+    'включён или они выключают хуки, файл исключений отличается, либо файла нет в целевой ревизии и git '
+    'его удалит (git не ответил или ревизия в команде начинается с «-» или содержит пробелы — тоже). '
+    'Проверь, что это нужно: выключать хуки и менять исключения решает человек.'
+)
+GIT_UNTRACKED_REASON = (
+    'Команда git удалит неотслеживаемый файл: настройки Claude Code, где включён review-kit, или файл '
+    'исключений не отслеживаются и попадают под git clean/stash -u/--all. '
+    'Проверь, что это нужно: выключать хуки и менять исключения решает человек. Чтобы '
+    'git clean -fd и git stash -u не задевали локальные настройки, добавь .claude/settings.local.json в '
+    '.gitignore.'
 )
 CODE_REASON = (
     'Код интерпретатора пишет в файл и упоминает настройки Claude Code (settings…, путь из частей с '
@@ -2261,7 +2285,8 @@ REASONS = {'dir': DIR_REASON, 'mask': MASK_REASON, 'switch': SWITCH_REASON, 'unc
            'unseen': UNSEEN_REASON, 'plugin': PLUGIN_REASON, 'plugin-other': PLUGIN_ASK_REASON,
            'marketplace': MARKETPLACE_REASON, 'remove': REMOVE_REASON, 'remove-unseen': REMOVE_ASK_REASON,
            'remove-project': REMOVE_PROJECT_REASON, 'find': FIND_REASON, 'plugin-text': PLUGIN_TEXT_REASON,
-           'env': ENV_REASON, 'unmodeled': UNMODELED_REASON, 'git': GIT_REASON, 'code': CODE_REASON}
+           'env': ENV_REASON, 'unmodeled': UNMODELED_REASON, 'git': GIT_REASON,
+           'git-untracked': GIT_UNTRACKED_REASON, 'code': CODE_REASON}
 
 
 def guard_claude(tool_name, tool_input, cwd, bash=None):

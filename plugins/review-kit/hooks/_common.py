@@ -52,10 +52,12 @@ COPIERS = {'mv', 'cp', 'rsync', 'ln', 'install'}
 TAR_NAMES = {'tar', 'bsdtar', 'gtar'}
 INTERPRETERS = {'python', 'python3', 'node', 'php', 'ruby', 'perl', 'deno', 'bun'}
 # Код интерпретатора, похоже, пишет, переносит или удаляет файл: содержимое он может собрать сам.
-# write ловит и write_text, write_bytes, writeFileSync; rm( и rmSync — удаление в Node.
+# write ловит и write_text, write_bytes, writeFileSync; rm( и rmSync — удаление в Node; truncate,
+# os.open/O_TRUNC, link(/symlink/hardlink_to, system/popen/subprocess/spawn — усечение, ссылка, запуск команды.
 WRITE_HINT = re.compile(
     r'''write|['"][wa]\+?b?['"]|>|\b(?:rename|copy|move|dump|save|append|replace|remove|removedirs|rmdir|rmtree'''
-    r'''|unlink)|\brm(?:Sync)?\s{0,40}\(''', re.I)
+    r'''|unlink|truncate|O_TRUNC|os\.open|symlink|hardlink|system|popen|subprocess|spawn)'''
+    r'''|\b(?:rm|link)(?:Sync)?\s{0,40}\(''', re.I)
 MAX_PATH = 4096  # путь длиннее не разрешаем: cd a;cd a;… иначе растёт квадратично
 
 
