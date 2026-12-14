@@ -759,6 +759,130 @@ def substitution_end(command, position):
 
 PLAIN_WORDS = re.compile(r'[();<>|&\n]+|[^\s();<>|&]+')
 
+# ---------- раскрытие фигурных скобок ----------
+# bash раскрывает {a,b} и {1..3} вне кавычек до остальных подстановок: mv x.json{,.bak} — это
+# mv x.json x.json.bak. Хук делает то же до разбора слов, иначе операнд с «{» выглядит маской.
+
+BRACE_LIMIT = 256  # слов из одного слова; больше — слово остаётся как есть (как маска)
+BRACE_DEPTH = 32  # групп в одном слове (раскрываются рекурсивно); больше — слово как есть
+BRACE_HINT = re.compile(r'\{[^{}]*(?:,|\.\.)')
+BRACE_SEQUENCE = re.compile(r'(-?\d{1,9}|[A-Za-z])\.\.(-?\d{1,9}|[A-Za-z])(?:\.\.(-?\d{1,9}))?')
+WORD_BREAK = ' \t\r\n;&|<>()'
+
+
+def _skip_quoted(text, position):
+    """Позиция после кавычки, экранирования, $(…), ${…} или `…`, начатых в position; None — там их нет."""
+    char = text[position]
+    if char == '\\':
+        return position + 2
+    if char == "'":
+        end = text.find("'", position + 1)
+        return len(text) if end < 0 else end + 1
+    if char in '"`':
+        position += 1
+        while position < len(text) and text[position] != char:
+            position += 2 if text[position] == '\\' else 1
+        return position + 1
+    if char == '$' and text.startswith(('$(', '${'), position):
+        opening = text[position + 1]
+        closing, depth, position = ')' if opening == '(' else '}', 1, position + 2
+        while position < len(text) and depth:
+            skipped = _skip_quoted(text, position) if text[position] in '\'"`\\$' else None
+            if skipped is not None:
+                position = skipped
+                continue
+            depth += text[position] == opening
+            depth -= text[position] == closing
+            position += 1
+        return position
+    return None
+
+
+def _brace_group(word, start):
+    """{…} с позиции start: (позиция «}», альтернативы) или None — это не раскрываемая группа."""
+    position, depth, commas = start + 1, 0, [start]
+    while position < len(word):
+        skipped = _skip_quoted(word, position)
+        if skipped is not None:
+            position = skipped
+            continue
+        char = word[position]
+        if char == '{':
+            depth += 1
+        elif char == '}':
+            if not depth:
+                break
+            depth -= 1
+        elif char == ',' and not depth:
+            commas.append(position)
+        position += 1
+    else:
+        return None
+    if len(commas) > 1:
+        bounds = commas + [position]
+        return position, [word[a + 1:b] for a, b in zip(bounds, bounds[1:])]
+    sequence = BRACE_SEQUENCE.fullmatch(word[start + 1:position])
+    if not sequence:
+        return None
+    letters = sequence.group(1).isalpha()
+    if letters != sequence.group(2).isalpha():
+        return None  # {1..z} bash не раскрывает
+    first, last = (ord(g) if letters else int(g) for g in sequence.group(1, 2))
+    step = abs(int(sequence.group(3) or 1)) or 1
+    if abs(last - first) // step >= BRACE_LIMIT:
+        return position, None
+    values = range(first, last + 1, step) if last >= first else range(first, last - 1, -step)
+    return position, [chr(n) if letters else str(n) for n in values]
+
+
+def brace_words(word, limit=BRACE_LIMIT, depth=0):
+    """Слова после раскрытия фигурных скобок в слове (кавычки сохраняются); None — слов больше limit
+    или групп больше BRACE_DEPTH (тогда слово остаётся как есть)."""
+    if depth > BRACE_DEPTH:
+        return None
+    position = 0
+    while position < len(word):
+        skipped = _skip_quoted(word, position)
+        if skipped is not None:
+            position = skipped
+            continue
+        if word[position] == '{':
+            group = _brace_group(word, position)
+            if group is not None:
+                close, alternatives = group
+                if alternatives is None:
+                    return None
+                result = []
+                for alternative in alternatives:
+                    more = brace_words(word[:position] + alternative + word[close + 1:], limit, depth + 1)
+                    if more is None or len(result) + len(more) > limit:
+                        return None
+                    result += more
+                return result
+        position += 1
+    return [word]
+
+
+def expand_braces(command):
+    """Текст команды, где слова с {a,b} и {1..3} вне кавычек раскрыты; ${…}, {} и { … } не трогаются.
+    Слово, которое дало бы больше BRACE_LIMIT слов, и присваивание (X={a,b}) остаются как есть."""
+    if '{' not in command or not BRACE_HINT.search(command):
+        return command
+    out, position, size = [], 0, len(command)
+    while position < size:
+        if command[position] in WORD_BREAK:
+            out.append(command[position])
+            position += 1
+            continue
+        start = position
+        while position < size and command[position] not in WORD_BREAK:
+            skipped = _skip_quoted(command, position)
+            position = skipped if skipped is not None else position + 1
+        word = command[start:position]
+        words = brace_words(word) if '{' in word and not ASSIGNMENT.match(word) else None
+        out.append(' '.join(words) if words else word)
+    return ''.join(out)
+
 
 def shell_words(command):
     """Слова и операторы оболочки; кавычки сняты. Незакрытая кавычка — грубое деление.
@@ -790,12 +914,12 @@ def parse_commands(command):
     """Простые команды (Simple) по порядку; команды из подстановок $(…) — после внешних.
 
     > /dev/null, 2>&1 и >&2 — не запись в файл. 2> файл — тоже запись (для защиты .claude), но
-    не текст команды.
+    не текст команды. Фигурные скобки ({a,b}, {1..3}) раскрываются до разбора слов.
     """
     commands, text = [], command
     while text:  # уровень вложенности за проход: лексер запускается по разу на уровень
         text, inner = hide_substitutions(text)
-        commands += parse_simple(shell_words(text))
+        commands += parse_simple(shell_words(expand_braces(text)))
         text = '\n'.join(inner)
     return commands
 

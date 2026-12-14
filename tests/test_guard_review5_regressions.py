@@ -5,6 +5,7 @@ SIGALRM, вложенный бюджет замены sed, построчная 
 import io
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -74,6 +75,7 @@ class FallbackWatchdogTest(HookTestCase):
         self.assert_watchdog_answered(lines, exits)
 
 
+@unittest.skipUnless(hasattr(signal, "setitimer"), "вложенные бюджеты держит SIGALRM: на Windows его нет")
 class NestedBudgetTest(unittest.TestCase):
     """Внутренний бюджет (замена sed) срабатывает своим исключением, а внешний после него взведён
     на остаток и срабатывает в свой срок."""
@@ -141,7 +143,8 @@ class SedModelTest(unittest.TestCase):
                 after = sed.apply_sed(text, sed.sed_commands(script), extended)
                 self.assertIsNotNone(after)
                 self.assertNotEqual(text, after)
-                self.assertLess(time.monotonic() - started, sed.SED_SECONDS)
+                # Обычно 0,05–0,2 с; 3 с — запас для машины под нагрузкой, а не предел модели.
+                self.assertLess(time.monotonic() - started, 3)
 
 
 class GuardFirstTest(HookTestCase):

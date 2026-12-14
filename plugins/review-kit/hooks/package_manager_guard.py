@@ -61,7 +61,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from _common import (  # noqa: E402
         MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELLS, STYLE_EXTENSIONS, VALUE_OPTIONS, ancestors,
-        command_options, config_list, copy_parts, curl_outputs, edit_pairs, file_path_of, git_toplevel,
+        command_options, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of, git_toplevel,
         in_vendor_dir, last_value, mark_known_expansions, parse_options, project_root, read_config, read_text,
         run_hook, shell_script, split_operators, strip_heredocs, strip_wrappers, tar_extract, text_of,
         unzip_extract, url_host, wget_outputs, within,
@@ -243,11 +243,12 @@ def shlex_tokens(line):
 
 
 def events(command):
-    """Простые команды по порядку: ('cmd', слова, после | ли) и ('(' | ')', [], False)."""
+    """Простые команды по порядку: ('cmd', слова, после | ли) и ('(' | ')', [], False). Фигурные
+    скобки ({a,b}, {1..3}) раскрываются до разбора слов, как в bash."""
     command = strip_heredocs(mark_known_expansions(command))
     for line in logical_lines(command):
         words, piped = [], False
-        for token in tokens(line):
+        for token in tokens(expand_braces(line)):
             if token not in SEPARATORS:
                 words.append(token)
                 continue

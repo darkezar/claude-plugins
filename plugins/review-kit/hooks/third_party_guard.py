@@ -15,9 +15,10 @@
 нашёлся или файла нет, сравниваются old_string и new_string. Edit, который убирает старое
 подключение, проходит, а Write поверх файла не спотыкается о то, что в нём уже было.
 Bash проверяется, когда команда пишет в файл вёрстки, стилей или скриптов (пути — от каталога
-после cd; cat/head/tail файла в страницу — как копия). Если содержимое не видно (копия из
-подстановки, curl -o, dd, patch без файла, sed, который модель не повторит, sed -i с чужим адресом
-по файлам из xargs или $(…)), хук спрашивает человека.
+после cd, фигурные скобки раскрыты; cat/head/tail файла в страницу — как копия; sed -i и простые
+perl -pi -e 's/…/…/' моделируются, а скрипт из одних d/p/q ничего не добавляет). Если содержимое
+не видно (копия из подстановки, curl -o, dd, patch без файла, sed или perl, который модель не
+повторит, sed -i с чужим адресом по файлам из xargs или $(…)), хук спрашивает человека.
 
 Исключения проекта — `.claude/third-party-guard.json`:
   {"allow_hosts": ["pay.example.com", "*.example.net"], "ignore_paths": ["legacy/selenium/**"]}
@@ -30,10 +31,12 @@ ignore_paths — шаблоны fnmatch относительно корня пр
 Конфиг выше корня git не действует; если не нашлось ни того ни другого, корень —
 CLAUDE_PROJECT_DIR или рабочий каталог. Исключения вносит человек, а не агент: правку этого
 файла (Write, Edit, MultiEdit и любую Bash-команду с его именем, кроме чтения) хук отклоняет,
-как и выключение хуков в настройках Claude Code (settings*.json, в том числе снятие true у
-включённого review-kit в enabledPlugins), выключение или удаление плагина review-kit, удаление
-~/.claude и запись в установленный review-kit в каталоге плагинов (другие пути там — ask).
-Эта защита проверяется первой и со своим бюджетом чтения.
+как и выключение хуков в настройках Claude Code (settings*.json, в том числе любое значение,
+кроме true, у review-kit в enabledPlugins и пропажу true у включённого), выключение или удаление
+плагина review-kit, удаление ~/.claude и запись в установленный review-kit в каталоге плагинов
+(другие пути там — ask). Команду, которую хук не разбирает, но операнд которой — защищённый файл
+или каталог над ним, git, который откатит или удалит такой файл, и код, собирающий путь к
+настройкам, хук отдаёт человеку (ask). Эта защита проверяется первой и со своим бюджетом чтения.
 
 Общий код обоих хуков — в _common.py, защита файла исключений, .claude, настроек и плагина —
 в _settings_guard.py, движок sed — в _sed.py (рядом в этом каталоге).
@@ -82,7 +85,7 @@ try:
         in_vendor_dir, option_values, project_root, read_budgeted, read_config, read_text, readable, run_hook,
         tar_extract, text_of, unwrap, unzip_extract, url_host, walk, wget_outputs, within,
     )
-    from _sed import apply_sed, sed_commands, sed_script_and_files  # noqa: E402
+    from _sed import apply_sed, only_selects, perl_inplace, sed_commands, sed_script_and_files  # noqa: E402
     from _settings_guard import guard_claude  # noqa: E402
 except Exception as _error:  # noqa: BLE001
     if __name__ != '__main__':
@@ -591,10 +594,10 @@ class BashPlan:
                 self.all_touched = True
 
     def inplace(self, name, args, here, blind=False):
-        call = sed_script_and_files(args) if name == 'sed' else None
-        commands = [sed_commands(s) for s in call.scripts] if call else None
-        if not call or any(c is None for c in commands):
-            # perl -i, sed -f, sed с r/w/e/y: текст команды проверяем, но что выйдет в файле — не видно.
+        call, commands = inplace_program(name, args)
+        if commands is None:
+            # sed -f, sed с r/w/e/y, perl не только с s///: текст команды проверяем, но что выйдет в
+            # файле — не видно.
             targets = [absolute(a, here) for a in args if is_web_file(a)]
             self.whole += targets
             self.unseen += [(f'{name} -i: результат хук не моделирует', t) for t in targets]
@@ -602,11 +605,11 @@ class BashPlan:
             if blind or not targets or any(is_unknown(absolute(a, here)) for a in args if not a.startswith('-')):
                 self.blind.append((f'{name} -i', ' '.join(args)))
             return
-        commands = tuple(c for cs in commands for c in cs)
+        commands = tuple(commands)
         if blind or not call.files or any(is_unknown(absolute(word, here)) for word in call.files):
             # Файлы — из xargs, find -exec, $(…), "$f" цикла: модель на файлах невозможна.
-            self.blind.append(('sed -i', '\n'.join(c[2] if c[0] == 's' else c[1] for c in commands
-                                                   if c[0] in ('s', 'text'))))
+            self.blind.append((f'{name} -i', '\n'.join(c[2] if c[0] == 's' else c[1] for c in commands
+                                                       if c[0] in ('s', 'text'))))
         paths, too_many = [], []
         for word in call.files:
             if GLOB.search(word):
@@ -623,6 +626,18 @@ class BashPlan:
         if target not in self.seds:  # одинаковые sed в одной команде проверяются один раз
             self.seds.add(target)
             self.sed.append(target)
+
+
+def inplace_program(name, args):
+    """(SedCall, команды sed) для sed -i и простых perl -pi -e 's/…/…/'; (вызов или None, None) — не
+    моделируется."""
+    if name == 'perl':
+        return perl_inplace(args) or (None, None)
+    call = sed_script_and_files(args)
+    scripts = [sed_commands(script) for script in call.scripts] if call else [None]
+    if any(commands is None for commands in scripts):
+        return call, None
+    return call, [command for commands in scripts for command in commands]
 
 
 class BashCheck:
@@ -713,14 +728,19 @@ class BashCheck:
     def sed_findings(self, target, texts):
         """Вставки a/i/c — как текст; замены s — моделируются на файле (после sed, что шли раньше).
         Не вышло, файл записан раньше другой командой или в замене есть адрес, а модель ничего не
-        ввела, — ask."""
+        ввела, — ask. Скрипт, который только отбирает строки (d, p, q), ничего в файл не добавляет:
+        его модель нужна, лишь когда она возможна (удалённая строка <!-- открывает подключение под
+        ней), иначе он проходит."""
         paths = [p for p in map(self.checked, target.paths) if p]
         if not paths:
             return []
         hosts = self.hosts(paths)
         found = list(self.scan('\n'.join(c[1] for c in target.commands if c[0] == 'text'), hosts))
         replaced = [f for c in target.commands if c[0] == 's' for f in self.scan(c[2], hosts)]
+        selecting = only_selects(target.commands)
         for path in paths:
+            if selecting and (target.unmodeled or path in target.touched):
+                continue  # дальше в команде текст файла — как до отбора строк: в нём все строки после него
             if target.unmodeled or path in target.touched:
                 # Что окажется в файле к моменту sed, не видно: замена не судится по нынешнему файлу,
                 # а находки в ней — повод спросить, а не отклонить.
@@ -732,11 +752,15 @@ class BashCheck:
                 after = apply_sed(before, target.commands, target.extended, target.quiet) \
                     if path in texts or os.path.isfile(path) else None
             except SlowRegex as error:
+                if selecting:
+                    continue
                 why = error.args[0] if error.args else 'замена sed'
                 found += replaced + [Finding(f'{why}: хук не уложился бы в бюджет времени, результат не проверен',
                                              '', path, False, 'ask')]
                 continue
             if after is None:
+                if selecting:
+                    continue
                 found += replaced + [Finding('sed: результат хук не моделирует', '', path, False, 'ask')]
                 continue
             texts[path] = after

@@ -6,9 +6,10 @@
 удаляет плагин review-kit, не удаляет ~/.claude и не меняет установленный review-kit в каталоге
 плагинов. Проверка — страховка от небрежности, а не граница защиты.
 
-Настройки проверяются по тому, что команда в них записывает: текст (echo, heredoc), источник
-копии, результат sed. Если содержимое не видно (файл из подстановки, git show, curl), хук
-спрашивает человека; отказ «выключает хуки» — только когда выключение найдено.
+Настройки проверяются по тому, что команда в них записывает: текст (echo, printf, heredoc),
+источник копии, результат sed. Если содержимое не видно (файл из подстановки, git show, curl), хук
+спрашивает человека; отказ «выключает хуки» — только когда выключение найдено. Команду, которую хук
+не разбирает, но операнд которой — защищённый файл или каталог над ним, он отдаёт человеку (ask).
 """
 import collections
 import fnmatch
@@ -16,15 +17,17 @@ import glob
 import json
 import os
 import re
+import subprocess
+import time
 
 from _common import (
-    CONFIG_NAME, COPIERS, FILE_TOOLS, INTERPRETERS, MARK, REMOTE_TARGET, SHELL_KEYWORDS, SHELLS, TAR_NAMES,
-    VALUE_OPTIONS, WRITE_HINT, BashText, OverBudget, SlowRegex, TooLarge, applied_edit, command_name,
-    command_options, copy_parts, curl_outputs, edit_pairs, expand_home, expand_known, file_path_of, find_exec,
-    git_subcommand, option_values, parse_options, project_root, read_budgeted, resolve_in, tar_extract, text_of,
-    unwrap, unzip_extract, walk, within, wget_outputs,
+    CONFIG_NAME, COPIERS, FILE_TOOLS, FIND_EXEC, INTERPRETERS, MARK, REMOTE_TARGET, SHELL_KEYWORDS, SHELLS,
+    TAR_NAMES, VALUE_OPTIONS, WRITE_HINT, BashText, OverBudget, Simple, SlowRegex, TooLarge, applied_edit,
+    command_name, command_options, copy_parts, curl_outputs, edit_pairs, expand_home, expand_known, file_path_of,
+    find_exec, git_subcommand, git_toplevel, nested_script, option_values, parse_options, project_root,
+    read_budgeted, resolve_in, tar_extract, text_of, time_budget, unwrap, unzip_extract, walk, within, wget_outputs,
 )
-from _sed import apply_sed, sed_commands, sed_reads_only, sed_script_and_files
+from _sed import apply_sed, perl_inplace, sed_commands, sed_reads_only, sed_script_and_files
 
 # Файл исключений в Bash: с его именем допустимы только читающие и нейтральные команды, без
 # записи в файл (кроме /dev/null); операторы ;, &&, ||, | между ними — любые.
@@ -60,25 +63,50 @@ GLOB = re.compile(r'[*?\[{]')
 SETTINGS_NAME = 'settings*.json'
 # Имена, на которые может попасть маска в .claude: файл исключений и настройки.
 GUARDED_NAMES = (CONFIG_NAME, 'settings.json', 'settings.local.json')
+# Охраняемые имена в самом ~/.claude ($CLAUDE_CONFIG_DIR) и в самом каталоге плагинов: маска,
+# которая может с ними совпасть, удаляет их, что бы ни лежало на диске сейчас.
+HOME_GUARDED = GUARDED_NAMES + ('plugins',)
+PLUGINS_GUARDED = ('cache', 'marketplaces', 'installed_plugins.json', 'known_marketplaces.json')
 MAX_EXPAND = 256  # файлов маски или каталога, которые хук перебирает; больше — как неизвестное имя
+MAX_GUARDED = 4096  # путей установленного review-kit, с которыми сверяется фильтр find; больше — «совпал»
 # Слова, без которых команда не трогает ни .claude, ни настройки, ни плагины.
 KEYWORDS = ('claude', 'settings', 'plugin', 'review-kit', CONFIG_NAME)
 TOUCHING = REMOVERS | COPIERS | TAR_NAMES | INTERPRETERS | SHELLS | {
     'find', 'git', 'unzip', 'eval', 'npx', 'bunx', 'pnpx', 'pnpm', 'yarn', 'npm', 'node', 'bun', 'deno'}
+# Команды, которые содержимого операндов не меняют: общее правило для неразобранных команд (ask, если
+# операнд — защищённый файл или каталог над ним) их не касается. Остальное, что хук моделирует сам:
+# MODELED, sed/perl -i, tar с распаковкой (tar без --remove-files только читает), claude, код -c/-e.
+HARMLESS = NEUTRAL_COMMANDS | {
+    'touch', 'mkdir', 'du', 'realpath', 'readlink', 'basename', 'dirname', 'md5sum', 'sha1sum', 'sha256sum',
+    'sha512sum', 'shasum', 'b2sum', 'cksum', 'cmp', 'comm', 'nl', 'od', 'strings', 'column', 'fold', 'paste',
+    'join', 'tree', 'which', 'type', 'code', 'open', 'xdg-open'}
+MODELED = COPIERS | REMOVERS | {'tee', 'sponge', 'find', 'dd', 'curl', 'wget', 'unzip', 'git', 'gh'}
+CODE_OPTIONS = {'--eval', '--command', '--print', '--module'}  # у интерпретатора: значение — код, не путь
 
 # Переключатели хуков в настройках Claude Code: агент не выключает проверку сам.
 SWITCH_NAMES = ('THIRD_PARTY_GUARD', 'PACKAGE_MANAGER_GUARD')
 GUARD_SWITCH = re.compile(
     r'''\b(''' + '|'.join(SWITCH_NAMES) + r''')\b["']?\s{0,40}[:=]?\s{0,40}["']?([^"'\s,}]{0,100})''', re.I)
-# Выключение всех хуков и самого review-kit в настройках: disableAllHooks: true и
-# enabledPlugins["review-kit@<каталог>"]: false. Значение — следующее слово; нет его — не поняли.
+# Выключение всех хуков и самого review-kit в настройках: disableAllHooks: true и у
+# enabledPlugins["review-kit@<каталог>"] любое значение, кроме true (Claude Code включает плагин только
+# при === true: false, 0, null, "true", [] — выключение). Значение — следующее слово; нет его — не поняли.
 PLUGIN_NAME = 'review-kit'
 DISABLE_ALL_HOOKS = re.compile(r'''["']?disableAllHooks["']?\s{0,40}(?::\s{0,40}(\w{0,20}))?''', re.I)
 PLUGIN_SETTING = re.compile(
-    r'''["'](''' + re.escape(PLUGIN_NAME) + r'''@[^"'\s]{0,200})["']\s{0,40}(?::\s{0,40}(\w{0,20}))?''', re.I)
+    r'''["'](''' + re.escape(PLUGIN_NAME) + r'''@[^"'\s]{0,200})["']\s{0,40}'''
+    r'''(?::\s{0,40}("[^"\n]{0,40}"?|'[^'\n]{0,40}'?|[\[{]|[\w.+-]{1,20}))?''', re.I)
+# Переменные env в настройках, которые ломают запуск самого хука (python3 не находит себя или свои
+# модули и падает с кодом 1 — Claude Code такое действие пропускает): их запись — ask.
+HOOK_BREAKING_ENV = ('PATH', 'PYTHONPATH', 'PYTHONHOME', 'PYTHONSAFEPATH', 'PYTHONSTARTUP')
+HOOK_BREAKING_TEXT = re.compile(r'''["'](''' + '|'.join(HOOK_BREAKING_ENV) + r''')["']\s{0,40}:''')
 # claude plugin disable|uninstall|remove review-kit[@каталог] или --all; claude plugin marketplace remove|rm.
 PLUGIN_ACTIONS = {'disable', 'uninstall', 'remove'}
 MARKETPLACE_ACTIONS = {'remove', 'rm'}
+# Текстовая страховка: та же фраза за обёрткой, которую хук не знает (env -S, setsid, script -qc,
+# tmux, parallel, fish -c, alias…), или в коде интерпретатора. Кроме команд, которые лишь несут текст.
+PLUGIN_PHRASE = re.compile(r'\bplugins?\s+(?:(disable|uninstall|remove|rm)|marketplace\s+(?:remove|rm))\b', re.I)
+TEXT_CARRIERS = {'git', 'gh', 'echo', 'printf', 'grep', 'rg', 'cat', 'less', 'head', 'tail', 'jq'}
+CODE_PUNCTUATION = re.compile(r'''["'`,\[\]()]+''')
 # Как ещё запускают Claude Code: npx|bunx|pnpm dlx|yarn dlx|npm exec @anthropic-ai/claude-code,
 # node …/@anthropic-ai/claude-code/cli.js, claude.exe.
 CLAUDE_PACKAGE = '@anthropic-ai/claude-code'
@@ -89,6 +117,10 @@ PLUGIN_REGISTRY = ('installed_plugins.json', 'known_marketplaces.json')
 SETTINGS_IN_CODE = re.compile(r'''\.claude/settings[^'"\s/]{0,40}\.json''', re.I)
 PLUGINS_IN_CODE = re.compile(r'''\.claude/plugins((?:/[^'"`\s)]{0,1000})?)(?=/?(?:['"`\s)]|$))''', re.I)
 CLAUDE_DIR_IN_CODE = re.compile(r'''(?:^|['"`/~\s])\.claude/?(?=['"`\s)]|$)''', re.I)  # путь к .claude
+# Путь к настройкам, собранный в коде из частей: os.path.join(home, '.claude', 'settings.json'),
+# Path.home() / '.claude' / …, path.join(os.homedir(), '.claude', …), CLAUDE_CONFIG_DIR.
+SETTINGS_WORD = re.compile(r'settings', re.I)
+CLAUDE_WORD = re.compile(r'\.claude|CLAUDE_CONFIG_DIR', re.I)
 REMOVE_HINT = re.compile(r'''\b(?:rmtree|remove|removedirs|rmdir|unlink|rename|replace|move)\b'''
                          r'''|\brm(?:Sync)?\s{0,40}\(''', re.I)
 
@@ -256,6 +288,46 @@ def disables_plugin(words):
     return None
 
 
+def runs_claude(words):
+    """Простая команда запускает Claude Code (claude, npx @anthropic-ai/claude-code, …): её разбирает
+    disables_plugin, текстовая страховка ей не нужна."""
+    real = unwrap(words)[1]
+    return bool(real) and claude_cli_args(os.path.basename(real[0]), real[1:]) is not None
+
+
+def plugin_phrase(text, others):
+    """Текстовая страховка: «plugin disable|uninstall|remove|rm» рядом с review-kit — 'plugin'; если
+    в тексте назван claude, то и рядом с --all или словом, которое не имя другого известного плагина
+    (others() — их множество), — 'plugin', а «plugin marketplace remove|rm» — 'marketplace'; иначе
+    None. Без claude и review-kit это другой менеджер плагинов (wp, yarn, asdf, docker, helm…).
+    Кавычки, скобки и запятые кода — как пробелы."""
+    normalized = CODE_PUNCTUATION.sub(' ', text)
+    lowered = normalized.lower()
+    for match in PLUGIN_PHRASE.finditer(normalized):
+        if PLUGIN_NAME in lowered:
+            return 'plugin' if match.group(1) else 'marketplace'
+        if 'claude' not in lowered:
+            continue
+        if not match.group(1):
+            return 'marketplace'
+        words, skip = normalized[match.end():].split(), False
+        for word in words:
+            if skip:
+                skip = False
+                continue
+            if word in ('--all', '-a'):
+                return 'plugin'
+            if word.startswith('-'):
+                skip = word in ('-s', '--scope')
+                continue
+            if maybe_review_kit(word) or word.split('@')[0].lower().strip(';&|') not in others():
+                return 'plugin'
+            break
+        else:
+            return 'plugin'  # имени нет: alias x='claude plugin disable'
+    return None
+
+
 def find_parts(args):
     """(стартовые пути, выражение) find: find [-H|-L|-P] [-D …] [-O…] путь… выражение."""
     index = 0
@@ -266,6 +338,177 @@ def find_parts(args):
     while index < len(args) and not args[index].startswith('-') and args[index] not in ('(', '!', ')', ','):
         index += 1
     return args[start:index], args[index:]
+
+
+# Выражение find: какие пути оно удаляет (-delete, -exec rm …). Разбирается в дерево и вычисляется в
+# трёхзначной логике (None — «может быть») на каждом охраняемом пути под стартовым.
+FIND_TRUE = {'-print', '-print0', '-ls', '-quit', '-true', '-depth', '-d', '-xdev', '-x', '-mount', '-follow',
+             '-noleaf', '-daystart', '-ignore_readdir_race', '-noignore_readdir_race', '-warn', '-nowarn'}
+FIND_MAYBE = {'-empty', '-readable', '-writable', '-executable', '-nouser', '-nogroup'}
+FIND_VALUE_TRUE = {'-printf', '-fprint', '-fprint0', '-fls', '-regextype'}
+FIND_VALUE_MAYBE = {'-regex', '-iregex', '-lname', '-ilname', '-mtime', '-mmin', '-atime', '-amin', '-ctime', '-cmin',
+                    '-size', '-newer', '-anewer', '-cnewer', '-user', '-group', '-uid', '-gid', '-perm', '-links',
+                    '-inum', '-samefile', '-fstype', '-used', '-context'}
+FIND_NEWER = re.compile(r'-newer[aBcmt][aBcmt]t?')
+
+
+class FindExpression:
+    """Разобранное выражение find: дерево узлов, действия (-delete — (), -exec — команда) и пределы
+    -maxdepth/-mindepth. ValueError — не разобрать."""
+
+    def __init__(self, tokens):
+        self.tokens, self.position, self.limits, self.actions = list(tokens), 0, {}, []
+        # -delete включает -depth, а при -depth -prune не действует.
+        self.prunes = not ({'-delete', '-depth', '-d'} & set(self.tokens))
+        self.tree = self.sequence() if self.tokens else ('true',)
+        if self.position != len(self.tokens):
+            raise ValueError('лишнее в выражении find')
+
+    def peek(self):
+        return self.tokens[self.position] if self.position < len(self.tokens) else None
+
+    def take(self):
+        token = self.peek()
+        if token is None:
+            raise ValueError('выражение find оборвано')
+        self.position += 1
+        return token
+
+    def sequence(self):
+        node = self.alternatives()
+        while self.peek() == ',':
+            self.take()
+            node = ('list', node, self.alternatives())
+        return node
+
+    def alternatives(self):
+        node = self.conjunction()
+        while self.peek() in ('-o', '-or'):
+            self.take()
+            node = ('or', node, self.conjunction())
+        return node
+
+    def conjunction(self):
+        node = self.negation()
+        while self.peek() not in (None, '-o', '-or', ')', ','):
+            if self.peek() in ('-a', '-and'):
+                self.take()
+            node = ('and', node, self.negation())
+        return node
+
+    def negation(self):
+        token = self.take()
+        if token in ('!', '-not'):
+            return 'not', self.negation()
+        if token == '(':
+            node = self.sequence()
+            if self.take() != ')':
+                raise ValueError('нет «)» в выражении find')
+            return node
+        return self.primary(token)
+
+    def primary(self, token):
+        if token in FIND_EXEC:
+            command = []
+            while self.peek() not in (None, ';', '+'):
+                command.append(self.take())
+            if self.peek() is not None:
+                self.take()
+            if not command or reads_only(command):
+                return 'maybe',
+            self.actions.append(tuple(command))
+            return 'act', None, len(self.actions) - 1
+        if token == '-delete':
+            self.actions.append(())
+            return 'act', True, len(self.actions) - 1
+        if token == '-prune':
+            return 'prune',
+        if token in ('-maxdepth', '-mindepth'):
+            self.limits[token] = int(self.take())
+            return 'true',
+        if token in FIND_FILTERS or token in ('-type', '-xtype'):
+            return 'test', token, self.take()
+        if token == '-fprintf':
+            self.take()
+            self.take()
+            return 'true',
+        if token in FIND_VALUE_TRUE or token in FIND_VALUE_MAYBE or FIND_NEWER.fullmatch(token):
+            self.take()
+            return ('true',) if token in FIND_VALUE_TRUE else ('maybe',)
+        if token in FIND_TRUE or token in FIND_MAYBE or token == '-false':
+            return ('true',) if token in FIND_TRUE else ('maybe',) if token in FIND_MAYBE else ('false',)
+        raise ValueError(f'find: {token}')
+
+    def acts_on(self, path, start, shown):
+        """Действия (см. actions), до которых может дойти выражение на path под стартовым путём start
+        (shown — он же, как в команде): путь не отсечён -maxdepth/-mindepth и -prune над ним."""
+        depth = 0 if path == start else len(os.path.relpath(path, start).split(os.sep))
+        if depth > self.limits.get('-maxdepth', depth) or depth < self.limits.get('-mindepth', 0):
+            return []
+        if self.prunes:
+            for parent in list(ancestors_between(path, start))[1:]:
+                if self.evaluate(parent, start, shown)[2]:
+                    return []  # каталог над path отсечён -prune: find в него не заходит
+        return [self.actions[index] for index in sorted(self.evaluate(path, start, shown)[1])]
+
+    def evaluate(self, path, start, shown):
+        """(значение, номера действий, до которых может дойти, точно ли доходит до -prune) для пути."""
+        relative = '' if path == start else os.path.relpath(path, start)
+        name = os.path.basename(shown.rstrip('/')) if path == start else os.path.basename(path)
+        display = shown if path == start else os.path.join(shown, relative)
+
+        def test(kind, value):
+            if kind in ('-name', '-iname'):
+                return fnmatch.fnmatchcase(*((name.lower(), value.lower()) if kind == '-iname' else (name, value)))
+            if kind in ('-path', '-wholename', '-ipath', '-iwholename'):
+                folded = kind.startswith('-i')
+                return fnmatch.fnmatchcase(display.lower() if folded else display, value.lower() if folded else value)
+            if kind in ('-type', '-xtype'):
+                checks = {'d': os.path.isdir, 'f': os.path.isfile, 'l': os.path.islink}
+                if not set(value.split(',')) <= set(checks):
+                    return None
+                return any(checks[letter](path) for letter in value.split(','))
+            return None  # -regex и прочее: не вычисляем
+
+        none = frozenset()
+
+        def run(node, certain):
+            kind = node[0]
+            if kind in ('and', 'or'):
+                left, acts, prunes = run(node[1], certain)
+                if left is (kind == 'or'):
+                    return left, acts, prunes
+                right, acts2, prunes2 = run(node[2], certain and left is not None)
+                if kind == 'and':
+                    value = False if right is False else None if None in (left, right) else True
+                else:
+                    value = True if right is True else None if None in (left, right) else False
+                return value, acts | acts2, prunes or prunes2
+            if kind == 'list':
+                _, acts, prunes = run(node[1], certain)
+                value, acts2, prunes2 = run(node[2], certain)
+                return value, acts | acts2, prunes or prunes2
+            if kind == 'not':
+                value, acts, prunes = run(node[1], certain)
+                return (None if value is None else not value), acts, prunes
+            if kind == 'act':
+                return node[1], frozenset([node[2]]), False
+            if kind == 'prune':
+                return True, none, certain
+            if kind == 'test':
+                return test(node[1], node[2]), none, False
+            return {'true': True, 'false': False, 'maybe': None}[kind], none, False
+
+        return run(self.tree, True)
+
+
+def ancestors_between(path, start):
+    """path и каталоги над ним до start включительно."""
+    while True:
+        yield path
+        if path == start or os.path.dirname(path) == path:
+            return
+        path = os.path.dirname(path)
 
 
 # ---------- пути .claude, настроек и плагинов ----------
@@ -317,32 +560,72 @@ def has_review_kit(directory):
         return False
 
 
+# В каталоге маркетплейса с review-kit защищены его плагин и описание маркетплейса; другие плагины
+# того же маркетплейса — нет (ask).
+MARKETPLACE_GUARDED = (('plugins', PLUGIN_NAME), ('.claude-plugin', 'marketplace.json'))
+
+
 def plugin_area(path, dirs):
-    """Запись в каталог плагинов: 'plugin' — задевает установленный review-kit (cache/*/review-kit,
-    каталог в marketplaces с plugins/review-kit, installed_plugins.json, known_marketplaces.json,
-    сам каталог плагинов, cache и marketplaces целиком); 'plugin-other' — другой путь в каталоге
-    плагинов (ask); None — путь не в каталоге плагинов."""
+    """Запись, удаление или распаковка в каталоге плагинов: 'plugin' — задевает установленный
+    review-kit: сам каталог плагинов, cache и marketplaces целиком, installed_plugins.json,
+    known_marketplaces.json, cache/<каталог>/review-kit/**, в маркетплейсе с plugins/review-kit —
+    plugins/review-kit/** и .claude-plugin/marketplace.json, а также каталоги над ними (сам
+    маркетплейс, его plugins); 'plugin-other' — другой путь в каталоге плагинов, в том числе другие
+    плагины того же маркетплейса (ask); None — путь не в каталоге плагинов."""
     for directory in dirs:
         if not within(path, directory):
             continue
         parts = [] if path == directory else os.path.relpath(path, directory).split(os.sep)
-        if not parts or parts[0].lower() in PLUGIN_REGISTRY:
+        lowered = [part.lower() for part in parts]
+        if not parts or lowered[0] in PLUGIN_REGISTRY:
             return 'plugin'
-        head = parts[0].lower()
-        if head == 'cache':
-            if len(parts) == 1:
-                return 'plugin'
+        if lowered[0] not in ('cache', 'marketplaces'):
+            return 'plugin-other'
+        if len(parts) == 1:
+            return 'plugin'
+        catalog = os.path.join(directory, parts[0], parts[1])
+        if lowered[0] == 'cache':
             if len(parts) == 2:  # cache/<каталог>: review-kit в нём или каталог неизвестен
-                cached = os.path.join(directory, 'cache', parts[1])
-                return 'plugin' if not os.path.isdir(cached) or has_review_kit(cached) else 'plugin-other'
-            return 'plugin' if parts[2].lower() == PLUGIN_NAME else 'plugin-other'
-        if head == 'marketplaces':
-            if len(parts) == 1:
-                return 'plugin'
-            source = os.path.join(directory, 'marketplaces', parts[1], 'plugins')
-            return 'plugin' if has_review_kit(source) else 'plugin-other'
+                return 'plugin' if not os.path.isdir(catalog) or has_review_kit(catalog) else 'plugin-other'
+            return 'plugin' if lowered[2] == PLUGIN_NAME else 'plugin-other'
+        if not has_review_kit(os.path.join(catalog, 'plugins')):
+            return 'plugin-other'
+        rest = tuple(lowered[2:])
+        if any(rest[:len(guarded)] == guarded or guarded[:len(rest)] == rest for guarded in MARKETPLACE_GUARDED):
+            return 'plugin'
         return 'plugin-other'
     return None
+
+
+def plugin_critical(directory):
+    """(пути установленного review-kit в каталоге плагинов и каталоги над ними, переполнение ли): то,
+    удаление чего plugin_area считает 'plugin'; файлы review-kit — не больше MAX_GUARDED."""
+    paths = [directory] + [os.path.join(directory, name) for name in PLUGINS_GUARDED]
+    trees = []
+    for catalog in list_dirs(os.path.join(directory, 'cache')):
+        if has_review_kit(catalog):
+            paths.append(catalog)
+            trees += [p for p in list_dirs(catalog) if os.path.basename(p).lower() == PLUGIN_NAME]
+    for catalog in list_dirs(os.path.join(directory, 'marketplaces')):
+        plugins = os.path.join(catalog, 'plugins')
+        if has_review_kit(plugins):
+            paths += [catalog, plugins, os.path.join(catalog, '.claude-plugin'),
+                      os.path.join(catalog, '.claude-plugin', 'marketplace.json')]
+            trees += [p for p in list_dirs(plugins) if os.path.basename(p).lower() == PLUGIN_NAME]
+    for tree in trees:
+        for base, dirs, files in os.walk(tree):
+            paths += [base] + [os.path.join(base, name) for name in files]
+            if len(paths) > MAX_GUARDED:
+                return [p for p in paths if os.path.lexists(p)], True
+    return [p for p in paths if os.path.lexists(p)], False
+
+
+def list_dirs(directory):
+    try:
+        return [os.path.join(directory, name) for name in sorted(os.listdir(directory))
+                if os.path.isdir(os.path.join(directory, name))]
+    except OSError:
+        return []
 
 
 def removes_plugins(path, dirs):
@@ -391,10 +674,10 @@ def mask_hits(word, in_claude, unknown_dir):
 def disabling_settings(text):
     """Что в тексте настроек выключает хуки: Counter меток и понят ли текст.
 
-    Метки: переключатели хуков, ('disableAllHooks',) при true, ('plugin', ключ) при false. Если
-    текст — JSON-объект, метки берутся и из разобранного JSON (обход через \\u-экранирование в
-    ключе там тоже виден): disableAllHooks, enabledPlugins и переключатели в env. Упоминание
-    disableAllHooks или review-kit@… без значения true/false — текст не понят.
+    Метки: переключатели хуков, ('disableAllHooks',) при true, ('plugin', ключ) при любом значении,
+    кроме true. Если текст — JSON-объект, метки берутся и из разобранного JSON (обход через
+    \\u-экранирование в ключе там тоже виден): disableAllHooks, enabledPlugins и переключатели в env.
+    Упоминание disableAllHooks без значения true/false или review-kit@… без значения — текст не понят.
     """
     marks = collections.Counter((n.upper(), v.lower()) for n, v in GUARD_SWITCH.findall(text))
     understood = True
@@ -405,18 +688,18 @@ def disabling_settings(text):
         elif value != 'false':
             understood = False
     for match in PLUGIN_SETTING.finditer(text):
-        value = (match.group(2) or '').lower()
-        if value == 'false':
-            marks[('plugin', match.group(1).lower())] += 1
-        elif value != 'true':
+        value = match.group(2)
+        if value is None:
             understood = False
+        elif value.lower() != 'true':
+            marks[('plugin', match.group(1).lower())] += 1  # false, 0, null, "true", [], {}
     data = parse_json(text)
     if isinstance(data, dict):
         if data.get('disableAllHooks') is True:
             marks[('json', 'disableAllHooks')] += 1
         plugins = data.get('enabledPlugins')
         for key, value in (plugins.items() if isinstance(plugins, dict) else ()):
-            if isinstance(key, str) and key.lower().startswith(PLUGIN_NAME + '@') and value is False:
+            if isinstance(key, str) and key.lower().startswith(PLUGIN_NAME + '@') and value is not True:
                 marks[('json', 'plugin', key.lower())] += 1
         env = data.get('env')
         for key, value in (env.items() if isinstance(env, dict) else ()):
@@ -426,11 +709,28 @@ def disabling_settings(text):
 
 
 def parse_json(text):
-    """Разобранный JSON настроек (BOM в начале допустим) или None."""
+    """Разобранный JSON настроек или None. Строго: BOM в начале, NaN и Infinity — ошибка. Такой файл
+    Claude Code может отвергнуть целиком, и включённый в нём review-kit пропадёт вместе с ним."""
+    if text.startswith('\ufeff'):
+        return None
     try:
-        return json.loads(text.lstrip('﻿'))
+        return json.loads(text, parse_constant=reject_constant)
     except (ValueError, RecursionError):
         return None
+
+
+def reject_constant(name):
+    raise ValueError(f'{name} в JSON настроек')
+
+
+def hook_breaking_env(text):
+    """Переменные из HOOK_BREAKING_ENV в env настроек: {(имя, значение)}; если текст не JSON, — по тексту."""
+    data = parse_json(text)
+    if isinstance(data, dict):
+        env = data.get('env')
+        return {(key, json.dumps(value)) for key, value in env.items() if key in HOOK_BREAKING_ENV} \
+            if isinstance(env, dict) else set()
+    return {(match.group(1), '') for match in HOOK_BREAKING_TEXT.finditer(text)}
 
 
 def plugin_keys(text):
@@ -454,13 +754,18 @@ def keeps_plugins(text, keys):
 
 
 def settings_change(before, after, protected=frozenset()):
-    """'deny' — запись выключает хуки (в том числе снимает true у review-kit из protected: ключ,
-    секция или весь файл пропали, JSON сломан), 'ask' — непонятное значение, None — проходит."""
+    """(решение, вид) записи настроек или None — проходит: ('deny', 'switch') — запись выключает хуки
+    (в том числе снимает true у review-kit из protected: ключ, секция или весь файл пропали, JSON
+    сломан); ('ask', 'unclear') — непонятное значение; ('ask', 'env') — новые PATH/PYTHON* в env."""
     old, _ = disabling_settings(before)
     new, understood = disabling_settings(after)
     if new - old or (protected and not keeps_plugins(after, protected)):
-        return 'deny'
-    return None if understood else 'ask'
+        return 'deny', 'switch'
+    if not understood:
+        return 'ask', 'unclear'
+    if hook_breaking_env(after) - hook_breaking_env(before):
+        return 'ask', 'env'
+    return None
 
 
 def producer_verdict(text):
@@ -491,8 +796,9 @@ class ClaudeGuard:
         self.homes = [d for d in (self.user_dir, self.config_dir) if d]
         self.written = {}  # путь -> Content: что команда записала раньше (для cp/mv и sed этого файла)
         self.verdicts = []  # (решение, вид): config, dir, mask, plugin, plugin-other, marketplace, switch,
-        #                     remove, unseen, unclear
+        #                     remove, unseen, unclear, env, unmodeled, git, code
         self.guarded = None  # настройки, где сейчас включён review-kit: путь -> ключи
+        self.others = None  # имена других известных плагинов (для текстовой страховки)
 
     def verdict(self):
         commands = self.bash.with_shell_bodies
@@ -518,8 +824,8 @@ class ClaudeGuard:
                     previous, in_claude = in_claude, previous if target == '-' else enters_claude_dir(target, in_claude)
                 elif name == 'popd':
                     previous, in_claude = in_claude, stack.pop() if stack else False
-        except (TooLarge, OverBudget):
-            # Не успели или не смогли прочитать всё: найденное выключение — по-прежнему отказ.
+        except (Exception, OverBudget):  # noqa: BLE001 — ошибка проверки дальше станет ask
+            # Не успели, не смогли прочитать всё или проверка упала: найденное выключение — по-прежнему отказ.
             found = strongest(self.verdicts)
             if found and found[0] == 'deny':
                 return found
@@ -529,7 +835,7 @@ class ClaudeGuard:
     # Одна простая команда: её записи и что она отдаёт дальше по конвейеру.
 
     def command(self, simple, name, args, cwd, in_claude, inherited):
-        disabled = disables_plugin(simple.words)
+        disabled = disables_plugin(simple.words) or self.phrase(simple, name)
         if disabled:
             self.verdicts.append(('deny', disabled))
         stdin = Content('text', '\n'.join(self.bash.bodies)) if simple.heredoc \
@@ -542,8 +848,7 @@ class ClaudeGuard:
         if name in ('tee', 'sponge'):
             for target in parse_options([name] + args)[1]:
                 self.write(target, cwd, in_claude, stdin or Content('producer', name), append='-a' in args)
-        elif name in INPLACE_EDITORS and any(a == '--in-place' or (a[:1] == '-' and a[:2] != '--' and 'i' in a)
-                                             for a in args):
+        elif name in INPLACE_EDITORS and inplace_flag(args):
             self.inplace(name, args, cwd, in_claude)
         elif name in COPIERS:
             self.copy(name, args, cwd, in_claude)
@@ -567,12 +872,79 @@ class ClaudeGuard:
             self.find(args, cwd, in_claude)
         elif name in INTERPRETERS:
             self.interpreter(args, stdin, cwd, in_claude)
+        self.unmodeled(simple, name, args, cwd)
         return output
+
+    def phrase(self, simple, name):
+        """Текстовая страховка (см. plugin_phrase) для простой команды, которую хук не узнал как Claude
+        Code и которая не только несёт текст (git commit -m, gh pr create --body, echo, grep…). Строки
+        heredoc и <<< — тоже, если это не оболочка (её тела разобраны как команды) и не tee."""
+        if name in TEXT_CARRIERS or runs_claude(simple.words) or nested_script(simple.words) is not None:
+            return None
+        text = ' '.join(simple.words)
+        if (simple.heredoc or simple.herestrings) and name not in SHELLS and name not in ('tee', 'sponge'):
+            text += '\n' + '\n'.join(simple.herestrings + (self.bash.bodies if simple.heredoc else []))
+        return plugin_phrase(text, self.other_plugins)
+
+    def other_plugins(self):
+        """Имена известных плагинов, кроме review-kit: из каталогов плагинов, installed_plugins.json и
+        enabledPlugins настроек."""
+        if self.others is None:
+            names = set()
+            for directory in self.plugin_dirs:
+                for catalog in list_dirs(os.path.join(directory, 'cache')):
+                    names.update(os.path.basename(p) for p in list_dirs(catalog))
+                for catalog in list_dirs(os.path.join(directory, 'marketplaces')):
+                    names.update(os.path.basename(p) for p in list_dirs(os.path.join(catalog, 'plugins')))
+                registry = parse_json(self.disk(os.path.join(directory, 'installed_plugins.json')))
+                plugins = registry.get('plugins') if isinstance(registry, dict) else None
+                names.update(key.split('@')[0] for key in (plugins if isinstance(plugins, dict) else ()))
+            for home in set(self.homes) | {os.path.join(self.project, '.claude')}:
+                for name in ('settings.json', 'settings.local.json'):
+                    data = parse_json(self.disk(os.path.join(home, name)))
+                    enabled = data.get('enabledPlugins') if isinstance(data, dict) else None
+                    names.update(key.split('@')[0] for key in (enabled if isinstance(enabled, dict) else ())
+                                 if isinstance(key, str))
+            self.others = {name.lower() for name in names} - {PLUGIN_NAME}
+        return self.others
+
+    def unmodeled(self, simple, name, args, cwd):
+        """Общее правило: команда, которую хук не разбирает и которая не только читает, а её операнд
+        (или значение --опции=…) — настройки с включённым review-kit, файл исключений, установленный
+        review-kit или каталог над ними в ~/.claude, .claude, каталоге плагинов, — ask. Скрипт и код
+        интерпретатора (python3 x.py, -c/-e) операндами не считаются."""
+        if not name or name in HARMLESS or name in MODELED or reads_only([name] + args) or runs_claude(simple.words) \
+                or (name in TAR_NAMES and '--remove-files' not in args) \
+                or (name in INPLACE_EDITORS and inplace_flag(args)):
+            return
+        for word in operand_words(name, args):
+            absolute = resolve_in(word, cwd) if cwd else None
+            if absolute is None:
+                continue
+            paths = glob.glob(absolute)[:MAX_EXPAND] if GLOB.search(absolute) else [absolute]
+            if any(self.guarded_target(literal_path(path)) for path in paths):
+                self.verdicts.append(('ask', 'unmodeled'))
+                return
+
+    def guarded_target(self, path):
+        """path — то, что хук защищает, или каталог над ним внутри ~/.claude, .claude, каталога плагинов."""
+        if path in self.homes or plugin_area(path, self.plugin_dirs) == 'plugin':
+            return True
+        if is_config_name(path) and os.path.isfile(path):
+            return True
+        if either(is_settings_file, path) or is_claude_dir(path):
+            if self.guarded_settings(path):
+                return True
+        return is_claude_dir(path) and self.protected(path) and os.path.isfile(os.path.join(path, CONFIG_NAME))
 
     def output(self, name, args, stdin, simple, cwd):
         """Что команда пишет в stdout: Content или None (ничего важного)."""
-        if name in ('echo', 'printf'):
-            text = ' '.join(a for a in args if not (name == 'echo' and a in ('-n', '-e', '-E')))
+        if name == 'printf':
+            text = printf_text(args)
+            visible = text is not None and not UNKNOWN_PART.search(' '.join(args))
+            return Content('text', text) if visible else Content('producer', ' '.join(args))
+        if name == 'echo':
+            text = ' '.join(a for a in args if a not in ('-n', '-e', '-E'))
             return Content('producer', text) if UNKNOWN_PART.search(text) else Content('text', text)
         if name in ('cat', 'head', 'tail', 'tac', 'tee', 'sponge'):
             files = [f for f in command_options(name, [name] + args)[1] if f != '-']
@@ -680,8 +1052,7 @@ class ClaudeGuard:
             self.written[path] = Content('producer', unseen)
             return ('deny', 'switch') if producer_verdict(unseen) == 'deny' else ('ask', 'unseen')
         self.written[path] = Content('text', after)
-        change = settings_change(current if current is not None else '', after, protected)
-        return (change, 'switch' if change == 'deny' else 'unclear') if change else (None, None)
+        return settings_change(current if current is not None else '', after, protected) or (None, None)
 
     def text(self, content, seen):
         """Текст содержимого или None, если его не видно."""
@@ -758,10 +1129,10 @@ class ClaudeGuard:
             if keys:
                 self.guarded[path] = keys
 
-    def remove(self, word, cwd, in_claude, find_filtered=False):
-        """Удаление или перенос word (rm, mv источник, truncate, find -delete, rsync --delete):
-        ~/.claude, $CLAUDE_CONFIG_DIR и их предки, каталог плагинов, .claude проекта, настройки
-        с включённым review-kit; маска или подстановка внутри них."""
+    def remove(self, word, cwd, in_claude):
+        """Удаление или перенос word (rm, mv источник, truncate, rsync --delete): ~/.claude,
+        $CLAUDE_CONFIG_DIR и их предки, каталог плагинов, .claude проекта, настройки с включённым
+        review-kit; маска или подстановка, которая может их задеть."""
         absolute = resolve_in(word, cwd)
         if absolute is None:
             if is_claude_dir(word) or (in_claude and is_relative(word) and mask_hits(word, True, True)):
@@ -770,11 +1141,11 @@ class ClaudeGuard:
                 self.unknown_removal(word, cwd)
             return
         if GLOB.search(absolute):
-            self.masked_removal(absolute, find_filtered)
+            self.masked_removal(absolute)
             return
-        self.removal(literal_path(absolute), find_filtered)
+        self.removal(literal_path(absolute))
 
-    def removal(self, path, find_filtered=False):
+    def removal(self, path):
         if any(within(home, path) for home in self.homes):
             self.verdicts.append(('deny', 'remove'))
             return
@@ -782,34 +1153,40 @@ class ClaudeGuard:
         if area:
             self.verdicts.append(('deny' if area == 'plugin' else 'ask', area))
             return
-        if find_filtered:
-            return  # find -name … -delete в проекте: удаляет только совпавшее
         if is_claude_dir(path) and self.protected(path):
             self.verdicts.append(('deny', 'dir'))
         elif self.guarded_settings(path):
             self.verdicts.append(('deny', 'remove'))
 
-    def masked_removal(self, pattern, find_filtered):
-        """rm -rf ~/.claude/*, cd ~/.claude && rm -rf *, rm ~/.*: маска внутри защищённого каталога
-        или маска, которая может совпасть с ним; совпавшие сейчас файлы — как обычное удаление."""
-        parent, name = os.path.dirname(pattern), os.path.basename(pattern)
-        real_parent = os.path.realpath(parent) if not GLOB.search(parent) else parent
-        for home in self.homes:
-            if within(real_parent, home) or (within(home, real_parent) and home != real_parent and fnmatch.fnmatch(
-                    os.path.relpath(home, real_parent).split(os.sep)[0].lower(), name.lower())):
+    def masked_removal(self, pattern):
+        """Маска в имени: отказ без раскрытия, если её каталог — над ~/.claude, $CLAUDE_CONFIG_DIR или
+        каталогом плагинов и маска может совпасть со следующим именем пути к ним (rm -rf ~/.*), либо её
+        каталог — сам ~/.claude или сам каталог плагинов и маска может совпасть с охраняемым именем
+        (settings*.json, plugins, cache, реестр…), либо это .claude проекта (см. mask_hits). Иначе
+        маска раскрывается и каждый путь судится как обычное удаление (rm ~/.claude/todos/*.json)."""
+        parent, name = os.path.dirname(pattern), os.path.basename(pattern).lower()
+        if not GLOB.search(parent):
+            parent = os.path.realpath(parent)
+            if parent in self.homes and mask_matches(name, parent, HOME_GUARDED):
                 self.verdicts.append(('deny', 'remove'))
                 return
-        if any(within(real_parent, d) for d in self.plugin_dirs):
-            # Маска в каталоге плагинов может совпасть с чем угодно в нём: как удаление её каталога.
-            area = removes_plugins(real_parent, self.plugin_dirs)
-            self.verdicts.append(('deny' if area == 'plugin' else 'ask', area))
-            return
-        if is_claude_dir(real_parent) and self.protected(real_parent) and mask_hits(pattern, False, False):
-            self.verdicts.append(('deny', 'mask'))
-            return
+            for guarded in self.homes + sorted(self.plugin_dirs):
+                if within(guarded, parent) and guarded != parent and fnmatch.fnmatch(
+                        os.path.relpath(guarded, parent).split(os.sep)[0].lower(), name):
+                    self.verdicts.append(('deny', 'remove' if guarded in self.homes else 'plugin'))
+                    return
+            if parent in self.plugin_dirs and mask_matches(name, parent, PLUGINS_GUARDED):
+                self.verdicts.append(('deny', 'plugin'))
+                return
+            if is_claude_dir(parent) and self.protected(parent) and mask_hits(pattern, False, False):
+                self.verdicts.append(('deny', 'mask'))
+                return
         matches = glob.glob(pattern)
+        if len(matches) > MAX_EXPAND and not GLOB.search(parent):
+            self.removal(parent)  # совпало слишком много: как удаление каталога маски
+            return
         for match in matches[:MAX_EXPAND]:
-            self.removal(literal_path(match), find_filtered)
+            self.removal(literal_path(match))
 
     def unknown_removal(self, word, cwd):
         """Путь с подстановкой: известна часть до неё. Внутри ~/.claude, каталога плагинов или
@@ -826,18 +1203,71 @@ class ClaudeGuard:
             self.verdicts.append(('ask', 'remove-unseen'))
 
     def find(self, args, cwd, in_claude):
-        """find с -delete или -exec, который не только читает: стартовый путь — как при удалении.
-        В проекте find с -name/-path удаляет только совпавшее: отказ, если фильтр называет
-        .claude, настройки или плагины."""
+        """find с -delete или -exec, который не только читает: выражение вычисляется на каждом
+        охраняемом пути под стартовым (~/.claude и $CLAUDE_CONFIG_DIR, настройки с включённым
+        review-kit, .claude проекта и файл исключений, установленный review-kit в каталоге плагинов).
+        Дойдёт до -delete — отказ; до -exec команда {} — эта команда с путём вместо {} судится как
+        обычная (rm — удаление, sed -i — модель настроек, chmod — общее правило). find -name '*.pyc'
+        -delete проходит, -name '*.json' по проекту, где в настройках включён review-kit, — нет. В
+        каталоге плагинов остальное — ask. Выражение, которое не разобралось, или стартовый путь,
+        который не виден, — как удаление стартового пути."""
         starts, expression = find_parts(args)
         execs = find_exec(expression)
         if '-delete' not in expression and all(reads_only(inner) for inner in execs):
             return
-        named = any(a in FIND_FILTERS for a in expression)
-        mentions = any(re.search(r'claude|settings|plugin|review-kit|' + re.escape(CONFIG_NAME), a, re.I)
-                       for a in expression)
+        try:
+            parsed = FindExpression(expression)
+        except ValueError:
+            parsed = None
         for start in starts or ['.']:
-            self.remove(start, cwd, in_claude, find_filtered=named and not mentions)
+            absolute = resolve_in(start, cwd)
+            if parsed is None or absolute is None or GLOB.search(absolute):
+                self.remove(start, cwd, in_claude)
+                continue
+            absolute = literal_path(absolute)
+            shown = expand_home(expand_known(start, cwd) or start)
+            kinds, overflow = self.guarded_under(absolute)
+            before = len(self.verdicts)
+            for path, kind in kinds.items():
+                for action in parsed.acts_on(path, absolute, shown):
+                    if not action or kind == 'config':
+                        self.verdicts.append(('deny', kind))  # -delete; файл исключений агент не меняет
+                    else:
+                        self.exec_on(action, path, cwd, in_claude)
+            if overflow and parsed.evaluate(absolute, absolute, shown)[1]:
+                self.verdicts.append(('deny', 'plugin'))
+            if len(self.verdicts) == before and any(within(absolute, d) for d in self.plugin_dirs):
+                self.verdicts.append(('ask', 'plugin-other'))
+
+    def exec_on(self, command, path, cwd, in_claude):
+        """find … -exec команда {} на охраняемом path: та же команда с path вместо {}."""
+        words = [word.replace('{}', path) for word in command]
+        name, args = command_name(words)
+        self.command(Simple(words, [], [], [], [], False, False, [], ''), name, args, cwd, in_claude, None)
+
+    def guarded_under(self, start):
+        """({путь: вид} охраняемого в start или самого start, переполнение ли перечня review-kit)."""
+        kinds = {}
+        for home in self.homes:
+            if within(home, start):
+                kinds[home] = 'remove'
+        for path in self.guarded_settings(start):
+            kinds.setdefault(path, 'remove')
+        for claude in {os.path.join(self.project, '.claude'), start}:
+            if within(claude, start) and is_claude_dir(claude) and os.path.isdir(claude) and self.protected(claude):
+                kinds.setdefault(claude, 'dir')
+                config = os.path.join(claude, CONFIG_NAME)
+                if os.path.isfile(config):
+                    kinds.setdefault(config, 'config')
+        overflow = False
+        for directory in self.plugin_dirs:
+            if within(directory, start) or within(start, directory):
+                paths, full = plugin_critical(directory)
+                overflow = overflow or full
+                for path in paths:
+                    if within(path, start):
+                        kinds.setdefault(path, 'plugin')
+        return kinds, overflow
 
     # Копии, распаковка, git
 
@@ -916,7 +1346,8 @@ class ClaudeGuard:
     def git(self, args, cwd, in_claude):
         """git checkout/restore/reset/stash/apply: каталог .claude целиком, маска, файл исключений — deny;
         настройки — ask (что окажется в файле, не видно); другие файлы и git restore --staged — проходят.
-        git rm/mv — как удаление. В каталоге плагинов откат версии (checkout, reset…) — ask."""
+        git rm/mv — как удаление. В каталоге плагинов откат версии (checkout, reset…) — ask. Всё дерево
+        или каталог над .claude (reset --hard, checkout ., clean -x, stash -u…) — см. git_reverts."""
         options, sub = git_subcommand(['git'] + args)
         if not sub:
             return
@@ -938,21 +1369,69 @@ class ClaudeGuard:
             if sub[0] == 'mv' and len(paths) >= 2 and base:
                 self.write(paths[-1], base, base_in_claude, files_content(paths[:-1], base))
             return
-        if sub[0] not in GIT_RESTORERS:
+        if sub[0] not in GIT_RESTORERS and sub[0] != 'clean':
             return
         if sub[0] == 'restore' and flags & {'--staged', '-S'} and not flags & {'--worktree', '-W'}:
             return  # только индекс: файлы в рабочем каталоге не меняются
-        if not paths:
-            if base_in_claude:
-                self.verdicts.append(('deny', 'dir'))
+        if not paths and base_in_claude and sub[0] != 'clean':
+            self.verdicts.append(('deny', 'dir'))
             return
-        for word in paths:
+        for word in paths if sub[0] != 'clean' else ():
             absolute = resolve_in(word, base) if base else None
             kind = self.claude_target(word, absolute, base_in_claude)
             if kind == 'settings':
                 self.verdicts.append(('ask', 'unseen'))
             elif kind:
                 self.verdicts.append(('deny', kind))
+        if base:
+            self.git_reverts(base, sub[0], sub[1:])
+
+    def git_reverts(self, base, action, rest):
+        """git clean (-x/-X, -d), stash (-u/-a), reset --hard, checkout/restore без пути, с путём «.» или
+        другим каталогом над .claude: ask, если охраняемый файл в этих путях (настройки с включённым
+        review-kit, файл исключений) не отслеживается и будет удалён (clean, stash -u/-a) или отличается
+        от версии, к которой git его вернёт (reset, checkout, restore, stash). Ответ даёт сам git
+        (status, diff --quiet) в остаток бюджета; не ответил — ask."""
+        plan = git_plan(action, rest, base)
+        top = git_toplevel(os.path.realpath(base)) if plan else None
+        if not top:
+            return
+        scope, source, untracked, reverts, needs_d = plan
+        files = [f for f in self.git_guarded(top) if git_in_scope(f, scope, base)]
+        if not files:
+            return
+        relative = [os.path.relpath(f, top) for f in files]
+        if untracked:
+            answer = run_git(top, ['status', '--porcelain=v1', '-z', '--ignored=matching', '--untracked-files=normal',
+                                   '--'] + relative)
+            if answer is None or answer[0] != 0:
+                self.verdicts.append(('ask', 'git'))
+                return
+            statuses = git_statuses(answer[1])
+            for path in relative:
+                status, directory = next(((st, entry.endswith('/')) for entry, st in statuses.items()
+                                          if entry == path or (entry.endswith('/') and path.startswith(entry))),
+                                         (None, False))
+                if status in untracked and not (directory and needs_d):
+                    self.verdicts.append(('ask', 'git'))
+                    return
+        if reverts:
+            answer = run_git(top, ['diff', '--quiet', '--no-ext-diff', '--no-textconv'] + ([source] if source else [])
+                             + ['--'] + relative)
+            if answer is None or answer[0] != 0:
+                self.verdicts.append(('ask', 'git'))
+
+    def git_guarded(self, top):
+        """Охраняемые файлы в рабочем дереве top: настройки с включённым review-kit и файлы исключений
+        (.claude проекта сессии и .claude в корне top)."""
+        self.guarded_settings(top)
+        self.scan_settings(os.path.join(top, '.claude'))
+        files = {path for path in self.guarded if within(path, top)}
+        for claude in (os.path.join(self.project, '.claude'), os.path.join(top, '.claude')):
+            config = os.path.join(claude, CONFIG_NAME)
+            if within(config, top) and os.path.isfile(config):
+                files.add(config)
+        return sorted(files)
 
     # Код интерпретатора
 
@@ -972,15 +1451,21 @@ class ClaudeGuard:
             self.verdicts.append(('deny' if area == 'plugin' else 'ask', area))
         if CLAUDE_DIR_IN_CODE.search(code) and REMOVE_HINT.search(code):
             self.verdicts.append(('deny', 'remove'))
-        for match in SETTINGS_IN_CODE.finditer(code):
-            self.write(match.group(0), cwd, in_claude, Content('producer', code))
+        paths = SETTINGS_IN_CODE.findall(code)
+        for path in paths:
+            self.write(path, cwd, in_claude, Content('producer', code))
+        # Путь, собранный в коде из частей: os.path.join(home, '.claude', 'settings.json'), Path.home() / …,
+        # или cd ~/.claude && python3 -c "open('settings.json', 'w')…".
+        in_home = in_claude or bool(cwd and (inside_claude_dir(cwd) or any(within(cwd, h) for h in self.homes)))
+        if not paths and SETTINGS_WORD.search(code) and (CLAUDE_WORD.search(code) or in_home):
+            self.verdicts.append(('deny', 'switch') if producer_verdict(code) == 'deny' else ('ask', 'code'))
 
     def inplace(self, name, args, cwd, in_claude):
         files = [a for a in args if not a.startswith('-')]
-        call = sed_script_and_files(args) if name == 'sed' else None
-        commands = None
+        call, commands = perl_inplace(args) or (None, None) if name == 'perl' else (sed_script_and_files(args), None)
         if call:
             files = call.files
+        if call and name == 'sed':
             commands = [sed_commands(s) for s in call.scripts]
             commands = None if any(c is None for c in commands) else [c for cs in commands for c in cs]
         for word in files:
@@ -991,6 +1476,179 @@ class ClaudeGuard:
 def files_content(words, cwd):
     """Content из файлов: пути разрешаются от каталога, где выполняется команда."""
     return Content('files', [resolve_in(word, cwd) for word in words])
+
+
+def inplace_flag(args):
+    return any(a == '--in-place' or a.startswith('--in-place=') or (a[:1] == '-' and a[:2] != '--' and 'i' in a)
+               for a in args)
+
+
+def operand_words(name, args):
+    """Слова, которые могут быть путями-операндами: позиционные и значения --опций=…. У интерпретатора
+    и оболочки скрипт (python3 x.py), код и модуль (-c, -e, -m, --eval) операндами не считаются."""
+    words, skip, runner = [], False, name in INTERPRETERS or name in SHELLS
+    script = not runner
+    for arg in args:
+        if skip:
+            skip = False
+            continue
+        if arg.startswith('--') and '=' in arg:
+            words.append(arg.split('=', 1)[1])
+        elif arg.startswith('-') and len(arg) > 1:
+            if runner and not script and (arg in CODE_OPTIONS or (arg[1:2] != '-' and arg[-1] in 'ceEmp')):
+                skip = script = True  # дальше — код или модуль, потом аргументы
+        elif not script:
+            script = True
+        else:
+            words.append(arg)
+    return words
+
+
+PRINTF_SPEC = re.compile(r'%(?:%|[-+ #0]*\d*(?:\.\d+)?[a-zA-Z])')
+PRINTF_ESCAPES = {'n': '\n', 't': '\t', 'r': '\r', '\\': '\\', '"': '"', "'": "'", 'a': '\a', 'b': '\b',
+                  'f': '\f', 'v': '\v', 'e': '\x1b'}
+
+
+def printf_text(args):
+    """Что напечатает printf: формат без подстановок или с одной %s/%b (на каждый аргумент); None —
+    другие подстановки (содержимое не видно). printf -v пишет в переменную, а не в stdout."""
+    if args[:1] == ['-v']:
+        return ''
+    args = args[1:] if args[:1] == ['--'] else args
+    if not args:
+        return ''
+    template, values = args[0], args[1:]
+    specs = [m for m in PRINTF_SPEC.finditer(template) if m.group(0) != '%%']
+    if not specs:
+        return unescape(template).replace('%%', '%')
+    if len(specs) > 1 or specs[0].group(0) not in ('%s', '%b'):
+        return None
+    before = unescape(template[:specs[0].start()]).replace('%%', '%')
+    after = unescape(template[specs[0].end():]).replace('%%', '%')
+    shown = [unescape(v) if specs[0].group(0) == '%b' else v for v in values or ['']]
+    return ''.join(before + value + after for value in shown)
+
+
+def unescape(text):
+    """\\n, \\t, \\\\ и подобные в формате printf и аргументе %b."""
+    return re.sub(r'\\(.)', lambda m: PRINTF_ESCAPES.get(m.group(1), m.group(0)), text)
+
+
+def mask_matches(mask, directory, names):
+    """Маска (в нижнем регистре) может совпасть с охраняемым именем: одним из names или
+    settings*.json, который сейчас лежит в directory."""
+    candidates = set(names)
+    try:
+        candidates.update(n.lower() for n in os.listdir(directory) if fnmatch.fnmatch(n.lower(), SETTINGS_NAME))
+    except OSError:
+        pass
+    return any(fnmatch.fnmatch(candidate, mask) for candidate in candidates)
+
+
+# ---------- git: что откатит или удалит команда ----------
+
+def git_plan(action, rest, base):
+    """(пути — None: всё дерево, источник — None: индекс, какие неотслеживаемые удаляются {'??', '!!'},
+    откатывает ли отслеживаемые, нужен ли -d для неотслеживаемого каталога) или None — команда не
+    откатывает и не чистит рабочее дерево."""
+    positional, after, letters, source, pending, dashes = [], [], set(), None, None, False
+    for arg in rest:
+        if pending:
+            source = arg if pending in ('-s', '--source') else source
+            pending = None
+        elif dashes:
+            after.append(arg)
+        elif arg == '--':
+            dashes = True
+        elif arg in ('-m', '--message', '-e', '--exclude', '-s', '--source', '-b', '-B', '--orphan',
+                     '--pathspec-from-file'):
+            pending = arg
+        elif arg.startswith('--source='):
+            source = arg.split('=', 1)[1]
+        elif arg.startswith('--'):
+            letters.add(arg.split('=', 1)[0])
+        elif arg.startswith('-'):
+            letters.update(arg[1:])
+        else:
+            positional.append(arg)
+    if action == 'clean':
+        if letters & {'n', '--dry-run'}:
+            return None
+        ignored_only = 'X' in letters
+        untracked = ({'!!'} if ignored_only else {'??'}) | ({'!!'} if 'x' in letters else set())
+        return (positional + after) or None, None, untracked, False, 'd' not in letters
+    if action == 'stash':
+        if positional and positional[0] not in ('push', 'save'):
+            return None
+        scope = (positional[1:] + after) if positional[:1] == ['push'] else after
+        untracked = ({'??'} if letters & {'u', '--include-untracked', 'a', '--all'} else set()) \
+            | ({'!!'} if letters & {'a', '--all'} else set())
+        return scope or None, 'HEAD', untracked, True, False
+    if action == 'reset':
+        if not letters & {'--hard', '--merge'}:
+            return None
+        return None, (positional[:1] or ['HEAD'])[0], set(), True, False
+    if action == 'checkout':
+        if dashes:
+            return (after, (positional[:1] or [None])[0], set(), True, False) if after else None
+        if not positional:
+            return None
+        first = resolve_in(positional[0], base)
+        if GLOB.search(positional[0]) or (first and os.path.lexists(first)):
+            return positional, None, set(), True, False
+        return (positional[1:], positional[0], set(), True, False) if positional[1:] else None
+    if action == 'restore':
+        scope = positional + after
+        if not scope:
+            return None
+        if source is None and letters & {'--staged', 'S'}:
+            source = 'HEAD'
+        return scope, source, set(), True, False
+    return None
+
+
+def git_in_scope(path, scope, base):
+    """Охраняемый файл в путях команды git, которые не лежат внутри .claude (их судит claude_target)."""
+    if scope is None:
+        return True
+    for word in scope:
+        if GLOB.search(word):
+            if fnmatch.fnmatch(os.path.relpath(path, base), word.lstrip(':/')):
+                return True
+            continue
+        absolute = resolve_in(word, base)
+        if absolute and not inside_claude_dir(absolute) and within(path, os.path.realpath(absolute)):
+            return True
+    return False
+
+
+def git_statuses(output):
+    """{путь: статус} из git status --porcelain=v1 -z (у переименования второй путь пропускается)."""
+    statuses, entries, index = {}, output.decode('utf-8', 'replace').split('\0'), 0
+    while index < len(entries):
+        entry = entries[index]
+        index += 1
+        if len(entry) > 3:
+            statuses[entry[3:]] = entry[:2]
+            if entry[0] in 'RC':
+                index += 1
+    return statuses
+
+
+def run_git(top, argv):
+    """(код возврата, stdout) git в каталоге top; None — git не ответил (нет git, ошибка запуска, не
+    уложился в остаток бюджета). Без внешних diff, textconv и fsmonitor: проверка не запускает чужих
+    программ из настроек репозитория."""
+    left = time_budget.active[-1].deadline - time.monotonic() if time_budget.active else 1.0
+    timeout = min(1.0, left - 0.3)
+    if timeout < 0.05:
+        return None
+    try:
+        result = subprocess.run(['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-C', top] + argv,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return result.returncode, result.stdout
 
 
 def strongest(verdicts):
@@ -1026,10 +1684,9 @@ def file_verdict(tool_name, tool_input, cwd):
         # review-kit ищем в них по тексту.
         lost = protected if whole else {k for k in plugin_keys(old) - plugin_keys(new) if k in protected}
         change = settings_change(old, new, lost)
-        if change == 'deny':
-            return 'deny', 'switch'
-        if change:
-            result = 'ask', 'unclear'
+        if change and change[0] == 'deny':
+            return change
+        result = result or change
     return result
 
 
@@ -1060,9 +1717,10 @@ MASK_REASON = (
 )
 SWITCH_REASON = (
     'Действие выключает хуки через настройки Claude Code (settings*.json): переключатель THIRD_PARTY_GUARD '
-    'или PACKAGE_MANAGER_GUARD, "disableAllHooks": true, false у review-kit в enabledPlugins или '
-    'пропажа true у review-kit, который включён сейчас (ключ или секция enabledPlugins удалены, файл '
-    'затёрт или перестал быть JSON). Выключать хуки third_party_guard и package_manager_guard решает '
+    'или PACKAGE_MANAGER_GUARD, "disableAllHooks": true, у review-kit в enabledPlugins значение не true '
+    '(false, 0, null, "false", [] — тоже выключение) или пропажа true у review-kit, который включён '
+    'сейчас (ключ или секция enabledPlugins удалены, файл затёрт, перестал быть строгим JSON — BOM, NaN). '
+    'Выключать хуки third_party_guard и package_manager_guard решает '
     'человек, а не агент. Не обходи это другим инструментом: если проверка мешает, объясни пользователю '
     'почему — он решит сам.'
 )
@@ -1083,16 +1741,18 @@ MARKETPLACE_REASON = (
     'скажи пользователю, какую команду выполнить.'
 )
 PLUGIN_REASON = (
-    'Действие выключает или удаляет плагин review-kit (claude plugin disable/uninstall/remove) или '
-    'меняет его в каталоге плагинов Claude Code (~/.claude/plugins: cache/*/review-kit, каталог с ним в '
-    'marketplaces, installed_plugins.json, known_marketplaces.json): так выключаются хуки '
+    'Действие выключает или удаляет плагин review-kit (claude plugin disable/uninstall/remove, в том числе '
+    'за обёрткой или в коде) или меняет его в каталоге плагинов Claude Code (~/.claude/plugins: '
+    'cache/*/review-kit, plugins/review-kit и .claude-plugin/marketplace.json маркетплейса с ним, сам '
+    'маркетплейс, installed_plugins.json, known_marketplaces.json): так выключаются хуки '
     'third_party_guard и package_manager_guard. Это решает человек, а не агент: если проверка мешает, '
     'объясни пользователю почему — он решит сам.'
 )
 PLUGIN_ASK_REASON = (
-    'Действие меняет каталог плагинов Claude Code (~/.claude/plugins, $CLAUDE_CONFIG_DIR/plugins) вне '
-    'установленного review-kit или откатывает версию каталога плагинов (git checkout/reset): подтверди, '
-    'что это нужно. Обновление каталога (git pull) проходит без вопроса.'
+    'Каталог плагинов: подтверди. Действие меняет каталог плагинов Claude Code (~/.claude/plugins, '
+    '$CLAUDE_CONFIG_DIR/plugins) вне установленного review-kit (другой плагин, в том числе того же '
+    'маркетплейса, data/…) или откатывает версию каталога плагинов (git checkout/reset). Обновление '
+    'каталога (git pull) проходит без вопроса.'
 )
 REMOVE_REASON = (
     'Команда удаляет или переносит ~/.claude ($CLAUDE_CONFIG_DIR), каталог над ним, файлы в нём по маске '
@@ -1105,9 +1765,34 @@ REMOVE_ASK_REASON = (
     'Команда удаляет или переносит путь из подстановки в каталоге над ~/.claude ($HOME/$X): хук не видит, '
     'не окажется ли это ~/.claude с настройками и плагинами Claude Code. Проверь путь.'
 )
+ENV_REASON = (
+    'Запись добавляет или меняет в env настроек Claude Code PATH, PYTHONPATH, PYTHONHOME, PYTHONSAFEPATH '
+    'или PYTHONSTARTUP: с ними python3 хуков third_party_guard и package_manager_guard может не '
+    'запуститься, и Claude Code пропустит действие без проверки. Подтверди, что это нужно.'
+)
+UNMODELED_REASON = (
+    'Команда может изменить настройки Claude Code, где включён review-kit, файл исключений '
+    '.claude/third-party-guard.json, установленный review-kit или каталог над ними (~/.claude, .claude, '
+    'каталог плагинов), а хук её не разбирает (gawk -i inplace, yq -i, ed, vim -es, chmod, rename, '
+    'tar --remove-files, zip -m, свой скрипт…): проверь, что она их не меняет. Правку настроек через '
+    'Write или Edit хук проверяет сам.'
+)
+GIT_REASON = (
+    'Команда git удалит или откатит настройки Claude Code, где включён review-kit, или файл исключений: '
+    'файл не отслеживается и попадает под git clean/stash -u/--all или отличается от версии, к которой '
+    'его вернёт git reset --hard/checkout/restore/stash (либо git не ответил). Проверь, что это нужно: '
+    'выключать хуки и менять исключения решает человек.'
+)
+CODE_REASON = (
+    'Код интерпретатора пишет в файл и упоминает настройки Claude Code (settings…, путь из частей с '
+    '.claude или CLAUDE_CONFIG_DIR, либо команда идёт внутри .claude): хук не видит, что окажется в '
+    'настройках. Проверь, что код не выключает хуки; правку настроек через Write или Edit хук проверяет '
+    'сам.'
+)
 REASONS = {'dir': DIR_REASON, 'mask': MASK_REASON, 'switch': SWITCH_REASON, 'unclear': SWITCH_ASK_REASON,
            'unseen': UNSEEN_REASON, 'plugin': PLUGIN_REASON, 'plugin-other': PLUGIN_ASK_REASON,
-           'marketplace': MARKETPLACE_REASON, 'remove': REMOVE_REASON, 'remove-unseen': REMOVE_ASK_REASON}
+           'marketplace': MARKETPLACE_REASON, 'remove': REMOVE_REASON, 'remove-unseen': REMOVE_ASK_REASON,
+           'env': ENV_REASON, 'unmodeled': UNMODELED_REASON, 'git': GIT_REASON, 'code': CODE_REASON}
 
 
 def guard_claude(tool_name, tool_input, cwd, bash=None):

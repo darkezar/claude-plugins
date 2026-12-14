@@ -71,6 +71,66 @@
 
 ## review-kit
 
+### 0.10.4
+Итоги ревью №6 PR #8: хуки `third_party_guard.py` и `package_manager_guard.py`. Правила закрывают
+классы, а не перечни.
+- Каталог плагинов: в маркетплейсе с `plugins/review-kit` отказ только для самого
+  `plugins/review-kit/**`, `.claude-plugin/marketplace.json` и удаления/переноса маркетплейса,
+  его `plugins`, `marketplaces`, `cache`, каталога плагинов. Другие плагины того же маркетплейса
+  (`plugins/debug-kit/…`), его `README.md`, `cache/<каталог>/<другой>/…` — `ask` «каталог плагинов:
+  подтверди». Раньше правка соседнего плагина считалась выключением review-kit.
+- Маски при удалении: без раскрытия отклоняется только маска в каталоге над `~/.claude`
+  (`$CLAUDE_CONFIG_DIR`, каталогом плагинов), в самом `~/.claude` или в самом каталоге плагинов,
+  если она может совпасть с охраняемым именем (`settings*.json`, `plugins`, `cache`,
+  `marketplaces`, реестр); в подкаталогах маска раскрывается и судится по путям:
+  `rm ~/.claude/todos/*.json`, `rm -rf ~/.claude/shell-snapshots/*` проходят.
+- `find … -delete`/`-exec rm` вычисляется на каждом охраняемом пути под стартовым (`-name`,
+  `-path`, `-type`, `!`, `-o`, скобки, `-maxdepth`, `-prune`): `find . -name '*.json' -delete` в
+  проекте с включённым review-kit и `find ~ -name '*.py' -delete` — отказ, `find ~ -name '*.pyc'
+  -delete` и `find . -name '*.json' -not -path './.claude/*' -delete` — проходят.
+- Фигурные скобки (`{a,b}`, `{1..3}`, вложенные) раскрываются вне кавычек до разбора слов в обоих
+  хуках (`_common.expand_braces`): `mv ~/.claude/settings.json{,.bak}` — отказ,
+  `cp node_modules/jquery/dist/jquery.{js,min.js} public/js/` — отказ второго хука.
+- Общее правило: команда, которую хук не разбирает и которая не только читает (`gawk -i inplace`,
+  `yq -i`, `json -I`, `ed`, `vim -es`, `rename`, `chmod`, `tar --remove-files`, `zip -m`,
+  `python3 свой.py`), с операндом-настройками, где включён review-kit, файлом исключений,
+  установленным review-kit или каталогом над ними внутри `~/.claude`/`.claude`/каталога плагинов —
+  `ask`. `sed --in-place=суффикс` теперь моделируется.
+- `git reset --hard`, `checkout .`/`-- .`, `restore .`, `stash`, `clean -f`/`-x`/`-X`/`-d`,
+  `stash -u`/`--all` по дереву или каталогу над `.claude` — `ask`, только если охраняемый файл git
+  удалит (не отслеживается) или откатит (отличается от версии в индексе или коммите); это хук
+  спрашивает у самого git (`status`, `diff --quiet`, без внешних diff и fsmonitor) в остаток бюджета.
+- Код интерпретатора, который пишет в файл и упоминает `settings` вместе с `.claude` или
+  `CLAUDE_CONFIG_DIR` (или идёт внутри `.claude`), — `ask` (путь, собранный из частей:
+  `os.path.join(home, '.claude', 'settings.json')`, `Path.home() / …`); видно выключение — отказ.
+- Текстовая страховка: `plugin disable|uninstall|remove|rm` рядом с `review-kit` — отказ за любой
+  обёрткой (`env -S`, `setsid`, `flock`, `script -qc`, `watch`, `parallel`, `fish -c`, `tmux`,
+  `systemd-run`, `alias`) и в коде (`subprocess.run(['claude', 'plugin', …])`); если в тексте назван
+  `claude`, то и рядом с `--all` или неизвестным именем плагина, а также `plugin marketplace remove`.
+  `git`/`gh`/`echo`/`printf`/`grep`/`rg`/`cat`/`less`/`head`/`tail`/`jq` с этим текстом и чужие
+  менеджеры плагинов без `claude` (`wp plugin uninstall`, `yarn plugin remove`) проходят.
+- Настройки: у `review-kit@…` любое значение, кроме `true` (`0`, `null`, `"false"`, `"true"`, `[]`,
+  `{}`), — выключение; JSON разбирается строго (BOM, `NaN`, `Infinity` — файл, который Claude Code
+  может отвергнуть, и включённый review-kit в нём «пропадает»); новые `PATH`, `PYTHONPATH`,
+  `PYTHONHOME`, `PYTHONSAFEPATH`, `PYTHONSTARTUP` в `env` — `ask`; `printf '%s\n' '{…}'` и
+  `printf` без подстановок видны как содержимое (раньше формат попадал в текст и давал ложный
+  отказ), другие форматы — `ask`.
+- `sed`: ссылка на группу, которой нет в образце (`s/a/\1/`), не моделируется (`ask`), а не роняет
+  проверку; сбой проверки дальше в команде не отменяет уже найденный отказ. Строки без
+  литерального начала образца (`<script` в `s#<script.*</script>##`) в оценку перебора не входят.
+  Без `SIGALRM` (Windows, не главный поток) замена с ненулевой оценкой не запускается — сторож на
+  потоке не прервёт `re`, который держит GIL. Скрипт только из `d`/`p`/`q`/`Q`/`=` в веб-файле
+  проходит, если модель невозможна (`sed -i '1d;5,10d'`, `sed -z`).
+- `perl -pi -e 's/…/…/[gi]; …'` по веб-файлу и настройкам моделируется движком `sed` (`$1`, `$&`);
+  `-0777`, флаги `e`/`x`/`s`, переменные — по-прежнему `ask`.
+- README: раздел «Граница защиты» — хук страховка от небрежности, а не граница безопасности;
+  перечислено, что не покрывается (файл, отвергнутый схемой Claude Code, `env`, ломающее запуск
+  хука, файловые MCP-инструменты, managed-настройки и `extraKnownMarketplaces`, нарочные обёртки и
+  алиасы, сторож на Windows во время долгой регулярки).
+- Тесты: круг 6 в `tests/test_review_corpus.py` (142 пробы; корпус проверяет и то, что `ask` — не
+  падение проверки), `tests/test_guard_review6_regressions.py`; тесты вложенного бюджета
+  пропускаются без `setitimer`, порог времени обычного `sed` — 3 с.
+
 ### 0.10.3
 Итоги ревью №5 PR #8: хуки `third_party_guard.py` и `package_manager_guard.py`.
 - Плагин больше не выключается пропажей ключа. Если в `settings*.json` (проекта, `~/.claude`,

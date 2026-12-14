@@ -7,7 +7,7 @@
 import collections
 import re
 
-from _common import MAX_SCAN, SlowRegex, TooLarge, command_options, option_values, time_budget
+from _common import MAX_SCAN, SlowRegex, TooLarge, alarm_usable, command_options, option_values, time_budget
 
 SED_ADDRESS = re.compile(r'''\s*(?:\d+(?:~\d+)?|\$|/(?:\\.|[^/\\\n])*/[IM]{0,2}|\\(.)(?:\\.|(?!\1).)*\1[IM]{0,2})''')
 SED_STEP = re.compile(r'\s*[+~]\d+')
@@ -21,8 +21,11 @@ SED_MODELED = 'dpqQz='
 # «любого знака» .*, .+, .{n,} плюс один). Замер на Python 3.12: (.*)(.*)Z — 1 с на строке в 1000
 # знаков и больше 5 с на 2000, .*Z — 0,02 с на 8000. Повторы класса ([a-z]+, [^"]*, \s*) и литерала
 # ( +) в обычной замене линейны и в оценку не входят. Если оценка суммы по строкам под адресом
-# больше MAX_SED_COST (порядка секунды и больше), замена не запускается (SlowRegex, ask). Всё
-# остальное, что всё же окажется долгим, останавливает внутренний бюджет SED_SECONDS.
+# больше MAX_SED_COST (порядка секунды и больше), замена не запускается (SlowRegex, ask). Строки без
+# литерального начала образца (<script в <script.*</script>) перебор проходит за линейное время и в
+# оценку не входят. Всё остальное, что всё же окажется долгим, останавливает внутренний бюджет
+# SED_SECONDS; без SIGALRM (Windows, не главный поток) его нет, и поток-сторож не прервёт re, который
+# держит GIL: тогда регулярка с ненулевой оценкой не запускается вовсе.
 MAX_SED_COST = 10 ** 9
 SED_SECONDS = 1.0  # одна модель sed (из общего бюджета хука 2,5 с): дольше — ask
 # -z/--null-data и -s/--separate меняют, что sed считает строкой: построчная модель им не верна.
@@ -167,6 +170,13 @@ def sed_commands(script):
 
 
 SedCall = collections.namedtuple('SedCall', 'scripts files extended unmodeled quiet')
+# Скрипт только отбирает строки (d, p, q, Q, =; без s, a/i/c, w, r, e, y): в файл он ничего не добавляет.
+SELECTING = 'dpqQ='
+
+
+def only_selects(commands):
+    """Скрипт sed (список команд sed_commands) только удаляет или печатает строки."""
+    return bool(commands) and all(command[0] in SELECTING for command in commands)
 
 
 def sed_script_and_files(args):
@@ -186,6 +196,125 @@ def sed_script_and_files(args):
     unmodeled = next(iter(sorted(names & UNMODELED_OPTIONS)), '')
     quiet = bool(names & {'-n', '--quiet', '--silent'}) or bool(scripts and re.match(r'#n(?:\n|$)', scripts[0]))
     return SedCall(scripts, files, bool(names & {'-E', '-r', '--regexp-extended'}), unmodeled, quiet)
+
+
+# ---------- perl -pi -e 's/…/…/' ----------
+# Простые замены perl по строкам моделируются тем же движком, что sed -E: регулярки perl близки к
+# ERE. Флаги e/ee/x/s/m, переменные в образце или замене, \U/\L, другие опции (-0, -n, -a) и
+# любой другой код — None: хук спрашивает человека.
+
+PERL_FLAGS = re.compile(r'[gi]*')
+PERL_DELIMITER = re.compile(r'[^\w\s{}()\[\]<>\\]')
+
+
+def perl_inplace(args):
+    """(SedCall, команды) для perl -pi -e 's/a/b/g; s#c#d#' файлы…; None — не только такие замены."""
+    code, files, printing, inplace, index = [], [], False, False, 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if arg == '--':
+            files += args[index:]
+            break
+        if not arg.startswith('-') or arg == '-':
+            if not code:
+                return None  # perl скрипт.pl: код в файле
+            files.append(arg)
+            continue
+        for position, letter in enumerate(arg[1:], 1):
+            if letter == 'i':
+                inplace = True
+                break  # -i.bak: дальше — суффикс копии
+            if letter in 'eE':
+                value = arg[position + 1:] or (args[index] if index < len(args) else None)
+                if value is None:
+                    return None
+                index += 0 if arg[position + 1:] else 1
+                code.append(value)
+                break
+            if letter == 'p':
+                printing = True
+            elif letter not in 'lw':
+                return None  # -n, -0, -a, -F, -M, -s, -x…: построчной модели не соответствует
+    if not (printing and inplace and code and files):
+        return None
+    commands = []
+    for script in code:
+        parsed = perl_substitutions(script)
+        if parsed is None:
+            return None
+        commands += parsed
+    return SedCall(code, files, True, '', False), commands
+
+
+def perl_substitutions(script):
+    """Команды ('s', образец, замена, флаги, '') из кода perl, где только s/…/…/[gi] через «;»."""
+    result, position, size = [], 0, len(script)
+    while position < size:
+        if script[position] in ' \t\n;':
+            position += 1
+            continue
+        if script[position] != 's' or position + 1 >= size or not PERL_DELIMITER.match(script[position + 1]):
+            return None
+        delimiter = script[position + 1]
+        pattern = sed_split(script, position + 2, delimiter)
+        replacement = pattern and sed_split(script, pattern[1], delimiter)
+        if not replacement:
+            return None
+        flags = PERL_FLAGS.match(script, replacement[1])
+        position = flags.end()
+        if position < size and script[position] not in ' \t\n;':
+            return None  # флаги e, x, s, m, r… или код после замены
+        regex = perl_pattern(pattern[0])
+        sed_replacement_text = perl_replacement(replacement[0])
+        if regex is None or sed_replacement_text is None:
+            return None
+        result.append(('s', regex, sed_replacement_text, flags.group(0).replace('i', 'I'), ''))
+    return result
+
+
+def perl_pattern(pattern):
+    """Образец perl как ERE для sed_regex; None — переменная ($x, @x) или то, что ERE не выразит."""
+    out, position = [], 0
+    while position < len(pattern):
+        char = pattern[position]
+        following = pattern[position + 1:position + 2]
+        if char == '\\' and following:
+            out.append({'d': '[0-9]', 'D': '[^0-9]'}.get(following, char + following))
+            position += 2
+            continue
+        variable = following.isalnum() or following in '_{'
+        if (char == '$' and following and following not in ')|') or (char == '@' and following and variable):
+            return None
+        out.append(char)
+        position += 1
+    return ''.join(out)
+
+
+def perl_replacement(replacement):
+    """Замена perl ($1, ${1}, $&, \\n) как замена sed (\\1, &); None — переменная или \\U, \\L…"""
+    out, position = [], 0
+    while position < len(replacement):
+        char = replacement[position]
+        if char == '\\' and position + 1 < len(replacement):
+            following = replacement[position + 1]
+            if following in 'ULulEQ':
+                return None
+            out.append('\\' + following if following.isdigit() or following in 'nt\\&' else following)
+            position += 2
+            continue
+        if char == '$':
+            group = re.match(r'\$(?:(\d+)|\{(\d+)\}|(&))', replacement[position:])
+            if not group or int(group.group(1) or group.group(2) or 0) > 9:
+                return None
+            out.append('&' if group.group(3) else '\\' + (group.group(1) or group.group(2)))
+            position += group.end()
+            continue
+        if char == '@' and replacement[position + 1:position + 2].isalpha():
+            return None
+        out.append('\\&' if char == '&' else char)
+        position += 1
+    return ''.join(out)
 
 
 # ---------- модель замены ----------
@@ -266,10 +395,37 @@ def sed_regex(pattern, extended, ignore_case=False):
 
 
 def check_cost(regex, lines):
-    """Оценка перебора регулярки по строкам больше MAX_SED_COST — SlowRegex: не уложится в бюджет."""
+    """Оценка перебора регулярки по строкам больше MAX_SED_COST — SlowRegex: не уложится в бюджет.
+    Без SIGALRM ненулевая оценка — тоже SlowRegex: прервать долгий re там нечем."""
     power = any_char_repeats(regex.pattern) + 1
-    if power > 1 and sum(len(line) ** power for line in lines) > MAX_SED_COST:
+    if power == 1:
+        return
+    prefix = literal_prefix(regex)
+    cost = sum(len(line) ** power for line in lines if not prefix or prefix in line.lower())
+    if cost > MAX_SED_COST:
         raise SlowRegex(f'перебор регулярки sed {regex.pattern[:60]!r} на длинных строках')
+    if cost and not alarm_usable():
+        raise SlowRegex(f'регулярка sed {regex.pattern[:60]!r} без SIGALRM: прервать долгий перебор нечем')
+
+
+def literal_prefix(regex):
+    """Литеральное начало регулярки Python в нижнем регистре ('' — его нет): <script в <script.*x.
+    Строка без него не совпадёт ни в одной позиции быстрее, чем за проход по строке."""
+    pattern, out = regex.pattern, []
+    position = 1 if pattern.startswith('^') else 0
+    while position < len(pattern):
+        char = pattern[position]
+        if char == '\\' and position + 1 < len(pattern) and not pattern[position + 1].isalnum():
+            out.append(pattern[position + 1])
+            position += 2
+        elif char in '.^$*+?{}[]|()\\':
+            break
+        else:
+            out.append(char)
+            position += 1
+    if pattern[position:position + 1] in ('*', '?', '{') and out:
+        out.pop()  # a* — буква необязательна
+    return '' if '|' in pattern else ''.join(out).lower()
 
 
 UNBOUNDED = re.compile(r'[*+]|\{\d*,\}')
@@ -298,8 +454,9 @@ def any_char_repeats(regex):
     return count
 
 
-def sed_replacement(replacement):
-    """Замена sed как функция для re.sub; None — в ней то, что хук не моделирует (\\U, \\L…)."""
+def sed_replacement(replacement, groups):
+    """Замена sed как функция для re.sub; None — в ней то, что хук не моделирует (\\U, \\L…), или
+    ссылка на группу, которой в образце нет (s/a/\\1/: sed отвергает такую команду)."""
     parts, position = [], 0  # строка — текст, число — группа (0 — всё совпадение, &)
     while position < len(replacement):
         char = replacement[position]
@@ -319,6 +476,8 @@ def sed_replacement(replacement):
         else:
             parts.append(char)
         position += 1
+    if any(isinstance(p, int) and p > groups for p in parts):
+        return None
     return lambda match: ''.join(match.group(p) or '' if isinstance(p, int) else p for p in parts)
 
 
@@ -368,8 +527,8 @@ def sed_program(commands, extended, lines, text):
                 and not any(step[0] in 'saicz' for step in program):
             continue  # литерала нет в тексте, а меняющих команд до неё нет: замена ничего не сделает
         regex = sed_regex(pattern, extended, ignore_case)
-        replace = sed_replacement(replacement)
-        if regex is None or replace is None:
+        replace = sed_replacement(replacement, regex.groups) if regex is not None else None
+        if replace is None:
             return None
         check_cost(regex, [line for index, line in enumerate(lines) if selected(index, line)])
         # Образец без особых знаков — просто строка: где её нет, регулярка не запускается.

@@ -474,7 +474,7 @@ class BashWritesTest(GuardCase):
             "sed -i 'N;s/\\n//' page.html",
             "sed -i -f /tmp/rules.sed page.html",
             "sed -i 'r /tmp/part.html' page.html",
-            "perl -pi -e 's#/a.js#https://cdn.example.com/a.js#' page.html",
+            "perl -0777 -pi -e 's#/a.js#https://cdn.example.com/a.js#' page.html",  # простые s/// моделируются
             "python3 -c \"open('page.html', 'w').write(open('/tmp/x').read())\"",
             "wget -P /tmp/site https://www.example.com/ && cp -r /tmp/site public/site",
             "rsync -a host.example.com:site/ public/",
