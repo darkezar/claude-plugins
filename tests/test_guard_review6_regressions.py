@@ -149,14 +149,17 @@ class FindExpressionTest(unittest.TestCase):
 
 
 class PerlTest(unittest.TestCase):
-    """perl -pi -e 's/…/…/' переводится в команды sed; остальное — нет (п. 18)."""
+    """perl -pi -e 's/…/…/' моделируется движком sed; остальное — нет (п. 18). С ревью №7 команды
+    несут образец и замену в диалекте perl ($1, а не \\1), а переводит их sed_regex/sed_replacement."""
 
     def test_simple_substitutions(self):
         call, commands = settings.perl_inplace(["-pi", "-e", "s#/a.js#https://x.example/a.js#g; s/(b)/$1$1/",
                                                 "f.html"])
         self.assertEqual(["f.html"], call.files)
-        self.assertEqual([("s", "/a.js", "https://x.example/a.js", "g", ""), ("s", "(b)", "\\1\\1", "", "")],
+        self.assertEqual([("s", "/a.js", "https://x.example/a.js", "g", ""), ("s", "(b)", "$1$1", "", "")],
                          commands)
+        self.assertEqual("https://x.example/a.js bb\n",
+                         sed.apply_sed("/a.js b\n", commands, call.extended, records=call.records))
 
     def test_unmodeled_perl(self):
         for args in (["-0777", "-pi", "-e", "s/a/b/", "f"], ["-pi", "-e", "s/a/b/e", "f"],

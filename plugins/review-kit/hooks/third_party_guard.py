@@ -453,7 +453,7 @@ def patch_changes(text, reverse=False):
     return targets, '\n'.join(removed), '\n'.join(added)
 
 
-SedTarget = collections.namedtuple('SedTarget', 'paths commands extended touched unmodeled quiet')
+SedTarget = collections.namedtuple('SedTarget', 'paths commands extended touched unmodeled quiet records')
 
 
 class BashPlan:
@@ -622,7 +622,7 @@ class BashPlan:
         paths = [p for p in paths if is_web_file(p)]
         touched = frozenset(p for p in paths if self.written_before(p))
         self.unseen += [(f'sed -i по маске: больше {MAX_COPY_FILES} файлов', p) for p in too_many]
-        target = SedTarget(tuple(paths), commands, call.extended, touched, call.unmodeled, call.quiet)
+        target = SedTarget(tuple(paths), commands, call.extended, touched, call.unmodeled, call.quiet, call.records)
         if target not in self.seds:  # одинаковые sed в одной команде проверяются один раз
             self.seds.add(target)
             self.sed.append(target)
@@ -749,7 +749,7 @@ class BashCheck:
                 continue
             before = texts[path] if path in texts else read_budgeted(path)
             try:
-                after = apply_sed(before, target.commands, target.extended, target.quiet) \
+                after = apply_sed(before, target.commands, target.extended, target.quiet, target.records) \
                     if path in texts or os.path.isfile(path) else None
             except SlowRegex as error:
                 if selecting:

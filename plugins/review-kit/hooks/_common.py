@@ -69,6 +69,11 @@ class OverBudget(BaseException):
     BaseException: обычные except Exception внутри проверки его не глотают."""
 
 
+class TooComplex(OverBudget):
+    """Команду не разобрать в пределах (args[0] — почему): раскрытие фигурных скобок больше
+    BRACE_OUTPUT. Хук сразу спрашивает человека."""
+
+
 # ---------- файлы, корень проекта, конфиг ----------
 
 class Reads:
@@ -454,6 +459,8 @@ def run_hook(hook_name, decide, switches):
     try:
         with time_budget(BUDGET_SECONDS, on_timeout=watchdog):
             result = evaluate(hook_name, decide)
+    except TooComplex as error:
+        result = ('ask', f'хук {hook_name}: {error.args[0]}; проверь действие вручную')
     except OverBudget as error:
         why = f' ({error.args[0]})' if error.args else ''
         result = ('ask', f'хук {hook_name} не уложился в {BUDGET_SECONDS:g} с{why}: проверь действие вручную')
@@ -765,6 +772,14 @@ PLAIN_WORDS = re.compile(r'[();<>|&\n]+|[^\s();<>|&]+')
 
 BRACE_LIMIT = 256  # слов из одного слова; больше — слово остаётся как есть (как маска)
 BRACE_DEPTH = 32  # групп в одном слове (раскрываются рекурсивно); больше — слово как есть
+# Поиск групп квадратичен ({a,{a,… — каждая «{» ищет свою «}» до конца слова), работа — примерно
+# число «{» на длину слова. Слово, где больше BRACE_OPENINGS «{» или работа больше BRACE_WORK,
+# остаётся как есть; работа по всей команде больше BRACE_WORK_TOTAL или текст после раскрытия больше
+# BRACE_OUTPUT — TooComplex (ask): иначе 94 КБ команды раздуваются в мегабайты.
+BRACE_OPENINGS = 64
+BRACE_WORK = 64 * 1024
+BRACE_WORK_TOTAL = 1024 * 1024
+BRACE_OUTPUT = 256 * 1024
 BRACE_HINT = re.compile(r'\{[^{}]*(?:,|\.\.)')
 BRACE_SEQUENCE = re.compile(r'(-?\d{1,9}|[A-Za-z])\.\.(-?\d{1,9}|[A-Za-z])(?:\.\.(-?\d{1,9}))?')
 WORD_BREAK = ' \t\r\n;&|<>()'
@@ -865,10 +880,12 @@ def brace_words(word, limit=BRACE_LIMIT, depth=0):
 
 def expand_braces(command):
     """Текст команды, где слова с {a,b} и {1..3} вне кавычек раскрыты; ${…}, {} и { … } не трогаются.
-    Слово, которое дало бы больше BRACE_LIMIT слов, и присваивание (X={a,b}) остаются как есть."""
+    Слово, которое дало бы больше BRACE_LIMIT слов, слово с больше BRACE_OPENINGS «{» или работой больше
+    BRACE_WORK и присваивание (X={a,b}) остаются как есть; больше BRACE_WORK_TOTAL работы или
+    BRACE_OUTPUT результата — TooComplex."""
     if '{' not in command or not BRACE_HINT.search(command):
         return command
-    out, position, size = [], 0, len(command)
+    out, position, size, total, work = [], 0, len(command), 0, 0
     while position < size:
         if command[position] in WORD_BREAK:
             out.append(command[position])
@@ -879,8 +896,18 @@ def expand_braces(command):
             skipped = _skip_quoted(command, position)
             position = skipped if skipped is not None else position + 1
         word = command[start:position]
-        words = brace_words(word) if '{' in word and not ASSIGNMENT.match(word) else None
+        openings = word.count('{')
+        words = None
+        if openings and openings <= BRACE_OPENINGS and openings * len(word) <= BRACE_WORK \
+                and not ASSIGNMENT.match(word):
+            work += openings * len(word)
+            if work > BRACE_WORK_TOTAL:
+                raise TooComplex('слишком много фигурных скобок для разбора')
+            words = brace_words(word)
         out.append(' '.join(words) if words else word)
+        total += len(out[-1])
+        if total > BRACE_OUTPUT:
+            raise TooComplex(f'раскрытие фигурных скобок больше {BRACE_OUTPUT // 1024} КБ')
     return ''.join(out)
 
 

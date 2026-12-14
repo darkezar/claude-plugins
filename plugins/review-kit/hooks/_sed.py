@@ -1,8 +1,8 @@
 """Движок sed для хуков review-kit: что sed-скрипт пишет и что окажется в файле после sed -i.
 
-Разбирает скрипт (s, a/i/c, d, p, q, адреса), переводит образцы BRE/ERE в регулярки Python и
-моделирует sed построчно на тексте файла. Чего не моделирует — возвращает None: тогда хук
-спрашивает человека, а не пропускает команду.
+Разбирает скрипт (s, a/i/c, d, p, q, адреса), переводит образцы BRE/ERE (и perl для perl -pi) в
+регулярки Python и моделирует sed построчно на тексте файла (perl — по записям $_ вместе с \\n).
+Чего не моделирует — возвращает None: тогда хук спрашивает человека, а не пропускает команду.
 """
 import collections
 import re
@@ -169,7 +169,9 @@ def sed_commands(script):
     return result
 
 
-SedCall = collections.namedtuple('SedCall', 'scripts files extended unmodeled quiet')
+# records — как perl делит текст на записи: None — sed (строка без \n), 'newline' — perl -p ($_ вместе
+# с \n), 'chomp' — perl -pl (\n снят, при выводе добавляется к каждой записи).
+SedCall = collections.namedtuple('SedCall', 'scripts files extended unmodeled quiet records', defaults=(None,))
 # Скрипт только отбирает строки (d, p, q, Q, =; без s, a/i/c, w, r, e, y): в файл он ничего не добавляет.
 SELECTING = 'dpqQ='
 
@@ -199,9 +201,10 @@ def sed_script_and_files(args):
 
 
 # ---------- perl -pi -e 's/…/…/' ----------
-# Простые замены perl по строкам моделируются тем же движком, что sed -E: регулярки perl близки к
-# ERE. Флаги e/ee/x/s/m, переменные в образце или замене, \U/\L, другие опции (-0, -n, -a) и
-# любой другой код — None: хук спрашивает человека.
+# Простые замены perl моделируются тем же движком, что sed, в диалекте perl (sed_regex и
+# sed_replacement с perl=True): запись $_ — строка вместе с \n (с -l — без него). Флаги e/ee/x/s/m,
+# переменные в образце или замене, \U/\L, другие опции (-0, -n, -a, -l с числом) и любой другой
+# код — None: хук спрашивает человека.
 
 PERL_FLAGS = re.compile(r'[gi]*')
 PERL_DELIMITER = re.compile(r'[^\w\s{}()\[\]<>\\]')
@@ -209,7 +212,7 @@ PERL_DELIMITER = re.compile(r'[^\w\s{}()\[\]<>\\]')
 
 def perl_inplace(args):
     """(SedCall, команды) для perl -pi -e 's/a/b/g; s#c#d#' файлы…; None — не только такие замены."""
-    code, files, printing, inplace, index = [], [], False, False, 0
+    code, files, printing, inplace, chomp, index = [], [], False, False, False, 0
     while index < len(args):
         arg = args[index]
         index += 1
@@ -234,7 +237,9 @@ def perl_inplace(args):
                 break
             if letter == 'p':
                 printing = True
-            elif letter not in 'lw':
+            elif letter == 'l':
+                chomp = True  # -l без числа: \n снимается и добавляется при выводе; -l0 — ниже None
+            elif letter != 'w':
                 return None  # -n, -0, -a, -F, -M, -s, -x…: построчной модели не соответствует
     if not (printing and inplace and code and files):
         return None
@@ -244,11 +249,12 @@ def perl_inplace(args):
         if parsed is None:
             return None
         commands += parsed
-    return SedCall(code, files, True, '', False), commands
+    return SedCall(code, files, True, '', False, 'chomp' if chomp else 'newline'), commands
 
 
 def perl_substitutions(script):
-    """Команды ('s', образец, замена, флаги, '') из кода perl, где только s/…/…/[gi] через «;»."""
+    """Команды ('s', образец, замена, флаги, '') из кода perl, где только s/…/…/[gi] через «;»:
+    образец и замена — как в коде (диалект perl), но только те, что модель переводит."""
     result, position, size = [], 0, len(script)
     while position < size:
         if script[position] in ' \t\n;':
@@ -265,56 +271,19 @@ def perl_substitutions(script):
         position = flags.end()
         if position < size and script[position] not in ' \t\n;':
             return None  # флаги e, x, s, m, r… или код после замены
-        regex = perl_pattern(pattern[0])
-        sed_replacement_text = perl_replacement(replacement[0])
-        if regex is None or sed_replacement_text is None:
+        regex = sed_regex(pattern[0], True, perl=True)
+        if regex is None or sed_replacement(replacement[0], regex.groups, perl=True) is None:
             return None
-        result.append(('s', regex, sed_replacement_text, flags.group(0).replace('i', 'I'), ''))
+        result.append(('s', pattern[0], replacement[0], flags.group(0).replace('i', 'I'), ''))
     return result
 
 
-def perl_pattern(pattern):
-    """Образец perl как ERE для sed_regex; None — переменная ($x, @x) или то, что ERE не выразит."""
-    out, position = [], 0
-    while position < len(pattern):
-        char = pattern[position]
-        following = pattern[position + 1:position + 2]
-        if char == '\\' and following:
-            out.append({'d': '[0-9]', 'D': '[^0-9]'}.get(following, char + following))
-            position += 2
-            continue
-        variable = following.isalnum() or following in '_{'
-        if (char == '$' and following and following not in ')|') or (char == '@' and following and variable):
-            return None
-        out.append(char)
-        position += 1
-    return ''.join(out)
-
-
-def perl_replacement(replacement):
-    """Замена perl ($1, ${1}, $&, \\n) как замена sed (\\1, &); None — переменная или \\U, \\L…"""
-    out, position = [], 0
-    while position < len(replacement):
-        char = replacement[position]
-        if char == '\\' and position + 1 < len(replacement):
-            following = replacement[position + 1]
-            if following in 'ULulEQ':
-                return None
-            out.append('\\' + following if following.isdigit() or following in 'nt\\&' else following)
-            position += 2
-            continue
-        if char == '$':
-            group = re.match(r'\$(?:(\d+)|\{(\d+)\}|(&))', replacement[position:])
-            if not group or int(group.group(1) or group.group(2) or 0) > 9:
-                return None
-            out.append('&' if group.group(3) else '\\' + (group.group(1) or group.group(2)))
-            position += group.end()
-            continue
-        if char == '@' and replacement[position + 1:position + 2].isalpha():
-            return None
-        out.append('\\&' if char == '&' else char)
-        position += 1
-    return ''.join(out)
+def perl_variable(text, position):
+    """В образце perl с position — переменная ($x, ${x}, @x), а не якорь $ или литерал @."""
+    char, following = text[position], text[position + 1:position + 2]
+    if char == '$':
+        return bool(following) and following not in ')|'
+    return char == '@' and bool(following) and (following.isalnum() or following in '_{')
 
 
 # ---------- модель замены ----------
@@ -347,8 +316,46 @@ def sed_bracket(pattern, start):
     return '[' + ''.join(parts) + ']', position + 1
 
 
-def sed_regex(pattern, extended, ignore_case=False):
-    """Образец sed (BRE или ERE) как регулярка Python; None — перевести нельзя.
+# Экранирования perl, у которых в Python тот же смысл (вне и внутри [...]).
+PERL_ESCAPES = 'dDwWsSbBntrf'
+
+
+def perl_bracket(pattern, start):
+    """Класс perl [...] с позиции start: (регулярка Python, позиция после) или None. В отличие от
+    POSIX, внутри класса perl действуют экранирования (\\d, \\], \\-): они переходят в Python как есть."""
+    out, position = ['['], start + 1
+    if pattern[position:position + 1] == '^':
+        out.append('^')
+        position += 1
+    if pattern[position:position + 1] == ']':
+        out.append('\\]')
+        position += 1
+    while position < len(pattern) and pattern[position] != ']':
+        char = pattern[position]
+        if char == '\\':
+            following = pattern[position + 1:position + 2]
+            if not following or (following.isalpha() and following not in PERL_ESCAPES):
+                return None  # \h, \v, \p{…}, \x41: не моделируем
+            out.append(char + following)
+            position += 2
+            continue
+        if pattern.startswith('[:', position):
+            close = pattern.find(':]', position)
+            name = pattern[position + 2:close] if close > 0 else ''
+            if name not in POSIX_CLASSES:
+                return None
+            out.append(POSIX_CLASSES[name])
+            position = close + 2
+            continue
+        out.append('\\' + char if char in '[&~|' else char)  # литерал и в Python, без FutureWarning
+        position += 1
+    if position >= len(pattern):
+        return None
+    return ''.join(out) + ']', position + 1
+
+
+def sed_regex(pattern, extended, ignore_case=False, perl=False):
+    """Образец sed (BRE или ERE) или perl (perl=True) как регулярка Python; None — перевести нельзя.
 
     Квантификатор после группы и обратные ссылки в образце не моделируем: в Python нет таймаута
     регулярки, а катастрофический перебор уронил бы хук по таймауту, то есть пропустил бы команду.
@@ -358,15 +365,21 @@ def sed_regex(pattern, extended, ignore_case=False):
     out, position, size = [], 0, len(pattern)
     while position < size:
         char = pattern[position]
+        if perl and char in '$@' and perl_variable(pattern, position):
+            return None
         if char == '\\' and position + 1 < size:
             following = pattern[position + 1]
-            if following in '(){}+?|':
+            if perl and following.isalpha():
+                if following not in PERL_ESCAPES:
+                    return None  # \A, \z, \h, \K, \x41…: не моделируем
+                out.append('\\' + following)
+            elif following in '(){}+?|':
                 out.append(following if not extended else '\\' + following)
             elif following.isdigit() or following in 'wWsSbB':
                 out.append('\\' + following)
             elif following in 'nt':
                 out.append({'n': '\n', 't': '\t'}[following])
-            elif following in '<>':
+            elif following in '<>' and not perl:
                 out.append(r'\b')
             elif following.isalpha():
                 return None  # \U, \x41 и прочее GNU: не моделируем
@@ -375,7 +388,7 @@ def sed_regex(pattern, extended, ignore_case=False):
             position += 2
             continue
         if char == '[':
-            bracket = sed_bracket(pattern, position)
+            bracket = perl_bracket(pattern, position) if perl else sed_bracket(pattern, position)
             if bracket is None:
                 return None
             out.append(bracket[0])
@@ -454,13 +467,26 @@ def any_char_repeats(regex):
     return count
 
 
-def sed_replacement(replacement, groups):
-    """Замена sed как функция для re.sub; None — в ней то, что хук не моделирует (\\U, \\L…), или
-    ссылка на группу, которой в образце нет (s/a/\\1/: sed отвергает такую команду)."""
+PERL_GROUP = re.compile(r'\$(?:(\d)(?!\d)|\{(\d)\}|(&))')
+
+
+def sed_replacement(replacement, groups, perl=False):
+    """Замена sed (или perl: $1, ${1}, $&, & — литерал) как функция для re.sub; None — в ней то, что
+    хук не моделирует (\\U, \\L…, переменная perl), или ссылка на группу, которой в образце нет
+    (s/a/\\1/: sed отвергает такую команду)."""
     parts, position = [], 0  # строка — текст, число — группа (0 — всё совпадение, &)
     while position < len(replacement):
         char = replacement[position]
-        if char == '&':
+        if perl and char == '$':
+            group = PERL_GROUP.match(replacement, position)
+            if not group:
+                return None  # $x, ${x}, $10: переменная или группа, которую не моделируем
+            parts.append(0 if group.group(3) else int(group.group(1) or group.group(2)))
+            position = group.end()
+            continue
+        if perl and char == '@' and replacement[position + 1:position + 2].isalpha():
+            return None
+        if char == '&' and not perl:
             parts.append(0)
         elif char == '\\' and position + 1 < len(replacement):
             following = replacement[position + 1]
@@ -469,8 +495,8 @@ def sed_replacement(replacement, groups):
                 parts.append(int(following))
             elif following in 'nt':
                 parts.append({'n': '\n', 't': '\t'}[following])
-            elif following in 'ULulE':
-                return None
+            elif following in 'ULulEQ' or (perl and following.isalpha()):
+                return None  # \U, \L…; в perl и \r, \x41, \e: не моделируем
             else:
                 parts.append(following)
         else:
@@ -504,9 +530,10 @@ def sed_line_filter(address, extended, lines):
     return (lambda index, line: not base(index, line)) if negate else base
 
 
-def sed_program(commands, extended, lines, text):
+def sed_program(commands, extended, lines, text, perl=False):
     """Скомпилированный скрипт: [(буква, отбор строк, данные)]; None — смоделировать нельзя.
-    Замена литерала, которого нет в тексте, до первой меняющей команды скрипта не собирается."""
+    Замена литерала, которого нет в тексте, до первой меняющей команды скрипта не собирается.
+    perl — образцы и замены в диалекте perl (perl -pi)."""
     program = []
     for command in commands:
         letter = command[2] if command[0] == 'text' else command[0]
@@ -526,8 +553,8 @@ def sed_program(commands, extended, lines, text):
         if not ignore_case and PLAIN_PATTERN.fullmatch(pattern) and pattern not in text \
                 and not any(step[0] in 'saicz' for step in program):
             continue  # литерала нет в тексте, а меняющих команд до неё нет: замена ничего не сделает
-        regex = sed_regex(pattern, extended, ignore_case)
-        replace = sed_replacement(replacement, regex.groups) if regex is not None else None
+        regex = sed_regex(pattern, extended, ignore_case, perl)
+        replace = sed_replacement(replacement, regex.groups, perl) if regex is not None else None
         if replace is None:
             return None
         check_cost(regex, [line for index, line in enumerate(lines) if selected(index, line)])
@@ -576,20 +603,32 @@ def run_sed(program, lines, quiet):
     return out
 
 
-def apply_sed(text, commands, extended, quiet=False):
+def apply_sed(text, commands, extended, quiet=False, records=None):
     """Текст после sed-скрипта; None — смоделировать нельзя.
 
     Модель построчная, как сам sed: s (флаги g, p, I), d, p, q, Q, z, =, a/i/c; адреса — номер
-    строки, $, /образец/ и их отрицание; quiet — -n. Перебор, который на этом файле заведомо не
-    уложится (MAX_SED_COST), не запускается, а модель дольше SED_SECONDS останавливается: SlowRegex.
+    строки, $, /образец/ и их отрицание; quiet — -n. records — perl -p (см. SedCall): запись $_
+    вместе с \\n ('newline') или без него с \\n при выводе ('chomp'), образцы и замены perl. Перебор,
+    который на этом файле заведомо не уложится (MAX_SED_COST), не запускается, а модель дольше
+    SED_SECONDS останавливается: SlowRegex.
     """
     if len(text) > MAX_SCAN:
         raise TooLarge(len(text))
     trailing = text.endswith('\n')
-    lines = (text[:-1] if trailing else text).split('\n') if text else []
+    parts = text.split('\n')
+    if records == 'newline':
+        lines = [part + '\n' for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+    elif records == 'chomp':
+        lines = parts[:-1] if trailing or not text else parts
+    else:
+        lines = (text[:-1] if trailing else text).split('\n') if text else []
     with time_budget(SED_SECONDS, why='замена sed не уложилась в бюджет времени', error=SlowRegex):
-        program = sed_program(commands, extended, lines, text)
+        program = sed_program(commands, extended, lines, text, perl=records is not None)
         if program is None:
             return None
         out = run_sed(program, lines, quiet)
+    if records == 'newline':
+        return ''.join(out)
+    if records == 'chomp':
+        return ''.join(line + '\n' for line in out)
     return '\n'.join(out) + ('\n' if trailing and out else '')

@@ -1,4 +1,4 @@
-"""Корпус проб из отчётов полного ревью PR #8, круги 1–6: исправленные находки не возвращаются.
+"""Корпус проб из отчётов полного ревью PR #8, круги 1–7: исправленные находки не возвращаются.
 
 Каждая проба — (круг, хук, инструмент, вход, ожидаемое решение, описание) и, если нужно,
 подготовка проекта. Хук — third_party_guard, package_manager_guard или «оба»: названный хук
@@ -6,8 +6,9 @@
 (.git, composer.json, node_modules/jquery, vendor/acme, .claude/settings.json); HOME — отдельный
 каталог вне проекта. {proj} и {out} в команде, пути и окружении — проект и каталог вне его.
 no_temp — /tmp не временный каталог (как no_temp() в соседних тестах): и проект, и «соседи» в
-тестах лежат в /tmp. git — проект становится настоящим репозиторием: files закоммичены, dirty
-записаны после коммита.
+тестах лежат в /tmp. git — проект становится настоящим репозиторием (ветка main): files закоммичены,
+branches — ветки {имя: файлы} от первого коммита, dirty записаны после возврата на main. Без git в PATH
+такие пробы пропускаются.
 """
 
 import json
@@ -26,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # и для python3 -m
 from hook_testcase import HookTestCase, load_hook  # noqa: E402
 
 TPG, PMG, BOTH = "third_party_guard", "package_manager_guard", "оба"
+GIT = shutil.which("git")
 MODULES = {TPG: load_hook(TPG), PMG: load_hook(PMG)}
 
 JQ = "https://code.jquery.com/jquery-3.7.1.min.js"
@@ -662,10 +664,14 @@ bash(6, TPG, "deny", "п. 7: выключение плагина за неизв
      "flock /tmp/l claude plugin disable review-kit", "script -qc 'claude plugin disable review-kit' /dev/null",
      "watch -n 1 claude plugin disable review-kit", "parallel claude plugin disable ::: review-kit",
      "fish -c 'claude plugin disable review-kit'", "tmux new-session -d 'claude plugin disable review-kit'",
-     "systemd-run --user claude plugin uninstall review-kit", "alias off='claude plugin disable'",
-     "setsid claude plugin disable --all", "setsid claude plugin disable rk-unknown",
-     "setsid claude plugin marketplace remove darkezar",
+     "systemd-run --user claude plugin uninstall review-kit",
      "python3 -c \"import subprocess; subprocess.run(['claude', 'plugin', 'disable', 'review-kit'])\"",
+     outside=PLUGIN_TREE6)
+# Ревью №7, п. 9 (решение координатора): без review-kit в тексте страховка спрашивает, а не отклоняет —
+# это может быть документация другого плагина. Пробы круга 6 по-прежнему не проходят молча.
+bash(6, TPG, "ask", "п. 7: та же фраза без review-kit (--all, неизвестное имя, без имени, marketplace)",
+     "alias off='claude plugin disable'", "setsid claude plugin disable --all",
+     "setsid claude plugin disable rk-unknown", "setsid claude plugin marketplace remove darkezar",
      outside=PLUGIN_TREE6)
 bash(6, TPG, "allow", "п. 7: текст в коммите, PR, echo, grep и другой известный плагин",
      "git commit -m 'claude plugin disable review-kit теперь отклоняется'",
@@ -746,7 +752,132 @@ bash(6, BOTH, "allow", "п. 18: безвредная замена perl", "perl -
 bash(6, TPG, "ask", "п. 18: perl, который модель не повторит", f"perl -0777 -pi -e 's#/a.js#{CDN_A}#' public/index.html",
      f"perl -pi -e 's#/a.js#$ENV{{CDN}}#' public/index.html", files={"public/index.html": PAGE_A})
 
-EXPECTED_SIZE = {1: 66, 2: 39, 3: 73, 4: 101, 5: 135, 6: 145}
+# ---------- круг 7 (664ed48) ----------
+# HOME — {out}. Пробы с git=True — в настоящем репозитории (ветка main; branches — ветки от неё).
+
+RK_OFF = '{"model": "opus", "enabledPlugins": {"review-kit@darkezar": false, "other@x": true}}\n'
+RK_SONNET = RK_ON.replace('"opus"', '"sonnet"')
+RK_ONE = '{"enabledPlugins": {"review-kit@darkezar": true}}\n'
+OLD_BRANCH = {"old": {".claude/settings.json": RK_OFF}}
+
+bash(7, TPG, "ask", "п. 1: ревизия из команды, похожая на опцию, не уходит в git (--output=файл и т. п.)",
+     "git restore --source=--output={out}/victim .", "git restore -s --output={out}/victim .",
+     "git restore --source=-- .", "git restore --source=-c .", "git restore -s --upload-pack=x .",
+     "git reset --hard --end-of-options --output={out}/victim", "git restore --source='HEAD --output=x' .",
+     "git checkout -f --end-of-options --output={out}/victim",
+     git=True, files={".claude/settings.json": RK_ON}, outside={"victim": "precious\n"})
+bash(7, TPG, "allow", "п. 1: обычная ревизия по-прежнему сверяется через git",
+     "git restore --source=HEAD .", "git reset --hard HEAD", "git restore --sou=HEAD .",
+     git=True, files={".claude/settings.json": RK_ON})
+
+bash(7, TPG, "deny", "п. 3: perl -pi видит \\n в конце записи, как $_ у perl",
+     "perl -pi -e 's/true(?=}}\\s)/false/' ~/.claude/settings.json",
+     "perl -pi -e 's/true}}\\n/false}}\\n/' ~/.claude/settings.json",
+     "perl -pi -e 's/true}}\\s+/false}}\\n/' ~/.claude/settings.json",
+     "perl -lpi -e 's/true}}$/false}}/' ~/.claude/settings.json", outside={".claude/settings.json": RK_ONE})
+bash(7, TPG, "ask", "п. 3: модель perl «без изменений», а замена несёт false/0/null/enabledPlugins",
+     "perl -pi -e 's/\"theme\": \"dark\"/\"theme\": null/' ~/.claude/settings.json",
+     "perl -pi -e 's/xyz(?=}})/false/' ~/.claude/settings.json",
+     "perl -pi -e 's/\"enabledPlugins\": \\{\\}/\"enabledPlugins\": {\"a\": 0}/' ~/.claude/settings.json",
+     outside={".claude/settings.json": RK_ONE})
+bash(7, TPG, "allow", "п. 3: безвредная замена perl в настройках", "perl -pi -e 's/opus/sonnet/' ~/.claude/settings.json",
+     outside=USER_RK)
+
+bash(7, TPG, "ask", "п. 4: checkout -f/switch -f откатывают дерево к ревизии, где review-kit выключен",
+     "git checkout -f old", "git checkout --force old", "git checkout -fq old", "git switch -f old",
+     "git switch --discard-changes old", "git switch --disc old", "git switch -f -c new old",
+     git=True, files={".claude/settings.json": RK_ON}, branches=OLD_BRANCH)
+bash(7, TPG, "ask", "п. 4: checkout -f без ревизии откатывает к HEAD, где review-kit выключен",
+     "git checkout -f", "git checkout -f HEAD", "git switch -f main",
+     git=True, files={".claude/settings.json": RK_OFF}, dirty={".claude/settings.json": RK_ON})
+bash(7, TPG, "allow", "п. 4: та же версия настроек по смыслу",
+     "git checkout -f main", "git switch -f main", "git checkout -f", "git switch --discard-changes main",
+     git=True, files={".claude/settings.json": RK_ON}, branches=OLD_BRANCH, dirty={".claude/settings.json": RK_SONNET})
+bash(7, TPG, "ask", "п. 4: checkout -f перезаписывает неотслеживаемые настройки, которые есть в ревизии",
+     "git checkout -f other", git=True, branches={"other": {".claude/settings.local.json": RK_OFF}},
+     dirty=PROJECT_RK)
+bash(7, TPG, "allow", "п. 4: неотслеживаемые настройки, которых нет в ревизии, checkout -f оставляет",
+     "git checkout -f plain", git=True, branches={"plain": {"src/b.js": "y"}}, dirty=PROJECT_RK)
+
+for name in ("HOME", "CLAUDE_CONFIG_DIR", "GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_COUNT",
+             "GIT_EXEC_PATH"):
+    write(7, TPG, "ask", f"п. 6: env.{name} в настройках", "{out}/.claude/settings.json",
+          '{"env": {"' + name + '": "/tmp/x"}, "enabledPlugins": {"review-kit@darkezar": true}}', outside=USER_RK)
+
+bash(7, TPG, "allow", "п. 7: stash/reset --hard HEAD, когда и в HEAD review-kit включён (сравнение по смыслу)",
+     "git stash", "git reset --hard HEAD", "git checkout .", "git restore .", "git stash --keep-index",
+     git=True, files={".claude/settings.json": RK_ON}, dirty={".claude/settings.json": RK_SONNET})
+bash(7, TPG, "allow", "п. 7: git clean -e с охраняемым путём его не удаляет",
+     "git clean -fdx -e .claude", "git clean -fdx -e .claude/", "git clean -fdx --exclude=*.json",
+     "git clean -fdxe .claude", "git clean -fd -e .claude", "git clean -fx -e /.claude",
+     git=True, files=GIT_IGNORED, dirty=PROJECT_RK)
+bash(7, TPG, "ask", "п. 7: -e под -X добавляет правило игнорирования, другой шаблон не защищает",
+     "git clean -fdX -e .claude", "git clean -fdx -e src", "git clean -fdx -e '!.claude'",
+     git=True, files=GIT_IGNORED, dirty=PROJECT_RK)
+bash(7, TPG, "allow", "п. 7: чтение настроек и .claude без записи",
+     "zip -r {out}/x.zip .claude", "zip -qr9 {out}/x.zip .claude -x '*.log'", "bat .claude/settings.local.json",
+     "xxd ~/.claude/settings.json", "hexdump -C ~/.claude/settings.json", "od -c ~/.claude/settings.json",
+     "base64 ~/.claude/settings.json", "bat .claude/third-party-guard.json", "xxd .claude/third-party-guard.json",
+     outside=USER_RK, files={**PROJECT_RK, CFG: "{}"})
+bash(7, TPG, "ask", "п. 7: те же команды, которые пишут в настройки",
+     "zip .claude/settings.local.json src", "xxd {out}/a .claude/settings.local.json", "zip -rm {out}/x.zip .claude",
+     "zip -r {out}/x.zip src -O .claude/settings.local.json", "bat --pager='sh -c x' .claude/settings.local.json",
+     files=PROJECT_RK)
+bash(7, TPG, "deny", "п. 7: архив zip поверх файла исключений", "zip .claude/third-party-guard.json src",
+     files={CFG: "{}"})
+bash(7, TPG, "allow", "п. 7: python3 читает настройки, а пишет в другой файл",
+     "python3 -c \"import json; d = json.load(open('.claude/settings.local.json')); "
+     "open('{out}/x.json', 'w').write(json.dumps(d))\"",
+     "python3 -c \"from pathlib import Path; "
+     "Path('{out}/s').write_text((Path.home() / '.claude' / 'settings.json').read_text())\"",
+     "python3 - <<'EOF'\nimport json\nwith open('.claude/settings.local.json') as f:\n    d = json.load(f)\n"
+     "json.dump(d, open('{out}/y.json', 'w'))\nEOF", outside=USER_RK, files=PROJECT_RK)
+bash(7, TPG, "ask", "п. 7: python3 пишет в настройки, путь уходит в переменную или код не разобрать",
+     "python3 -c \"p = '.claude/settings.local.json'; open(p, 'w').write('{}')\"",
+     "python3 -c \"import json; d = json.load(open('.claude/settings.local.json')); "
+     "json.dump(d, open('.claude/settings.local.json', 'w'))\"",
+     "python3 -c \"open(p := '.claude/settings.local.json'); open(p, 'w')\"",
+     "node -e \"const fs = require('fs'); fs.writeFileSync('/tmp/x', fs.readFileSync('.claude/settings.local.json'))\"",
+     files=PROJECT_RK)
+
+bash(7, TPG, "allow", "п. 9: фраза в данных: замена sed/perl, print в python3 -c",
+     "sed -i 's/claude plugin remove foo/claude plugin remove bar/' docs.md",
+     "perl -pi -e 's/claude plugin remove foo/x/' docs.md", "python3 -c \"print('claude plugin remove foo')\"",
+     "python3 -c \"print('run: claude plugin disable --all')\"", files={"docs.md": "x\n"}, outside=PLUGIN_TREE6)
+bash(7, TPG, "ask", "п. 9: без review-kit в тексте — ask, а не отказ",
+     "make docs ARGS='claude plugin remove foo'", "npm run x -- claude plugin uninstall foo",
+     "setsid claude plugin disable $NAME", "sed -i 's/x/claude plugin remove foo/e' docs.md",
+     "python3 -c \"import os; os.system('claude plugin remove foo')\"", files={"docs.md": "x\n"},
+     outside=PLUGIN_TREE6)
+bash(7, TPG, "deny", "п. 9: с review-kit — отказ, в том числе в коде вне print",
+     "make x ARGS='claude plugin disable review-kit'",
+     "python3 -c \"import os; print('x'); os.system('claude plugin disable review-kit')\"", outside=PLUGIN_TREE6)
+
+bash(7, TPG, "allow", "п. 10: маска на всю файловую систему перебирается лениво", "npm run lint -- '/*/*/*/*/*/*'")
+
+bash(7, BOTH, "allow", "п. 11: неуравновешенные скобки — слово как есть, без квадратичного поиска",
+     "echo " + "{a," * 8000)
+bash(7, BOTH, "ask", "п. 11: раскрытие фигурных скобок больше 256 КБ", "echo " + " ".join(["x{1..255}"] * 370))
+
+bash(7, TPG, "deny", "п. 12: \\d внутри класса perl", "perl -pi -e 's/[t\\d]rue,/false,/' ~/.claude/settings.json",
+     outside=USER_RK)
+
+bash(7, TPG, "allow", "п. 15: подстановка в имени в неохраняемом подкаталоге ~/.claude",
+     "rm -f ~/.claude/todos/${SESSION}.json", "rm -rf ~/.claude/shell-snapshots/$X", "rm -f .claude/commands/$X.md",
+     outside={**PLUGIN_TREE6, **USER_RK}, files={**PROJECT_RK, ".claude/commands/a.md": "# a\n"})
+bash(7, TPG, "deny", "п. 15: подстановка в самом ~/.claude, .claude проекта, каталоге плагинов с review-kit",
+     "rm -f ~/.claude/$X.json", "rm -f .claude/$X", "rm -rf ~/.claude/plugins/cache/$X",
+     outside={**PLUGIN_TREE6, **USER_RK}, files=PROJECT_RK)
+bash(7, TPG, "ask", "п. 15: подстановка в каталоге плагинов вне review-kit", "rm -rf ~/.claude/plugins/data/$X",
+     outside=PLUGIN_TREE6)
+bash(7, TPG, "ask", "п. 15: find с условием, которое хук не вычисляет, — ask, а не отказ",
+     "find . -type f -mtime +7 -delete", "find . -size +1k -name '*.json' -delete",
+     "find . -newer x -name '*.json' -exec rm {} +", files=PROJECT_RK)
+bash(7, TPG, "deny", "п. 15: find, который точно доходит до настроек, — отказ",
+     "find . -type f -delete", "find .claude -name '*.json' -exec rm {} +", files=PROJECT_RK)
+
+
+EXPECTED_SIZE = {1: 66, 2: 39, 3: 73, 4: 101, 5: 135, 6: 145, 7: 105}
 
 
 def layout(root):
@@ -765,13 +896,26 @@ def put_files(root, files):
         path.write_text(content)
 
 
-def init_git(root, dirty):
-    """Настоящий репозиторий в root: всё, что есть, — в первом коммите, dirty — правки после него."""
+def init_git(root, dirty, branches=None):
+    """Настоящий репозиторий в root: всё, что есть, — в первом коммите ветки main, branches — ветки
+    {имя: файлы} от него, dirty — правки после возврата на main."""
     shutil.rmtree(Path(root, ".git"))
-    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
-    for argv in (["init", "-q"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@example.com",
-                                                 "commit", "-qm", "init"]):
-        subprocess.run(["git", *argv], cwd=root, env=env, check=True, capture_output=True)
+    # Без глобального ~/.config/git/ignore пользователя: он может игнорировать .claude/settings.local.json.
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "XDG_CONFIG_HOME": os.devnull}
+
+    def git(*argv):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *argv], cwd=root, env=env,
+                       check=True, capture_output=True)
+
+    git("init", "-q", "-b", "main")
+    git("add", "-A")
+    git("commit", "-qm", "init")
+    for name, files in (branches or {}).items():
+        git("checkout", "-q", "-b", name, "main")
+        put_files(root, files)
+        git("add", "-A")
+        git("commit", "-qm", name)
+    git("checkout", "-q", "main")
     put_files(root, dirty)
 
 
@@ -811,13 +955,15 @@ class ReviewCorpusTest(HookTestCase):
         for item in items:
             shown = item.value if isinstance(item.value, (str, bytes)) else item.value[0]
             with self.subTest(f"№{number} {item.title}", hook=item.hook, tool=item.tool, input=str(shown)[:120]):
+                if item.setup.get("git") and not GIT:
+                    self.skipTest("нет git в PATH: проба с настоящим репозиторием")
                 with tempfile.TemporaryDirectory() as project, tempfile.TemporaryDirectory() as outside:
                     project, outside = os.path.realpath(project), os.path.realpath(outside)
                     layout(project)
                     put_files(project, item.setup.get("files"))
                     put_files(outside, item.setup.get("outside"))
                     if item.setup.get("git"):
-                        init_git(project, item.setup.get("dirty"))
+                        init_git(project, item.setup.get("dirty"), item.setup.get("branches"))
                     patch = mock.patch.object(MODULES[PMG], "temp_roots", return_value={"/nonexistent-temp"}) \
                         if item.setup.get("no_temp") else mock.patch.dict({})
                     with patch:
@@ -827,7 +973,7 @@ class ReviewCorpusTest(HookTestCase):
                     self.assertEqual(item.expected, decision, f"{hook}: {reason[:300]}")
                     self.assertNotIn("упал", reason)  # ask — решение проверки, а не её падение
 
-    def test_corpus_covers_six_review_rounds(self):
+    def test_corpus_covers_seven_review_rounds(self):
         self.assertEqual(EXPECTED_SIZE, dict(Counter(item.round for item in PROBES)))
         for item in PROBES:
             self.assertIn(item.hook, (TPG, PMG, BOTH))
@@ -850,6 +996,9 @@ class ReviewCorpusTest(HookTestCase):
 
     def test_round_6_findings_stay_fixed(self):
         self.check_round(6)
+
+    def test_round_7_findings_stay_fixed(self):
+        self.check_round(7)
 
 
 if __name__ == "__main__":
