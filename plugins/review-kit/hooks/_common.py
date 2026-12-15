@@ -293,8 +293,8 @@ def applied_edit(tool_name, tool_input, path):
     """(файл до, файл после) для Edit и MultiEdit; None — правку к файлу не применить.
 
     Замены идут по очереди, как их применяет Claude Code: replace_all — все вхождения, иначе
-    первое. Нет файла, он больше MAX_SCAN или old_string не нашёлся — None: тогда сравниваются
-    только old_string и new_string, как раньше.
+    первое. Нет файла, он больше MAX_READ или old_string не нашёлся — None: тогда сравниваются
+    только old_string и new_string.
     """
     if tool_name == 'Edit':
         edits = [tool_input]
@@ -306,7 +306,7 @@ def applied_edit(tool_name, tool_input, path):
         return None
     try:
         real = os.path.realpath(path)
-        if not os.path.isfile(real) or os.path.getsize(real) > MAX_SCAN:
+        if not os.path.isfile(real) or os.path.getsize(real) > MAX_READ:
             return None
     except OSError:
         return None
@@ -342,10 +342,10 @@ UNCHECKED_ADVICE = (
 )
 
 
-def failure_warning(hook_name, what):
+def failure_warning(hook_name, what, outcome='действие выполнено без проверки'):
     """systemMessage пользователю, когда хук не сработал: иначе стабильно падающий хук молча
-    перестаёт защищать."""
-    return f'review-kit: хук {hook_name} не сработал ({what}), действие выполнено без проверки'
+    перестаёт защищать. outcome — что стало с действием."""
+    return f'review-kit: хук {hook_name} не сработал ({what}), {outcome}'
 
 
 def hook_output(decision, reason, warning=None):
@@ -406,15 +406,18 @@ class time_budget:
 
     На SIGALRM: сигнал прерывает и долгий перебор регулярки — модуль re проверяет сигналы во время
     поиска. Бюджеты вкладываются: внутренний (замена sed) не продлевает внешний, а по выходе из
-    него внешний взводится заново на остаток. Без SIGALRM (Windows, не главный поток) внешний
-    бюджет держит запасной сторож — поток threading.Timer: в срок он вызывает on_timeout (вывести
-    ask и завершить процесс); вложенные бюджеты тогда не действуют.
+    него внешний взводится заново на остаток. Каждый бюджет поднимает исключение один раз: уже
+    сработавший заново не взводится, иначе второй OverBudget настигает обработчик первого.
+    Без SIGALRM (Windows, не главный поток) внешний бюджет держит запасной сторож — поток
+    threading.Timer: в срок он вызывает on_timeout (вывести ask и завершить процесс); вложенные
+    бюджеты тогда не действуют.
     """
     active = []  # взведённые бюджеты, внешний первым
 
     def __init__(self, seconds, why=None, error=OverBudget, on_timeout=None):
         self.seconds, self.why, self.error, self.on_timeout = seconds, why, error, on_timeout
         self.deadline, self.previous, self.armed, self.timer = None, None, False, None
+        self.fired = False
 
     def __enter__(self):
         now = time.monotonic()
@@ -433,11 +436,14 @@ class time_budget:
 
     @staticmethod
     def fire(*_):
-        """Сигнал: исключение того бюджета, срок которого вышел (внешний важнее внутреннего)."""
-        if not time_budget.active:
+        """Сигнал: исключение того бюджета, срок которого вышел (внешний важнее внутреннего); уже
+        сработавший второй раз его не поднимает."""
+        waiting = [b for b in time_budget.active if not b.fired]
+        if not waiting:
             return
         now = time.monotonic()
-        budget = next((b for b in time_budget.active if b.deadline <= now + 0.001), time_budget.active[-1])
+        budget = next((b for b in waiting if b.deadline <= now + 0.001), waiting[-1])
+        budget.fired = True
         raise budget.error(*([budget.why] if budget.why else []))
 
     def __exit__(self, *_):
@@ -448,7 +454,9 @@ class time_budget:
         if self.armed:
             outer = time_budget.active[-1] if time_budget.active else None
             if outer is not None and outer.armed:
-                signal.setitimer(signal.ITIMER_REAL, max(outer.deadline - time.monotonic(), 0.001))
+                waiting = next((b for b in reversed(time_budget.active) if not b.fired), None)
+                left = max(waiting.deadline - time.monotonic(), 0.001) if waiting else 0
+                signal.setitimer(signal.ITIMER_REAL, left)
             else:
                 signal.setitimer(signal.ITIMER_REAL, 0)
                 # None — прежний обработчик ставил не Python: возвращаем обработчик по умолчанию.
@@ -473,20 +481,34 @@ class Output:
 
 
 class deny_on_timeout:
-    """Пока проверка внутри блока, запасной сторож бюджета (без SIGALRM) отвечает отказом reason, а
-    не ask. С SIGALRM OverBudget внутри блока ловит и превращает в отказ сам вызывающий."""
+    """Ответ на таймаут вместо ask: verdict отдают и OverBudget, дошедший до run_hook, и запасной
+    сторож без SIGALRM.
+
+    Пока проверка внутри блока — отказ reason; если блок прерван исключением, отказ остаётся и после
+    него. settle() закрепляет вычисленный отказ: поздний таймаут его уже не заменит. Обычный выход без
+    закреплённого отказа возвращает прежнее значение.
+    """
     verdict = None
 
     def __init__(self, reason):
-        self.reason = reason
+        self.pending, self.previous = ('deny', reason), None
 
     def __enter__(self):
-        deny_on_timeout.verdict = ('deny', self.reason)
+        self.previous = deny_on_timeout.verdict
+        deny_on_timeout.verdict = self.pending
         return self
 
-    def __exit__(self, *_):
-        deny_on_timeout.verdict = None
+    def __exit__(self, error_type, *_):
+        if error_type is None and deny_on_timeout.verdict is self.pending:
+            deny_on_timeout.verdict = self.previous
         return False
+
+    @staticmethod
+    def settle(result):
+        """result как есть; отказ (deny) становится ответом на любой поздний таймаут."""
+        if result and result[0] == 'deny':
+            deny_on_timeout.verdict = result
+        return result
 
 
 def run_hook(hook_name, decide, switches):
@@ -494,12 +516,13 @@ def run_hook(hook_name, decide, switches):
 
     Битый вход, ошибка проверки или проверка дольше BUDGET_SECONDS — ask с причиной для агента и
     systemMessage пользователю (окна нет, hook_output). Без SIGALRM то же в срок выводит запасной
-    сторож и завершает процесс (внутри deny_on_timeout — отказ).
+    сторож и завершает процесс. Таймаут внутри deny_on_timeout или после вычисленного отказа — отказ.
     """
     global _reads
     if is_disabled(*switches):
         return
     _reads, output = Reads(), Output()
+    deny_on_timeout.verdict = None
     late = (f'хук {hook_name} не уложился в {BUDGET_SECONDS:g} с. {UNCHECKED_ADVICE}',
             failure_warning(hook_name, f'не уложился в {BUDGET_SECONDS:g} с'))
 
@@ -514,11 +537,11 @@ def run_hook(hook_name, decide, switches):
     try:
         with time_budget(BUDGET_SECONDS, on_timeout=watchdog):
             result = evaluate(hook_name, decide)
-    except TooComplex as error:
-        result = ('ask', f'хук {hook_name}: {error.args[0]}. {UNCHECKED_ADVICE}')
     except OverBudget as error:
         why = f' ({error.args[0]})' if error.args else ''
-        result = ('ask', f'хук {hook_name} не уложился в {BUDGET_SECONDS:g} с{why}. {UNCHECKED_ADVICE}', late[1])
+        result = deny_on_timeout.verdict or (
+            ('ask', f'хук {hook_name}: {error.args[0]}. {UNCHECKED_ADVICE}') if isinstance(error, TooComplex)
+            else ('ask', f'хук {hook_name} не уложился в {BUDGET_SECONDS:g} с{why}. {UNCHECKED_ADVICE}', late[1]))
     finally:
         _reads = None
         time_budget.active.clear()
@@ -540,8 +563,8 @@ def evaluate(hook_name, decide):
             tool_input = payload.get('tool_input') or {}
             if not isinstance(tool_input, dict):
                 raise TypeError('tool_input не объект')
-            result = decide(text_of(payload.get('tool_name')), tool_input,
-                            text_of(payload.get('cwd')) or os.getcwd())
+            result = deny_on_timeout.settle(decide(text_of(payload.get('tool_name')), tool_input,
+                                                   text_of(payload.get('cwd')) or os.getcwd()))
         except Exception as error:  # noqa: BLE001 — любая ошибка проверки — ask
             what = type(error).__name__
             result = ('ask', f'хук {hook_name} упал: {what}. {UNCHECKED_ADVICE}',
@@ -773,7 +796,9 @@ def hide_substitutions(command):
     """Текст, где каждая $(…) — одно слово $__SUB, и тексты подстановок по порядку.
 
     Без этого лексер режет $(ls) на «$ ( ls )», и cp $(ls) public/x.html теряет цель. Команды
-    внутри подстановки не пропадают: parse_commands разбирает их отдельно.
+    внутри подстановки не пропадают: parse_commands разбирает их отдельно. Незакрытая $( (в том
+    числе после «#»: хук комментарии не разбирает) забирает весь хвост целиком — он проверяется как
+    команда, а не теряет последний символ.
     """
     out, inner, i, size, quote = [], [], 0, len(command), None
     while i < size:
@@ -787,8 +812,8 @@ def hide_substitutions(command):
         elif char == '$' and command.startswith('$(', i):
             end = substitution_end(command, i + 2)
             out.append('$__SUB')  # значение неизвестно; одно имя на все — одинаковые копии схлопываются
-            inner.append(command[i + 2:end - 1])
-            i = end
+            inner.append(command[i + 2:end - 1] if end is not None else command[i + 2:])
+            i = size if end is None else end
             continue
         else:
             if char == "'" and not quote:
@@ -801,7 +826,7 @@ def hide_substitutions(command):
 
 
 def substitution_end(command, position):
-    """Позиция после «)», закрывающей $( (с учётом кавычек и вложенных скобок); нет — конец текста."""
+    """Позиция после «)», закрывающей $( (с учётом кавычек и вложенных скобок); нет такой — None."""
     depth, quote, size = 1, None, len(command)
     while position < size:
         char = command[position]
@@ -821,7 +846,7 @@ def substitution_end(command, position):
             if not depth:
                 return position + 1
         position += 1
-    return size
+    return None
 
 
 PLAIN_WORDS = re.compile(r'[();<>|&\n]+|[^\s();<>|&]+')

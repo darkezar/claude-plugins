@@ -96,8 +96,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from _common import (  # noqa: E402
         BUDGET_SECONDS, COPIERS, FILE_TOOLS, INTERPRETERS, MARK, MAX_READ, MAX_SCAN, REMOTE_TARGET, SCRIPT_EXTENSIONS,
-        STYLE_EXTENSIONS, TAR_NAMES, WRITE_HINT, BashText, OverBudget, SlowRegex, TooLarge, changed_texts,
-        command_options, config_list, copy_parts, curl_outputs, deny_on_timeout, expand_known, file_path_of, find_exec,
+        STYLE_EXTENSIONS, TAR_NAMES, WRITE_HINT, BashText, OverBudget, SlowRegex, TooLarge, applied_edit,
+        changed_texts, command_options, config_list, copy_parts, curl_outputs, deny_on_timeout, edit_pairs,
+        expand_known, failure_warning, file_path_of, find_exec,
         git_subcommand, in_vendor_dir, option_values, project_root, read_budgeted, read_config, read_text, readable,
         run_hook, tar_extract, text_of, unwrap, unzip_extract, url_host, walk, wget_outputs, within,
     )
@@ -379,21 +380,38 @@ def introduced(old, new, allow_hosts=()):
 
 def introduced_in_large(old, new, allow_hosts=()):
     """Текст больше MAX_SCAN целиком в бюджет времени не проверить: подключения ищутся в строках,
-    которых не было в старом тексте (см. head_findings)."""
-    lines = set(old.split('\n'))
-    return head_findings('\n'.join(line for line in new.split('\n') if line not in lines), allow_hosts)
+    которых не было в старом тексте (см. head_findings), без контекста вокруг них.
+
+    Добавленная или убранная строка с границей многострочного комментария (<!--, -->, /*, */) может
+    открыть подключение в строке, которая не менялась: тогда без найденного отказа — TooLarge (ask).
+    """
+    old_lines, new_lines = old.split('\n'), new.split('\n')
+    kept, fresh = set(old_lines), set(new_lines)
+    added = '\n'.join(line for line in new_lines if line not in kept)
+    found = head_findings(added, allow_hosts, size=max(len(old), len(new)))
+    if not any(f.level == 'deny' for f in found):
+        removed = '\n'.join(line for line in old_lines if line not in fresh)
+        if COMMENT_BOUNDARY.search(added) or COMMENT_BOUNDARY.search(removed):
+            raise TooLarge(max(len(old), len(new)))
+    return found
 
 
-def head_findings(text, allow_hosts=()):
-    """Проверка текста, который целиком не проверить: первые MAX_SCAN символов по целым строкам.
-    Действующее подключение там — находки (отказ); если его нет, остальное не проверено — TooLarge (ask)."""
+COMMENT_BOUNDARY = re.compile(r'<!--|-->|/\*|\*/')
+
+
+def head_findings(text, allow_hosts=(), size=None):
+    """Действующие подключения текста. Текст не больше MAX_SCAN проверяется целиком; больший — по
+    первым MAX_SCAN символам целыми строками: подключение там — находки (отказ), иначе остальное не
+    проверено — TooLarge (ask) с размером size (по умолчанию — размер текста)."""
+    if len(text) <= MAX_SCAN:
+        return [f for f in findings(text, allow_hosts) if not f.commented]
     head = text[:MAX_SCAN]
-    if len(text) > MAX_SCAN and '\n' in head:
+    if '\n' in head:
         head = head[:head.rfind('\n')]
     found = [f for f in findings(head, allow_hosts) if f.level == 'deny' and not f.commented]
     if found:
         return found
-    raise TooLarge(len(text))
+    raise TooLarge(size or len(text))
 
 
 # ---------- разбор Bash ----------
@@ -729,7 +747,11 @@ class BashCheck:
         whole = [p for p in map(self.checked, plan.whole) if p]
         if whole:
             text = BASH_ESCAPE.sub(r'\1', self.bash.command)
-            found += (findings if len(text) <= MAX_SCAN else head_findings)(text, self.hosts(whole))
+            try:
+                found += (findings if len(text) <= MAX_SCAN else head_findings)(text, self.hosts(whole))
+            except TooLarge as error:  # копии, sed и патчи ниже проверяются и так
+                found.append(Finding('текст команды проверен не целиком (больше предела или слишком много '
+                                     'адресов)', '', f'{error.args[0]} символов', False, 'ask'))
         texts = {}  # путь -> текст после предыдущих sed этой же команды
         for target in plan.sed:
             found += self.sed_findings(target, texts)
@@ -929,8 +951,10 @@ def check(tool_name, tool_input, cwd, bash=None):
     if not is_checked_file(path, root, config_list(config, 'ignore_paths')):
         return []
     allow_hosts = allow_entries(config_list(config, 'allow_hosts'))
-    if tool_name == 'Write' and over_scan(path):
-        return written_over_large(path, text_of(tool_input.get('content')), allow_hosts)
+    if over_scan(path):
+        if tool_name == 'Write':
+            return written_over_large(path, text_of(tool_input.get('content')), allow_hosts)
+        return edited_over_large(tool_name, tool_input, path, allow_hosts)
     result = []
     for old, new in changed_texts(tool_name, tool_input, path):
         result += introduced(old, new, allow_hosts)
@@ -951,6 +975,20 @@ def written_over_large(path, content, allow_hosts):
         raise TooLarge(os.path.getsize(path))
     old = set(read_text(path).split('\n'))
     return introduced('', '\n'.join(line for line in content.split('\n') if line not in old), allow_hosts)
+
+
+def edited_over_large(tool_name, tool_input, path, allow_hosts):
+    """Edit и MultiEdit файла больше MAX_SCAN: new_string сравниваются с old_string (так виден дубль
+    существующего подключения), а правка, применённая к файлу, — по добавленным строкам
+    (introduced_in_large): так видно и подключение, с которого сняли комментарий. Файл больше MAX_READ
+    целиком не прочитать — ask."""
+    found = [f for old, new in edit_pairs(tool_name, tool_input, path) for f in introduced(old, new, allow_hosts)]
+    if any(f.level == 'deny' for f in found):
+        return found
+    if os.path.getsize(path) > MAX_READ:
+        raise TooLarge(os.path.getsize(path))
+    whole = applied_edit(tool_name, tool_input, path)
+    return found + (introduced(*whole, allow_hosts) if whole else [])
 
 
 def listed(found):
@@ -1008,18 +1046,24 @@ def ask_reason(found):
 
 def decide(tool_name, tool_input, cwd):
     """Сначала защита файла исключений, настроек и плагина (свой бюджет чтения): любой её вердикт —
-    отказ, в том числе когда она не уложилась в пределы и когда команда больше MAX_COMMAND (такую не
-    разобрать в бюджет). Затем подключения: найденное — отказ, неуверенность — ask."""
+    отказ, в том числе когда она не уложилась в пределы, упала и когда команда больше MAX_COMMAND
+    (такую не разобрать в бюджет). Вычисленный отказ закрепляется (deny_on_timeout.settle): поздний
+    таймаут его не заменит. Затем подключения: найденное — отказ, неуверенность — ask."""
     bash = BashText(text_of(tool_input.get('command'))) if tool_name == 'Bash' else None
     if bash and len(bash.stripped) > MAX_COMMAND:
         return 'deny', COMMAND_TOO_LARGE_REASON.format(len(bash.stripped), MAX_COMMAND // 1024)
+    verdict = None
     try:
         with deny_on_timeout(GUARD_UNCHECKED_REASON.format(f'не уложился в {BUDGET_SECONDS:g} с')):
-            verdict = guard_claude(tool_name, tool_input, cwd, bash)
+            verdict = deny_on_timeout.settle(guard_claude(tool_name, tool_input, cwd, bash))
+        if verdict:
+            return verdict
     except (TooLarge, OverBudget) as error:
-        return 'deny', GUARD_UNCHECKED_REASON.format(guard_limit(error))
-    if verdict:
-        return verdict
+        return verdict or deny_on_timeout.settle(('deny', GUARD_UNCHECKED_REASON.format(guard_limit(error))))
+    except Exception as error:  # noqa: BLE001 — сбой защиты настроек — отказ с предупреждением, не пропуск
+        what = f'упал: {type(error).__name__}'
+        return verdict or deny_on_timeout.settle(('deny', GUARD_UNCHECKED_REASON.format(what),
+                                                  failure_warning(HOOK_NAME, what, 'действие отклонено')))
     try:
         found = check(tool_name, tool_input, cwd, bash)
     except TooLarge as error:

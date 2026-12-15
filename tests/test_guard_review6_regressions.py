@@ -100,9 +100,13 @@ class VerdictKeepsDenyTest(HookTestCase):
         self.assertDenied(decision)
         self.assertIn("review-kit", self.reason(decision))
 
-    def test_failure_without_deny_still_asks(self):
+    def test_failure_without_deny_is_denied(self):
+        # С 0.11.0 (ревью №2 PR #10, В2) сбой защиты настроек без найденного — отказ, а не пропуск.
         with mock.patch.object(settings.ClaudeGuard, "find", side_effect=RuntimeError("сбой")):
-            self.assertAsks(self.bash("find . -delete"))
+            decision = self.bash("find . -delete")
+        self.assertDenied(decision)
+        self.assertIn("упал: RuntimeError", self.reason(decision))
+        self.assertIn("действие отклонено", decision["systemMessage"])
 
 
 class PrintfTest(unittest.TestCase):
