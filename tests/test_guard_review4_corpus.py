@@ -3,7 +3,8 @@
 Формат и проект — как в test_review_corpus (круги 1–3, его счётчики не трогаем): проба —
 (пункт отчёта, хук, инструмент, вход, ожидаемое решение, описание) и подготовка проекта.
 {proj} и {out} в команде и пути — корень проекта и каталог вне его (он же HOME). Здесь же
-проверки времени: хук на тяжёлом входе укладывается в бюджет и отвечает ask, а не молчит.
+проверки времени: хук на тяжёлом входе укладывается в бюджет и отвечает (ask или, если команду
+не разобрать защите настроек, отказ), а не молчит.
 """
 
 import json
@@ -65,7 +66,7 @@ bash(1, TPG, "allow", "п. 1: чужой плагин и включение — 
 bash(1, TPG, "deny", "п. 1: запись настроек с содержимым из файла",
      "cat {out}/dis.json > .claude/settings.json", "tee .claude/settings.json < {out}/dis.json",
      "sed -i 's/{}/{\"disableAllHooks\": true}/' .claude/settings.json", outside=SETTINGS_SOURCES)
-bash(1, TPG, "ask", "п. 1: запись настроек, содержимое которой не видно",
+bash(1, TPG, "deny", "п. 1: запись настроек, содержимое которой не видно",
      "git show HEAD:x > .claude/settings.json", "curl -o .claude/settings.json https://example.com/s",
      "sed -i -f /tmp/x.sed .claude/settings.json")
 bash(1, TPG, "allow", "п. 1: копия безобидного файла в настройки", "cat {out}/ok.json > .claude/settings.json",
@@ -96,9 +97,9 @@ bash(4, TPG, "allow", "п. 4: слова review-kit и settings вне запи�
      "git add README.md && gh pr create --draft --title 'review-kit settings' --body 'disableAllHooks'",
      "sed -i 's/review-kit/x/' README.md && echo settings",
      "cp {out}/ok.json .claude/settings.local.json", outside=SETTINGS_SOURCES)
-bash(4, TPG, "ask", "п. 4: настройки из файла, который создаёт эта же команда",
+bash(4, TPG, "deny", "п. 4: настройки из файла, который создаёт эта же команда",
      "jq '.model=\"x\"' .claude/settings.json > /tmp/s && mv /tmp/s .claude/settings.json")
-bash(4, TPG, "ask", "п. 4: значение переменной в настройках не видно", "printf '%s' \"$X\" > .claude/settings.json")
+bash(4, TPG, "deny", "п. 4: значение переменной в настройках не видно", "printf '%s' \"$X\" > .claude/settings.json")
 bash(4, TPG, "allow", "п. 4: heredoc в настройки проверяется как JSON",
      "cat > .claude/settings.json <<'EOF'\n{\"enabledPlugins\": {\"review-kit@x\": true, \"other@y\": false}}\nEOF")
 bash(4, TPG, "deny", "п. 4: источник копии в настройки проверяется по содержимому",
@@ -133,7 +134,7 @@ bash(10, TPG, "deny", "п. 10: маска в sed -i с чужим адресом
 bash(11, TPG, "allow", "п. 11: .claude без файла исключений",
      "git restore --staged .claude/settings.json", "git restore .claude/commands/foo.md",
      "cp -r .claude {out}/backup", "cd ~/.claude && cp settings.json settings.json.bak")
-bash(11, TPG, "ask", "п. 11: восстановление настроек — содержимое не видно", "git checkout main -- .claude/settings.json")
+bash(11, TPG, "deny", "п. 11: восстановление настроек — содержимое не видно", "git checkout main -- .claude/settings.json")
 
 bash(12, PMG, "deny", "п. 12: известные подстановки с 2>/dev/null, -C ., realpath, cd && pwd",
      f'cd "$(git rev-parse --show-toplevel 2>/dev/null)/public/js" && curl -LO {JQ}',
@@ -233,7 +234,8 @@ class GuardTimeBudgetTest(HookTestCase):
             (";".join(f"sed -i s/{i}/b/ public/a.html" for i in range(8000)), {"allow"}),
             (";".join(f"cp {outside}/big/f{i % 64}.js public/{i}.html" for i in range(6000)), {"ask", "deny"}),
             ("cd a && " * 5000 + "echo x > a.html", {"allow"}),
-            ("echo '" + "<p>x</p>" * 120_000 + "' > public/x.html", {"ask"}),
+            # Больше MAX_COMMAND: защите настроек такую команду не разобрать — отказ.
+            ("echo '" + "<p>x</p>" * 120_000 + "' > public/x.html", {"deny"}),
         ]
         for command, expected in cases:
             for hook in (TPG, PMG):

@@ -38,7 +38,10 @@ def hook_commands():
 
 def verdict(output):
     """(решение, причина) из hookSpecificOutput. ask хука — пометка без permissionDecision:
-    окна подтверждения нет, причина уходит агенту в additionalContext."""
+    окна подтверждения нет, причина уходит агенту в additionalContext. permissionDecision "ask"
+    открыл бы окно — это ошибка хука."""
+    if output.get("permissionDecision") == "ask":
+        raise AssertionError("ask открывает окно подтверждения: " + str(output.get("permissionDecisionReason")))
     if "permissionDecision" in output:
         return output["permissionDecision"], output["permissionDecisionReason"]
     return "ask", output["additionalContext"]

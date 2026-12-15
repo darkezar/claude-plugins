@@ -63,6 +63,7 @@ class FallbackWatchdogTest(HookTestCase):
         self.assertEqual(1, len(lines), "решение выведено не один раз")
         self.assertAsks(lines[0])
         self.assertIn("не уложился", self.reason(lines[0]))
+        self.assertIn("не сработал", lines[0].get("systemMessage", ""))  # пользователь узнаёт о пропуске
         self.assertEqual([0], exits)
 
     def test_budget_outside_main_thread_asks_in_time(self):
@@ -165,11 +166,12 @@ class GuardFirstTest(HookTestCase):
         self.assertDenied(decision)
         self.assertIn("review-kit", self.reason(decision))
 
-    def test_ask_for_too_large_copy_mentions_unseen_settings(self):
+    def test_unseen_settings_denied_even_if_copy_is_too_large(self):
+        """Неуверенность защиты настроек — отказ сразу, без проверки подключений (с 0.11.0)."""
         big = self.big_sources()
         decision = self.bash(f"git show HEAD:s.json > .claude/settings.json && cp {big}/*.js public/js/")
-        self.assertAsks(decision)
-        self.assertIn("слишком большая", self.reason(decision))
+        self.assertDenied(decision)
+        self.assertIn("не видит", self.reason(decision))
         self.assertIn("settings*.json", self.reason(decision))
 
 

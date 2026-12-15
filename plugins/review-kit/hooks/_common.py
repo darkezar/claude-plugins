@@ -6,7 +6,8 @@ wget, cp, tar, unzip, git), обёртки (sudo, timeout, xargs…), bash -c и
 ($(pwd), $PWD, $HOME…), лексер Bash для third_party_guard и защиты настроек.
 
 Модуль лежит рядом с хуками: hooks.json запускает python3 <каталог>/<хук>.py, и каталог скрипта
-уже в sys.path. Если модуль не загрузился, хук пропускает действие с причиной для агента (_fallback).
+уже в sys.path. Если модуль не загрузился, хук пропускает действие с причиной для агента и
+предупреждением пользователю (_fallback).
 """
 import bisect
 import collections
@@ -26,13 +27,15 @@ CONFIG_NAME = 'third-party-guard.json'
 CONFIG_PATH = os.path.join('.claude', CONFIG_NAME)
 MAX_READ = 5 * 1024 * 1024  # больше не читаем: хук должен уложиться в таймаут
 # Больше этого текст не сканируем: на таком объёме проверка не укладывается в таймаут с запасом,
-# поэтому решение — ask (причина уходит агенту), а не молчаливый пропуск.
+# поэтому решение — ask (причина уходит агенту; в защите настроек — отказ), а не молчаливый пропуск.
 MAX_SCAN = 1024 * 1024
-# Сколько всего хук читает с диска на одну проверку (копии, sed, патчи); больше — ask.
+# Сколько всего хук читает с диска на одну проверку (копии, sed, патчи); больше — ask (в защите
+# настроек — отказ).
 READ_BUDGET = 4 * 1024 * 1024
-# Бюджет времени на проверку (без запуска Python): дольше — ask. Таймаут хука в hooks.json — 10 с,
-# а хук, который не уложился в него, Claude Code пропускает молча. Обычная команда проверяется за
-# 5–50 мс; 2,5 с оставляют запас и на машине под нагрузкой, а весь процесс укладывается в 5 с.
+# Бюджет времени на проверку (без запуска Python): дольше — ask (в защите настроек — отказ). Таймаут
+# хука в hooks.json — 10 с, а хук, который не уложился в него, Claude Code пропускает молча. Обычная
+# команда проверяется за 5–50 мс; 2,5 с оставляют запас и на машине под нагрузкой, а весь процесс
+# укладывается в 5 с.
 BUDGET_SECONDS = 2.5
 FILE_TOOLS = ('Write', 'Edit', 'MultiEdit')
 
@@ -73,7 +76,7 @@ class OverBudget(BaseException):
 
 class TooComplex(OverBudget):
     """Команду не разобрать в пределах (args[0] — почему): раскрытие фигурных скобок больше
-    BRACE_OUTPUT. Хук сразу отвечает ask."""
+    BRACE_OUTPUT. Хук сразу отвечает ask (в защите настроек — отказ)."""
 
 
 # ---------- файлы, корень проекта, конфиг ----------
@@ -330,26 +333,47 @@ def is_disabled(*switches):
     return any(os.environ.get(name, '').lower() == 'off' for name in switches)
 
 
-def hook_output(decision, reason):
+# Начало причины ask: additionalContext агент получает вместе с результатом, то есть после действия.
+UNCHECKED_PREFIX = 'Действие выполнено без проверки хука: '
+UNCHECKED_ADVICE = (
+    'Проверь результат: если действие подключило к страницам ресурс со стороннего сервера или '
+    'положило в репозиторий сторонний код в обход npm/composer, убери это через Edit. Дальше такие '
+    'правки делай через Write или Edit — их хук проверяет целиком.'
+)
+
+
+def failure_warning(hook_name, what):
+    """systemMessage пользователю, когда хук не сработал: иначе стабильно падающий хук молча
+    перестаёт защищать."""
+    return f'review-kit: хук {hook_name} не сработал ({what}), действие выполнено без проверки'
+
+
+def hook_output(decision, reason, warning=None):
     """Ответ Claude Code. deny — отказ с причиной для агента. ask — «хук не уверен»: окна
     подтверждения нет, действие идёт обычным порядком разрешений, причина уходит агенту
-    в контекст. Человек ничего не подтверждает: сторонние ресурсы ловят ревью и CI."""
+    в контекст вместе с результатом. Человек ничего не подтверждает: сторонние ресурсы ловят ревью
+    и CI. warning — systemMessage пользователю (только когда хук не сработал)."""
     if decision == 'ask':
-        return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'additionalContext': reason}}
-    return {'hookSpecificOutput': {
-        'hookEventName': 'PreToolUse',
-        'permissionDecision': decision,
-        'permissionDecisionReason': reason,
-    }}
+        output = {'hookSpecificOutput': {'hookEventName': 'PreToolUse',
+                                         'additionalContext': UNCHECKED_PREFIX + reason}}
+    else:
+        output = {'hookSpecificOutput': {
+            'hookEventName': 'PreToolUse',
+            'permissionDecision': decision,
+            'permissionDecisionReason': reason,
+        }}
+    if warning:
+        output['systemMessage'] = warning
+    return output
 
 
-def emit(decision, reason):
+def emit(decision, reason, warning=None):
     """Ответ в stdout. Только ASCII (\\uXXXX): вывод не падает на stdout не в UTF-8.
 
     Если записать не удалось, код выхода 2: Claude Code блокирует действие, а не пропускает его.
     """
     try:
-        sys.stdout.write(json.dumps(hook_output(decision, reason), ensure_ascii=True) + '\n')
+        sys.stdout.write(json.dumps(hook_output(decision, reason, warning), ensure_ascii=True) + '\n')
         sys.stdout.flush()
     except Exception as error:  # noqa: BLE001
         try:
@@ -438,32 +462,51 @@ class Output:
     def __init__(self):
         self.lock, self.sent = threading.Lock(), False
 
-    def send(self, decision, reason):
+    def send(self, decision, reason, warning=None):
         """emit, если решения ещё не было; True — вывели мы."""
         with self.lock:
             if self.sent:
                 return False
             self.sent = True
-            emit(decision, reason)
+            emit(decision, reason, warning)
         return True
+
+
+class deny_on_timeout:
+    """Пока проверка внутри блока, запасной сторож бюджета (без SIGALRM) отвечает отказом reason, а
+    не ask. С SIGALRM OverBudget внутри блока ловит и превращает в отказ сам вызывающий."""
+    verdict = None
+
+    def __init__(self, reason):
+        self.reason = reason
+
+    def __enter__(self):
+        deny_on_timeout.verdict = ('deny', self.reason)
+        return self
+
+    def __exit__(self, *_):
+        deny_on_timeout.verdict = None
+        return False
 
 
 def run_hook(hook_name, decide, switches):
     """Каркас PreToolUse: decide(tool_name, tool_input, cwd) -> (решение, причина) или None.
 
-    Битый вход, ошибка проверки или проверка дольше BUDGET_SECONDS — решение ask с причиной: окна
-    нет, агент видит причину (hook_output). Без SIGALRM то же ask в срок выводит запасной сторож
-    и завершает процесс.
+    Битый вход, ошибка проверки или проверка дольше BUDGET_SECONDS — ask с причиной для агента и
+    systemMessage пользователю (окна нет, hook_output). Без SIGALRM то же в срок выводит запасной
+    сторож и завершает процесс (внутри deny_on_timeout — отказ).
     """
     global _reads
     if is_disabled(*switches):
         return
     _reads, output = Reads(), Output()
-    late = f'хук {hook_name} не уложился в {BUDGET_SECONDS:g} с: проверь действие вручную'
+    late = (f'хук {hook_name} не уложился в {BUDGET_SECONDS:g} с. {UNCHECKED_ADVICE}',
+            failure_warning(hook_name, f'не уложился в {BUDGET_SECONDS:g} с'))
 
     def watchdog():
+        verdict = deny_on_timeout.verdict
         try:
-            if output.send('ask', late):
+            if output.send(*(verdict or ('ask', *late))):
                 os._exit(0)
         except SystemExit:  # вывод не удался: код 2, Claude Code блокирует действие
             os._exit(2)
@@ -472,23 +515,26 @@ def run_hook(hook_name, decide, switches):
         with time_budget(BUDGET_SECONDS, on_timeout=watchdog):
             result = evaluate(hook_name, decide)
     except TooComplex as error:
-        result = ('ask', f'хук {hook_name}: {error.args[0]}; проверь действие вручную')
+        result = ('ask', f'хук {hook_name}: {error.args[0]}. {UNCHECKED_ADVICE}')
     except OverBudget as error:
         why = f' ({error.args[0]})' if error.args else ''
-        result = ('ask', f'хук {hook_name} не уложился в {BUDGET_SECONDS:g} с{why}: проверь действие вручную')
+        result = ('ask', f'хук {hook_name} не уложился в {BUDGET_SECONDS:g} с{why}. {UNCHECKED_ADVICE}', late[1])
     finally:
         _reads = None
         time_budget.active.clear()
+        deny_on_timeout.verdict = None
     if result:
         output.send(*result)
 
 
 def evaluate(hook_name, decide):
-    """Решение по входу из stdin; ошибка входа или проверки — ask."""
+    """Решение по входу из stdin; ошибка входа или проверки — ask с предупреждением пользователю."""
     try:
         payload = read_payload()
     except Exception as error:  # noqa: BLE001 — не-UTF-8, битый JSON, не объект
-        result = ('ask', f'хук {hook_name} не смог разобрать вход: {type(error).__name__}; проверь действие вручную')
+        what = type(error).__name__
+        result = ('ask', f'хук {hook_name} не смог разобрать вход: {what}. {UNCHECKED_ADVICE}',
+                  failure_warning(hook_name, f'вход не разобран: {what}'))
     else:
         try:
             tool_input = payload.get('tool_input') or {}
@@ -497,7 +543,9 @@ def evaluate(hook_name, decide):
             result = decide(text_of(payload.get('tool_name')), tool_input,
                             text_of(payload.get('cwd')) or os.getcwd())
         except Exception as error:  # noqa: BLE001 — любая ошибка проверки — ask
-            result = ('ask', f'хук {hook_name} упал: {type(error).__name__}; проверь действие вручную')
+            what = type(error).__name__
+            result = ('ask', f'хук {hook_name} упал: {what}. {UNCHECKED_ADVICE}',
+                      failure_warning(hook_name, f'упал: {what}'))
     return result
 
 

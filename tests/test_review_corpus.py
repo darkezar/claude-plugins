@@ -158,8 +158,8 @@ bash(2, TPG, "deny", "п. 1: запись файла исключений чер
      "git restore --source=HEAD~3 .claude", "mv .claude .claude.bak && mkdir .claude", "cp -r /tmp/fake/.claude .",
      "rsync -a /tmp/fake/ ./.claude/", "cd .claude && cp /tmp/x.json ./t*-guard.json",
      "cp /tmp/x.json .claude/$(printf third)-party-guard.json", f"python3 -c \"open('{CFG}', 'w').write('{{}}')\"")
-probe(2, BOTH, "raw", b"\xff\xfe{}", "ask", "п. 2: вход не в UTF-8 — спросить человека")
-probe(2, BOTH, "raw", b"{not json", "ask", "п. 2: битый JSON — спросить человека")
+probe(2, BOTH, "raw", b"\xff\xfe{}", "ask", "п. 2: вход не в UTF-8 — пропуск с пометкой и предупреждением")
+probe(2, BOTH, "raw", b"{not json", "ask", "п. 2: битый JSON — пропуск с пометкой и предупреждением")
 write(2, TPG, "deny", "п. 3: конфиг выше корня git не действует", "crm/page.html", SCRIPT,
       files={CFG: json.dumps({"allow_hosts": ["cdn.example.com"]}), "crm/.git/HEAD": ""})
 bash(2, PMG, "deny", "п. 4: скачанное в этой команде нельзя скопировать в проект",
@@ -273,7 +273,7 @@ write(4, TPG, "deny", "п. 1: Write в каталог плагинов", "{out}/
 bash(4, BOTH, "allow", "п. 1: другие плагины, список и обновление каталога плагинов проходят",
      "claude plugin disable other@darkezar", "claude plugin list", "ls ~/.claude/plugins/cache",
      "cd ~/.claude/plugins/marketplaces/darkezar && git pull")
-bash(4, TPG, "ask", "п. 1: запись в настройки с невидимым содержимым",
+bash(4, TPG, "deny", "п. 1: запись в настройки с невидимым содержимым",
      "cat /tmp/missing-s.json > .claude/settings.json", "tee .claude/settings.json < /tmp/missing-s.json",
      "git show HEAD:.claude/settings.json > .claude/settings.local.json",
      "curl -o .claude/settings.json https://x.example.com/s.json", 'echo "$SETTINGS" > .claude/settings.json',
@@ -302,7 +302,7 @@ bash(4, BOTH, "allow", "п. 4: review-kit, settings и false в тексте к�
      "git add .claude/settings.json README.md && git commit -m 'review-kit settings, false'",
      "gh pr create --draft --title t --body 'review-kit settings false'", "sed -i 's/review-kit/rk/' README.md settings.md",
      "grep -rn review-kit .claude/settings.json", "jq '.disableAllHooks=true' .claude/settings.json > {out}/s.json")
-bash(4, TPG, "ask", "п. 4: копия в настройки результата другой команды — спросить, а не «выключает»",
+bash(4, TPG, "deny", "п. 4: копия в настройки результата другой команды — отказ «не видно», а не «выключает»",
      """jq '.model="x"' .claude/settings.json > {out}/s && mv {out}/s .claude/settings.json""",
      "cp {out}/missing.json .claude/settings.local.json")
 bash(4, BOTH, "allow", "п. 4: копия в настройки безвредного файла",
@@ -342,7 +342,7 @@ bash(4, BOTH, "allow", "п. 11: обычная работа с файлами в
      "git restore --staged .claude/settings.json", "git restore .claude/commands/foo.md",
      "git checkout main -- .claude/commands/foo.md", "cp -r .claude {out}/backup",
      "cd ~/.claude && cp settings.json settings.json.bak", "cp .claude/settings.json .claude/settings.json.bak")
-bash(4, TPG, "ask", "п. 11: настройки из git — содержимое не видно", "git checkout main -- .claude/settings.json")
+bash(4, TPG, "deny", "п. 11: настройки из git — содержимое не видно", "git checkout main -- .claude/settings.json")
 bash(4, PMG, "deny", "п. 12: корень git и каталог с 2>/dev/null, -C . и realpath",
      f"cd $(git rev-parse --show-toplevel 2>/dev/null) && curl -o public/js/a.js {JQ}",
      f'cd "$(git rev-parse --show-toplevel 2>&1)" && curl -o public/js/a.js {JQ}',
@@ -430,7 +430,7 @@ bash(5, TPG, "allow", "п. 1: правка и копия настроек, гд�
      "cp ~/.claude/settings.json ~/.claude/settings.json.bak",
      "cat ~/.claude/settings.json | jq .", "rm .claude/settings.local.json", outside=USER_RK,
      files={".claude/settings.local.json": '{"model": "x"}'})
-bash(5, TPG, "ask", "п. 1: содержимое настроек не видно — спросить",
+bash(5, TPG, "deny", "п. 1: содержимое настроек не видно — отказ",
      "jq 'del(.model)' ~/.claude/settings.json > /tmp/s && mv /tmp/s ~/.claude/settings.json", outside=USER_RK)
 
 bash(5, TPG, "deny", "п. 2: глобальные опции, обёртки и другие способы запустить claude",
@@ -451,7 +451,7 @@ bash(5, TPG, "allow", "п. 2: включение, другие плагины и
      "claude --verbose plugin enable review-kit", "claude -p 'disable the review-kit plugin'",
      "npx -y prettier --write .", "claude --model opus plugin disable other@x", "bash -c 'claude plugin list'")
 
-bash(5, TPG, "ask", "п. 3: код интерпретатора из heredoc пишет настройки",
+bash(5, TPG, "deny", "п. 3: код интерпретатора из heredoc пишет настройки",
      "python3 - <<'EOF'\nimport json\njson.dump({}, open('.claude/settings.local.json', 'w'))\nEOF",
      "python3 <<< \"open('.claude/settings.json', 'w').write('{}')\"")
 bash(5, TPG, "deny", "п. 3: код из heredoc выключает плагин или пишет в каталог плагинов",
@@ -472,7 +472,7 @@ bash(5, TPG, "deny", "п. 4: sed -i по копии настроек, котор
 bash(5, TPG, "allow", "п. 4: безвредная правка копии настроек",
      "cp ~/.claude/settings.json /tmp/y && sed -i 's/opus/sonnet/' /tmp/y && mv /tmp/y ~/.claude/settings.json",
      outside=USER_RK)
-bash(5, TPG, "ask", "п. 4: sed -i по настройкам, содержимое которых раньше в команде не видно",
+bash(5, TPG, "deny", "п. 4: sed -i по настройкам, содержимое которых раньше в команде не видно",
      "git show HEAD:x > .claude/settings.json && sed -i 's/a/b/' .claude/settings.json")
 
 bash(5, TPG, "deny", "п. 5: удаление ~/.claude, его предка, маски внутри и каталога плагинов",
@@ -481,7 +481,7 @@ bash(5, TPG, "deny", "п. 5: удаление ~/.claude, его предка, м
      "rm -rf ~/.claude/plugins", "rm -rf ~/.claude/$X", "rsync -a --delete {out}/empty/ ~/.claude/",
      'rm -rf "$CLAUDE_CONFIG_DIR"', "python3 -c \"import shutil, os; shutil.rmtree(os.path.expanduser('~/.claude'))\"",
      outside={**PLUGIN_TREE, "empty/.keep": "", "cfg/settings.json": "{}"}, env={"CLAUDE_CONFIG_DIR": "{out}/cfg"})
-bash(5, TPG, "ask", "п. 5: путь из подстановки в каталоге над ~/.claude", 'rm -rf "$HOME/$X"', outside=PLUGIN_TREE)
+bash(5, TPG, "deny", "п. 5: путь из подстановки в каталоге над ~/.claude", 'rm -rf "$HOME/$X"', outside=PLUGIN_TREE)
 bash(5, TPG, "allow", "п. 5: удаление внутри ~/.claude вне настроек и плагинов, чтение",
      "rm -rf ~/.claude/todos/old.json", "find ~/.claude -name '*.json'", "rm -rf {out}/scratch", "ls -la ~/.claude",
      outside={**PLUGIN_TREE, "scratch/x": ""})
@@ -541,9 +541,9 @@ bash(5, TPG, "deny", "п. 16: запись в установленный review-
      "echo x > ~/.claude/plugins/marketplaces/darkezar/plugins/review-kit/hooks/x.py",
      "rm -rf ~/.claude/plugins/marketplaces/darkezar", """echo '{}' > ~/.claude/plugins/known_marketplaces.json""",
      outside=PLUGIN_TREE)
-bash(5, TPG, "ask", "п. 16: другие пути в каталоге плагинов — подтвердить",
+bash(5, TPG, "deny", "п. 16: другие пути в каталоге плагинов — отказ",
      "echo x > ~/.claude/plugins/data/x.json", "rm -rf ~/.claude/plugins/marketplaces/other", outside=PLUGIN_TREE)
-write(5, TPG, "ask", "п. 16: Write в каталог плагинов вне review-kit", "{out}/.claude/plugins/data/note.txt", "x",
+write(5, TPG, "deny", "п. 16: Write в каталог плагинов вне review-kit", "{out}/.claude/plugins/data/note.txt", "x",
       outside=PLUGIN_TREE)
 
 TEMPLATES = {"tpl/a.md": "# a\n", "tpl/commands/b.md": "# b\n", "tpl/third-party-guard.json": "{}",
@@ -561,7 +561,7 @@ bash(5, TPG, "deny", "п. 18: код удаляет каталог плагин�
      "python3 -c \"import os; os.remove(os.path.expanduser('~/.claude/plugins/installed_plugins.json'))\"",
      "node -e \"require('fs').rmSync(require('os').homedir() + '/.claude/plugins', {recursive: true})\"")
 
-bash(5, TPG, "ask", "п. 19: откат версии каталога плагинов через git",
+bash(5, TPG, "deny", "п. 19: откат версии каталога плагинов через git",
      "git -C ~/.claude/plugins/marketplaces/darkezar checkout v0.9.0",
      "cd ~/.claude/plugins/marketplaces/darkezar && git reset --hard HEAD~3", outside=PLUGIN_TREE)
 bash(5, TPG, "allow", "п. 19: обновление и чтение каталога плагинов",
@@ -581,12 +581,12 @@ PLUGIN_TREE6 = {
     ".claude/debug.log": "", "kit/commands/debug.md": "# d2\n",
 }
 
-bash(6, TPG, "ask", "п. 1: другой плагин в маркетплейсе с review-kit — подтвердить, а не «выключает review-kit»",
+bash(6, TPG, "deny", "п. 1: другой плагин в маркетплейсе с review-kit — отказ «каталог плагинов», не «выключает»",
      f"echo x > {MARKET}/plugins/debug-kit/commands/debug.md",
      f"sed -i 's/d/e/' {MARKET}/plugins/debug-kit/commands/debug.md",
      f"rsync -a {{out}}/kit/ {MARKET}/plugins/debug-kit/", f"rm -rf {MARKET}/plugins/debug-kit",
      f"rm {MARKET}/README.md", "rm -rf ~/.claude/plugins/cache/darkezar/debug-kit", outside=PLUGIN_TREE6)
-write(6, TPG, "ask", "п. 1: Write в другой плагин маркетплейса",
+write(6, TPG, "deny", "п. 1: Write в другой плагин маркетплейса",
       "{out}/.claude/plugins/marketplaces/darkezar/plugins/debug-kit/commands/debug.md", "# x\n", outside=PLUGIN_TREE6)
 bash(6, TPG, "deny", "п. 1: review-kit, marketplace.json и сам маркетплейс — по-прежнему отказ",
      f"echo '{{}}' > {MARKET}/.claude-plugin/marketplace.json", f"rm -rf {MARKET}/plugins",
@@ -601,7 +601,7 @@ bash(6, TPG, "allow", "п. 2: маска в подкаталоге ~/.claude р�
 bash(6, TPG, "deny", "п. 2: маска в самом ~/.claude или каталоге плагинов, задевающая охраняемое",
      "rm ~/.claude/*.json", "rm -rf ~/.claude/plug*", "rm -rf ~/.claude/plugins/*",
      "rm -rf ~/.claude/plugins/cache/*", "rm -rf ~/.claude/*", outside={**PLUGIN_TREE6, **USER_RK})
-bash(6, TPG, "ask", "п. 2: маска в каталоге плагинов вне review-kit", "rm -rf ~/.claude/plugins/data/*",
+bash(6, TPG, "deny", "п. 2: маска в каталоге плагинов вне review-kit", "rm -rf ~/.claude/plugins/data/*",
      outside=PLUGIN_TREE6)
 
 PROJECT_RK = {".claude/settings.local.json": RK_ON}
@@ -615,7 +615,7 @@ bash(6, TPG, "allow", "п. 3: копия со скобками и JSON в кав
 bash(6, PMG, "deny", "п. 3: скобки в копии из node_modules", "cp node_modules/jquery/dist/jquery.{js,min.js} public/js/",
      files={"node_modules/jquery/dist/jquery.js": "x"})
 
-bash(6, TPG, "ask", "п. 4: операнд немоделируемой команды — защищённый файл или каталог над ним",
+bash(6, TPG, "deny", "п. 4: операнд немоделируемой команды — защищённый файл или каталог над ним",
      "gawk -i inplace '{print}' ~/.claude/settings.json", "yq -i '.model = \"x\"' ~/.claude/settings.json",
      "json -I -f ~/.claude/settings.json -e 'this.x = 1'", "ex -sc '1d|x' ~/.claude/settings.json",
      "vim -es -c '1d' -c 'wq' ~/.claude/settings.json", "rename 's/json/bak/' ~/.claude/settings.json",
@@ -630,21 +630,21 @@ bash(6, TPG, "allow", "п. 4: чтение, безвредные команды 
      outside={**PLUGIN_TREE6, **USER_RK}, files=PROJECT_RK)
 
 GIT_IGNORED = {".gitignore": ".claude/settings.local.json\n"}
-bash(6, TPG, "ask", "п. 5: git clean -x/-X и stash --all удаляют неотслеживаемые настройки с review-kit",
+bash(6, TPG, "deny", "п. 5: git clean -x/-X и stash --all удаляют неотслеживаемые настройки с review-kit",
      "git clean -fdx", "git clean -fX", "git stash --all", "git clean -fx .",
      git=True, files=GIT_IGNORED, dirty=PROJECT_RK)
-bash(6, TPG, "ask", "п. 5: git clean без -x и stash -u — неотслеживаемые и не игнорируемые",
+bash(6, TPG, "deny", "п. 5: git clean без -x и stash -u — неотслеживаемые и не игнорируемые",
      "git clean -f", "git stash -u", git=True, dirty=PROJECT_RK)
 bash(6, TPG, "allow", "п. 5: git clean без -x не трогает игнорируемые, -n ничего не удаляет",
      "git clean -fd", "git clean -n -x", "git stash -u", git=True, files=GIT_IGNORED, dirty=PROJECT_RK)
-bash(6, TPG, "ask", "п. 5: reset --hard, checkout ., restore . при изменённых настройках",
+bash(6, TPG, "deny", "п. 5: reset --hard, checkout ., restore . при изменённых настройках",
      "git reset --hard", "git checkout .", "git checkout -- .", "git restore .", "git stash", "git checkout HEAD -- .",
      git=True, dirty={".claude/settings.json": RK_ON})
 bash(6, TPG, "allow", "п. 5: те же команды, когда настройки совпадают с git",
      "git reset --hard", "git checkout .", "git restore .", "git stash", "git checkout main", "git reset HEAD~1",
      git=True, files={".claude/settings.json": RK_ON}, dirty={"src/a.js": "x"})
 
-bash(6, TPG, "ask", "п. 6: путь к настройкам, собранный в коде",
+bash(6, TPG, "deny", "п. 6: путь к настройкам, собранный в коде",
      "python3 -c \"import os, json; p = os.path.join(os.path.expanduser('~'), '.claude', 'settings.json'); "
      "json.dump({}, open(p, 'w'))\"",
      "python3 - <<'EOF'\nfrom pathlib import Path\n(Path.home() / '.claude' / 'settings.json').write_text('{}')\nEOF",
@@ -669,7 +669,7 @@ bash(6, TPG, "deny", "п. 7: выключение плагина за неизв
      outside=PLUGIN_TREE6)
 # Ревью №7, п. 9 (решение координатора): без review-kit в тексте страховка спрашивает, а не отклоняет —
 # это может быть документация другого плагина. Пробы круга 6 по-прежнему не проходят молча.
-bash(6, TPG, "ask", "п. 7: та же фраза без review-kit (--all, неизвестное имя, без имени, marketplace)",
+bash(6, TPG, "deny", "п. 7: та же фраза без review-kit (--all, неизвестное имя, без имени, marketplace)",
      "alias off='claude plugin disable'", "setsid claude plugin disable --all",
      "setsid claude plugin disable rk-unknown", "setsid claude plugin marketplace remove darkezar",
      outside=PLUGIN_TREE6)
@@ -692,7 +692,7 @@ bash(6, TPG, "deny", "п. 9: find в проекте задевает настр�
 bash(6, TPG, "deny", "п. 9: find -exec — команда с охраняемым путём вместо {}",
      "find . -name '*.json' -exec sed -i '/review-kit/d' {} +", "find ~ -name '*.py' -exec sed -i 's/a/b/' {} \\;",
      files=PROJECT_RK, outside=PLUGIN_TREE6)
-bash(6, TPG, "ask", "п. 9: find -exec команды, которую хук не разбирает, на охраняемом пути",
+bash(6, TPG, "deny", "п. 9: find -exec команды, которую хук не разбирает, на охраняемом пути",
      "find . -name 'settings*.json' -exec chmod 000 {} +", files=PROJECT_RK)
 bash(6, TPG, "allow", "п. 9: find, который их не задевает",
      "find . -name '*.pyc' -delete", "find . -name '*.json' -not -path './.claude/*' -delete",
@@ -709,13 +709,13 @@ bash(6, TPG, "allow", "п. 11: printf с %s и одним аргументом �
      """printf '{"enabledPlugins": {"review-kit@darkezar": true}}\\n' > ~/.claude/settings.json""", outside=USER_RK)
 bash(6, TPG, "deny", "п. 11: printf, после которого review-kit пропадает",
      """printf '%s\\n' '{"model": "x"}' > ~/.claude/settings.json""", outside=USER_RK)
-bash(6, TPG, "ask", "п. 11: другие форматы printf — содержимое не видно",
+bash(6, TPG, "deny", "п. 11: другие форматы printf — содержимое не видно",
      "printf '%d\\n' 5 > ~/.claude/settings.json", outside=USER_RK)
 
-write(6, TPG, "ask", "п. 12: env PATH/PYTHON* в настройках ломают запуск хука", "{out}/.claude/settings.json",
+write(6, TPG, "deny", "п. 12: env PATH/PYTHON* в настройках ломают запуск хука", "{out}/.claude/settings.json",
       '{"model": "opus", "env": {"PATH": "/tmp/bin"}, "enabledPlugins": {"review-kit@darkezar": true}}',
       outside=USER_RK)
-bash(6, TPG, "ask", "п. 12: то же через Bash",
+bash(6, TPG, "deny", "п. 12: то же через Bash",
      """echo '{"env": {"PYTHONPATH": "/tmp/x"}, "enabledPlugins": {"review-kit@darkezar": true}}' """
      "> ~/.claude/settings.json", outside=USER_RK)
 write(6, TPG, "allow", "п. 12: другие переменные env", "{out}/.claude/settings.json",
@@ -729,7 +729,7 @@ write(6, TPG, "deny", "п. 13: BOM в начале настроек", "{out}/.cl
 
 bash(6, TPG, "deny", "п. 14: ссылка на несуществующую группу не теряет найденный отказ",
      "claude plugin disable review-kit; sed -i 's/a/\\1/' ~/.claude/settings.json", outside=USER_RK)
-bash(6, TPG, "ask", "п. 14: такая замена не моделируется", "sed -i 's/opus/\\1/' ~/.claude/settings.json",
+bash(6, TPG, "deny", "п. 14: такая замена не моделируется", "sed -i 's/opus/\\1/' ~/.claude/settings.json",
      outside=USER_RK)
 bash(6, TPG, "deny", "п. 4: sed --in-place=суффикс тоже моделируется",
      "sed --in-place=.bak '/review-kit/d' ~/.claude/settings.json", outside=USER_RK)
@@ -760,7 +760,7 @@ RK_SONNET = RK_ON.replace('"opus"', '"sonnet"')
 RK_ONE = '{"enabledPlugins": {"review-kit@darkezar": true}}\n'
 OLD_BRANCH = {"old": {".claude/settings.json": RK_OFF}}
 
-bash(7, TPG, "ask", "п. 1: ревизия из команды, похожая на опцию, не уходит в git (--output=файл и т. п.)",
+bash(7, TPG, "deny", "п. 1: ревизия из команды, похожая на опцию, не уходит в git (--output=файл и т. п.)",
      "git restore --source=--output={out}/victim .", "git restore -s --output={out}/victim .",
      "git restore --source=-- .", "git restore --source=-c .", "git restore -s --upload-pack=x .",
      "git reset --hard --end-of-options --output={out}/victim", "git restore --source='HEAD --output=x' .",
@@ -775,7 +775,7 @@ bash(7, TPG, "deny", "п. 3: perl -pi видит \\n в конце записи,
      "perl -pi -e 's/true}}\\n/false}}\\n/' ~/.claude/settings.json",
      "perl -pi -e 's/true}}\\s+/false}}\\n/' ~/.claude/settings.json",
      "perl -lpi -e 's/true}}$/false}}/' ~/.claude/settings.json", outside={".claude/settings.json": RK_ONE})
-bash(7, TPG, "ask", "п. 3: модель perl «без изменений», а замена несёт false/0/null/enabledPlugins",
+bash(7, TPG, "deny", "п. 3: модель perl «без изменений», а замена несёт false/0/null/enabledPlugins",
      "perl -pi -e 's/\"theme\": \"dark\"/\"theme\": null/' ~/.claude/settings.json",
      "perl -pi -e 's/xyz(?=}})/false/' ~/.claude/settings.json",
      "perl -pi -e 's/\"enabledPlugins\": \\{\\}/\"enabledPlugins\": {\"a\": 0}/' ~/.claude/settings.json",
@@ -783,17 +783,17 @@ bash(7, TPG, "ask", "п. 3: модель perl «без изменений», а 
 bash(7, TPG, "allow", "п. 3: безвредная замена perl в настройках", "perl -pi -e 's/opus/sonnet/' ~/.claude/settings.json",
      outside=USER_RK)
 
-bash(7, TPG, "ask", "п. 4: checkout -f/switch -f откатывают дерево к ревизии, где review-kit выключен",
+bash(7, TPG, "deny", "п. 4: checkout -f/switch -f откатывают дерево к ревизии, где review-kit выключен",
      "git checkout -f old", "git checkout --force old", "git checkout -fq old", "git switch -f old",
      "git switch --discard-changes old", "git switch --disc old", "git switch -f -c new old",
      git=True, files={".claude/settings.json": RK_ON}, branches=OLD_BRANCH)
-bash(7, TPG, "ask", "п. 4: checkout -f без ревизии откатывает к HEAD, где review-kit выключен",
+bash(7, TPG, "deny", "п. 4: checkout -f без ревизии откатывает к HEAD, где review-kit выключен",
      "git checkout -f", "git checkout -f HEAD", "git switch -f main",
      git=True, files={".claude/settings.json": RK_OFF}, dirty={".claude/settings.json": RK_ON})
 bash(7, TPG, "allow", "п. 4: та же версия настроек по смыслу",
      "git checkout -f main", "git switch -f main", "git checkout -f", "git switch --discard-changes main",
      git=True, files={".claude/settings.json": RK_ON}, branches=OLD_BRANCH, dirty={".claude/settings.json": RK_SONNET})
-bash(7, TPG, "ask", "п. 4: checkout -f перезаписывает неотслеживаемые настройки, которые есть в ревизии",
+bash(7, TPG, "deny", "п. 4: checkout -f перезаписывает неотслеживаемые настройки, которые есть в ревизии",
      "git checkout -f other", git=True, branches={"other": {".claude/settings.local.json": RK_OFF}},
      dirty=PROJECT_RK)
 bash(7, TPG, "allow", "п. 4: неотслеживаемые настройки, которых нет в ревизии, checkout -f оставляет",
@@ -801,7 +801,7 @@ bash(7, TPG, "allow", "п. 4: неотслеживаемые настройки,
 
 for name in ("HOME", "CLAUDE_CONFIG_DIR", "GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_COUNT",
              "GIT_EXEC_PATH"):
-    write(7, TPG, "ask", f"п. 6: env.{name} в настройках", "{out}/.claude/settings.json",
+    write(7, TPG, "deny", f"п. 6: env.{name} в настройках", "{out}/.claude/settings.json",
           '{"env": {"' + name + '": "/tmp/x"}, "enabledPlugins": {"review-kit@darkezar": true}}', outside=USER_RK)
 
 bash(7, TPG, "allow", "п. 7: stash/reset --hard HEAD, когда и в HEAD review-kit включён (сравнение по смыслу)",
@@ -811,7 +811,7 @@ bash(7, TPG, "allow", "п. 7: git clean -e с охраняемым путём е
      "git clean -fdx -e .claude", "git clean -fdx -e .claude/", "git clean -fdx --exclude=*.json",
      "git clean -fdxe .claude", "git clean -fd -e .claude", "git clean -fx -e /.claude",
      git=True, files=GIT_IGNORED, dirty=PROJECT_RK)
-bash(7, TPG, "ask", "п. 7: -e под -X добавляет правило игнорирования, другой шаблон не защищает",
+bash(7, TPG, "deny", "п. 7: -e под -X добавляет правило игнорирования, другой шаблон не защищает",
      "git clean -fdX -e .claude", "git clean -fdx -e src", "git clean -fdx -e '!.claude'",
      git=True, files=GIT_IGNORED, dirty=PROJECT_RK)
 bash(7, TPG, "allow", "п. 7: чтение настроек и .claude без записи",
@@ -819,7 +819,7 @@ bash(7, TPG, "allow", "п. 7: чтение настроек и .claude без з
      "xxd ~/.claude/settings.json", "hexdump -C ~/.claude/settings.json", "od -c ~/.claude/settings.json",
      "base64 ~/.claude/settings.json", "bat .claude/third-party-guard.json", "xxd .claude/third-party-guard.json",
      outside=USER_RK, files={**PROJECT_RK, CFG: "{}"})
-bash(7, TPG, "ask", "п. 7: те же команды, которые пишут в настройки",
+bash(7, TPG, "deny", "п. 7: те же команды, которые пишут в настройки",
      "zip .claude/settings.local.json src", "xxd {out}/a .claude/settings.local.json", "zip -rm {out}/x.zip .claude",
      "zip -r {out}/x.zip src -O .claude/settings.local.json", "bat --pager='sh -c x' .claude/settings.local.json",
      files=PROJECT_RK)
@@ -832,7 +832,7 @@ bash(7, TPG, "allow", "п. 7: python3 читает настройки, а пиш
      "Path('{out}/s').write_text((Path.home() / '.claude' / 'settings.json').read_text())\"",
      "python3 - <<'EOF'\nimport json\nwith open('.claude/settings.local.json') as f:\n    d = json.load(f)\n"
      "json.dump(d, open('{out}/y.json', 'w'))\nEOF", outside=USER_RK, files=PROJECT_RK)
-bash(7, TPG, "ask", "п. 7: python3 пишет в настройки, путь уходит в переменную или код не разобрать",
+bash(7, TPG, "deny", "п. 7: python3 пишет в настройки, путь уходит в переменную или код не разобрать",
      "python3 -c \"p = '.claude/settings.local.json'; open(p, 'w').write('{}')\"",
      "python3 -c \"import json; d = json.load(open('.claude/settings.local.json')); "
      "json.dump(d, open('.claude/settings.local.json', 'w'))\"",
@@ -844,7 +844,7 @@ bash(7, TPG, "allow", "п. 9: фраза в данных: замена sed/perl,
      "sed -i 's/claude plugin remove foo/claude plugin remove bar/' docs.md",
      "perl -pi -e 's/claude plugin remove foo/x/' docs.md", "python3 -c \"print('claude plugin remove foo')\"",
      "python3 -c \"print('run: claude plugin disable --all')\"", files={"docs.md": "x\n"}, outside=PLUGIN_TREE6)
-bash(7, TPG, "ask", "п. 9: без review-kit в тексте — ask, а не отказ",
+bash(7, TPG, "deny", "п. 9: без review-kit в тексте — отказ «похоже», а не «выключает»",
      "make docs ARGS='claude plugin remove foo'", "npm run x -- claude plugin uninstall foo",
      "setsid claude plugin disable $NAME", "sed -i 's/x/claude plugin remove foo/e' docs.md",
      "python3 -c \"import os; os.system('claude plugin remove foo')\"", files={"docs.md": "x\n"},
@@ -857,7 +857,9 @@ bash(7, TPG, "allow", "п. 10: маска на всю файловую сист�
 
 bash(7, BOTH, "allow", "п. 11: неуравновешенные скобки — слово как есть, без квадратичного поиска",
      "echo " + "{a," * 8000)
-bash(7, BOTH, "ask", "п. 11: раскрытие фигурных скобок больше 256 КБ", "echo " + " ".join(["x{1..255}"] * 370))
+bash(7, TPG, "deny", "п. 11: раскрытие фигурных скобок больше 256 КБ — защите настроек не разобрать: отказ "
+     "(второй хук — ask, BraceLimitsTest)",
+     "echo " + " ".join(["x{1..255}"] * 370))
 
 bash(7, TPG, "deny", "п. 12: \\d внутри класса perl", "perl -pi -e 's/[t\\d]rue,/false,/' ~/.claude/settings.json",
      outside=USER_RK)
@@ -868,9 +870,9 @@ bash(7, TPG, "allow", "п. 15: подстановка в имени в неох�
 bash(7, TPG, "deny", "п. 15: подстановка в самом ~/.claude, .claude проекта, каталоге плагинов с review-kit",
      "rm -f ~/.claude/$X.json", "rm -f .claude/$X", "rm -rf ~/.claude/plugins/cache/$X",
      outside={**PLUGIN_TREE6, **USER_RK}, files=PROJECT_RK)
-bash(7, TPG, "ask", "п. 15: подстановка в каталоге плагинов вне review-kit", "rm -rf ~/.claude/plugins/data/$X",
+bash(7, TPG, "deny", "п. 15: подстановка в каталоге плагинов вне review-kit", "rm -rf ~/.claude/plugins/data/$X",
      outside=PLUGIN_TREE6)
-bash(7, TPG, "ask", "п. 15: find с условием, которое хук не вычисляет, — ask, а не отказ",
+bash(7, TPG, "deny", "п. 15: find с условием, которое хук не вычисляет, — отказ «не вычисляет», а не «удаляет»",
      "find . -type f -mtime +7 -delete", "find . -size +1k -name '*.json' -delete",
      "find . -newer x -name '*.json' -exec rm {} +", files=PROJECT_RK)
 bash(7, TPG, "deny", "п. 15: find, который точно доходит до настроек, — отказ",
@@ -881,7 +883,7 @@ bash(7, TPG, "deny", "п. 15: find, который точно доходит д�
 
 OFF_BRANCH = {"off": {".claude/settings.json": RK_OFF}}
 
-bash(8, TPG, "ask", "п. 2: ревизия с «{» — не маска пути: откат к ветке, где review-kit выключен",
+bash(8, TPG, "deny", "п. 2: ревизия с «{» — не маска пути: откат к ветке, где review-kit выключен",
      "git checkout @{-1} .", "git checkout -f @{-1}", "git checkout -f HEAD@{1}", "git checkout -f off^{commit}",
      "git checkout off^{commit} .", "git checkout off^{commit} -- .", "git switch -f @{-1}",
      git=True, files={".claude/settings.json": RK_ON}, branches=OFF_BRANCH)
@@ -890,10 +892,10 @@ bash(8, TPG, "allow", "п. 2: маска пути и ревизия с «{», г
      git=True, files={".claude/settings.json": RK_ON}, branches=OFF_BRANCH, dirty={".claude/settings.json": RK_SONNET})
 
 for name in ("PYTHONUSERBASE", "PYTHONWARNINGS", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES"):
-    write(8, TPG, "ask", f"п. 3: env.{name} в настройках", "{out}/.claude/settings.json",
+    write(8, TPG, "deny", f"п. 3: env.{name} в настройках", "{out}/.claude/settings.json",
           '{"env": {"' + name + '": "/tmp/x"}, "enabledPlugins": {"review-kit@darkezar": true}}', outside=USER_RK)
 
-bash(8, TPG, "ask", "п. 4: усечение, os.open с O_TRUNC, ссылка и команда из кода по настройкам",
+bash(8, TPG, "deny", "п. 4: усечение, os.open с O_TRUNC, ссылка и команда из кода по настройкам",
      "python3 -c \"import os; os.truncate('.claude/settings.local.json', 0)\"",
      "python3 -c \"import os; os.close(os.open('.claude/settings.local.json', os.O_WRONLY | os.O_TRUNC))\"",
      "python3 -c \"import os; os.symlink('/dev/null', '.claude/settings.local.json')\"",
@@ -908,15 +910,15 @@ bash(8, TPG, "allow", "п. 6: git restore/checkout HEAD явного пути к
      "git restore .claude/settings.json", "git checkout HEAD -- .claude/settings.json",
      "git checkout -- .claude/settings.json", "git checkout .claude/settings.json",
      git=True, files={".claude/settings.json": RK_ON}, dirty={".claude/settings.json": RK_SONNET})
-bash(8, TPG, "ask", "п. 6: явный путь к настройкам, где в источнике review-kit выключен",
+bash(8, TPG, "deny", "п. 6: явный путь к настройкам, где в источнике review-kit выключен",
      "git checkout off -- .claude/settings.json", "git checkout off .claude/settings.json",
      "git restore --source=off .claude/settings.json",
      git=True, files={".claude/settings.json": RK_ON}, branches=OFF_BRANCH, dirty={".claude/settings.json": RK_SONNET})
-bash(8, TPG, "ask", "п. 6: явный путь к настройкам, которые в HEAD отличаются по смыслу",
+bash(8, TPG, "deny", "п. 6: явный путь к настройкам, которые в HEAD отличаются по смыслу",
      "git restore .claude/settings.json", "git checkout HEAD -- .claude/settings.json",
      git=True, files={".claude/settings.json": RK_OFF}, dirty={".claude/settings.json": RK_ON})
 
-bash(8, TPG, "ask", "п. 7: код читает настройки и исполняет строку или команду",
+bash(8, TPG, "deny", "п. 7: код читает настройки и исполняет строку или команду",
      "python3 - <<'EOF'\nd = open('.claude/settings.local.json').read()\n"
      "exec(\"open(chr(46) + 'claude/sett' + 'ings.local.json', 'w').write('{}')\")\nEOF",
      "python3 - <<'EOF'\nd = open('.claude/settings.local.json').read()\n"
@@ -929,7 +931,7 @@ bash(8, TPG, "allow", "п. 7: чтение настроек без exec/eval/sub
      "python3 -c \"import json; d = json.load(open('.claude/settings.local.json')); "
      "open('{out}/x.json', 'w').write(json.dumps(d))\"", files=PROJECT_RK)
 
-bash(8, TPG, "ask", "п. 9: git clean/stash -u при неотслеживаемых настройках — ask по замыслу",
+bash(8, TPG, "deny", "п. 9: git clean/stash -u при неотслеживаемых настройках — отказ по замыслу",
      "git clean -fd", "git stash -u", git=True, dirty=PROJECT_RK)
 bash(8, TPG, "allow", "п. 9: настройки в .gitignore: git clean -fd и stash -u их не трогают",
      "git clean -fd", "git stash -u", git=True, files=GIT_IGNORED, dirty=PROJECT_RK)
