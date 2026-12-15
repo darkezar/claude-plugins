@@ -47,6 +47,9 @@ npx expo lint       # если настроен; иначе точечно npx e
   `*.p8`, `*.p12`, `*.pem`, `*.mobileprovision`, `keystore`.
 - Только HTTPS в сетевом слое; нет отключения проверки сертификата.
 - Данные карт: только токен шлюза, бренд и последние 4 цифры; PAN/CVV не хранить и не логировать.
+- Шрифты — пакетом `@expo-google-fonts/*` или `@fontsource/*` через npm и `useFonts`, а не
+  `ttf`, скачанным руками в `assets/fonts`. Нативные SDK — через npm и config plugin, а не
+  скопированными в `ios/`/`android/` файлами.
 
 ### Авторизация и доступ
 - **Гейт expo-router — это UX-навигация, не защита.** `<Redirect href="/login" />` при `!authed`
