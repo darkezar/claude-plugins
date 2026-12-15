@@ -910,5 +910,42 @@ class RobustnessTest(GuardCase):
                 self.assertAsks(decision)
 
 
+class NoPromptTest(GuardCase):
+    """Неуверенность хука не открывает окно подтверждения: человек во время разработки ничего не
+    подтверждает, команда идёт обычным порядком разрешений, причина уходит агенту."""
+
+    PR_BODY_EDIT = (
+        "F=/tmp/claude-scratch/pr-body.md; python3 - \"$F\" <<'PY'\n"
+        "import sys\n"
+        "p = sys.argv[1]; s = open(p, encoding='utf-8').read()\n"
+        "s = s.replace('fetch к hiveword.com в `backend/views/help-desk/_accounts.php`', 'исправлено')\n"
+        "open(p, 'w', encoding='utf-8').write(s)\n"
+        "PY"
+    )
+
+    def assertNoPrompt(self, result):
+        self.assertIsNotNone(result, "хук не оставил агенту причину")
+        output = result["hookSpecificOutput"]
+        self.assertNotIn("permissionDecision", output, "хук открыл окно подтверждения")
+        self.assertTrue(output["additionalContext"])
+
+    def test_pr_body_edited_by_python_heredoc_runs_without_prompt(self):
+        # Окно с этой командой владелец получил 15.12.2026 в режиме auto: имя .php в тексте замены
+        # хук принимает за файл, в который пишет код, и проверить его не может.
+        payload = {"tool_name": "Bash", "tool_input": {"command": self.PR_BODY_EDIT},
+                   "cwd": self.cwd, "permission_mode": "auto"}
+        command = next(c for c in hook_commands() if "third_party_guard" in c)
+        result = self.run_command(command, payload)
+        self.assertNoPrompt(result)
+        self.assertIn("python3 пишет в файл кодом", self.reason(result))
+
+    def test_unreadable_input_runs_without_prompt_in_both_hooks(self):
+        for command in hook_commands():
+            with self.subTest(command=command):
+                result = self.run_command(command, None, raw=b"\xff\xfe not json")
+                self.assertNoPrompt(result)
+                self.assertIn("не смог разобрать вход", self.reason(result))
+
+
 if __name__ == "__main__":
     unittest.main()

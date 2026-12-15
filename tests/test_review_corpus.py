@@ -24,7 +24,7 @@ from typing import NamedTuple
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # и для python3 -m unittest tests.test_review_corpus
-from hook_testcase import HookTestCase, load_hook  # noqa: E402
+from hook_testcase import HookTestCase, load_hook, verdict  # noqa: E402
 
 TPG, PMG, BOTH = "third_party_guard", "package_manager_guard", "оба"
 GIT = shutil.which("git")
@@ -1007,8 +1007,7 @@ class ReviewCorpusTest(HookTestCase):
             result = self.run_hook(item.tool, tool_input, env=env, cwd=cwd)
         if result is None:
             return "allow", ""
-        output = result["hookSpecificOutput"]
-        return output["permissionDecision"], output["permissionDecisionReason"]
+        return verdict(result["hookSpecificOutput"])
 
     def check_round(self, number):
         items = [item for item in PROBES if item.round == number]

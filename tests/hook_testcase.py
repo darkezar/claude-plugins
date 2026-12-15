@@ -36,6 +36,14 @@ def hook_commands():
             if {"Write", "Edit", "MultiEdit", "Bash"} <= set(entry["matcher"].split("|"))]
 
 
+def verdict(output):
+    """(решение, причина) из hookSpecificOutput. ask хука — пометка без permissionDecision:
+    окна подтверждения нет, причина уходит агенту в additionalContext."""
+    if "permissionDecision" in output:
+        return output["permissionDecision"], output["permissionDecisionReason"]
+    return "ask", output["additionalContext"]
+
+
 class HookTestCase(unittest.TestCase):
     guard = None  # модуль проверяемого хука
 
@@ -100,14 +108,14 @@ class HookTestCase(unittest.TestCase):
 
     @staticmethod
     def reason(result):
-        return result["hookSpecificOutput"]["permissionDecisionReason"]
+        return verdict(result["hookSpecificOutput"])[1]
 
     def assertDecision(self, expected, result, message):
         self.assertIsNotNone(result, message)
-        self.assertEqual(expected, result["hookSpecificOutput"]["permissionDecision"], self.reason(result))
+        self.assertEqual(expected, verdict(result["hookSpecificOutput"])[0], self.reason(result))
 
     def assertDenied(self, result):
         self.assertDecision("deny", result, "хук пропустил действие, которое должен отклонить")
 
     def assertAsks(self, result):
-        self.assertDecision("ask", result, "хук не спросил человека")
+        self.assertDecision("ask", result, "хук не пометил действие как непроверенное")

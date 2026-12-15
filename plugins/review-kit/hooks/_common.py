@@ -6,7 +6,7 @@ wget, cp, tar, unzip, git), обёртки (sudo, timeout, xargs…), bash -c и
 ($(pwd), $PWD, $HOME…), лексер Bash для third_party_guard и защиты настроек.
 
 Модуль лежит рядом с хуками: hooks.json запускает python3 <каталог>/<хук>.py, и каталог скрипта
-уже в sys.path. Если модуль не загрузился, хук не пропускает действие молча, а спрашивает человека.
+уже в sys.path. Если модуль не загрузился, хук пропускает действие с причиной для агента (_fallback).
 """
 import bisect
 import collections
@@ -26,7 +26,7 @@ CONFIG_NAME = 'third-party-guard.json'
 CONFIG_PATH = os.path.join('.claude', CONFIG_NAME)
 MAX_READ = 5 * 1024 * 1024  # больше не читаем: хук должен уложиться в таймаут
 # Больше этого текст не сканируем: на таком объёме проверка не укладывается в таймаут с запасом,
-# поэтому решение отдаётся человеку (ask), а не пропускается молча.
+# поэтому решение — ask (причина уходит агенту), а не молчаливый пропуск.
 MAX_SCAN = 1024 * 1024
 # Сколько всего хук читает с диска на одну проверку (копии, sed, патчи); больше — ask.
 READ_BUDGET = 4 * 1024 * 1024
@@ -73,7 +73,7 @@ class OverBudget(BaseException):
 
 class TooComplex(OverBudget):
     """Команду не разобрать в пределах (args[0] — почему): раскрытие фигурных скобок больше
-    BRACE_OUTPUT. Хук сразу спрашивает человека."""
+    BRACE_OUTPUT. Хук сразу отвечает ask."""
 
 
 # ---------- файлы, корень проекта, конфиг ----------
@@ -330,17 +330,26 @@ def is_disabled(*switches):
     return any(os.environ.get(name, '').lower() == 'off' for name in switches)
 
 
+def hook_output(decision, reason):
+    """Ответ Claude Code. deny — отказ с причиной для агента. ask — «хук не уверен»: окна
+    подтверждения нет, действие идёт обычным порядком разрешений, причина уходит агенту
+    в контекст. Человек ничего не подтверждает: сторонние ресурсы ловят ревью и CI."""
+    if decision == 'ask':
+        return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'additionalContext': reason}}
+    return {'hookSpecificOutput': {
+        'hookEventName': 'PreToolUse',
+        'permissionDecision': decision,
+        'permissionDecisionReason': reason,
+    }}
+
+
 def emit(decision, reason):
-    """Решение в stdout. Только ASCII (\\uXXXX): вывод не падает на stdout не в UTF-8.
+    """Ответ в stdout. Только ASCII (\\uXXXX): вывод не падает на stdout не в UTF-8.
 
     Если записать не удалось, код выхода 2: Claude Code блокирует действие, а не пропускает его.
     """
     try:
-        sys.stdout.write(json.dumps({'hookSpecificOutput': {
-            'hookEventName': 'PreToolUse',
-            'permissionDecision': decision,
-            'permissionDecisionReason': reason,
-        }}, ensure_ascii=True) + '\n')
+        sys.stdout.write(json.dumps(hook_output(decision, reason), ensure_ascii=True) + '\n')
         sys.stdout.flush()
     except Exception as error:  # noqa: BLE001
         try:
@@ -359,7 +368,7 @@ def read_payload():
 
 class SlowRegex(OverBudget):
     """Замена sed не уложилась во внутренний бюджет или заведомо не уложится (args[0] — почему).
-    Её ловит тот, кто моделирует sed, и спрашивает человека; общий бюджет — OverBudget."""
+    Её ловит тот, кто моделирует sed, и отвечает ask; общий бюджет — OverBudget."""
 
 
 def alarm_usable():
@@ -442,8 +451,9 @@ class Output:
 def run_hook(hook_name, decide, switches):
     """Каркас PreToolUse: decide(tool_name, tool_input, cwd) -> (решение, причина) или None.
 
-    Битый вход, ошибка проверки или проверка дольше BUDGET_SECONDS не пропускают действие молча:
-    решение ask с причиной. Без SIGALRM то же ask в срок выводит запасной сторож и завершает процесс.
+    Битый вход, ошибка проверки или проверка дольше BUDGET_SECONDS — решение ask с причиной: окна
+    нет, агент видит причину (hook_output). Без SIGALRM то же ask в срок выводит запасной сторож
+    и завершает процесс.
     """
     global _reads
     if is_disabled(*switches):
@@ -486,7 +496,7 @@ def evaluate(hook_name, decide):
                 raise TypeError('tool_input не объект')
             result = decide(text_of(payload.get('tool_name')), tool_input,
                             text_of(payload.get('cwd')) or os.getcwd())
-        except Exception as error:  # noqa: BLE001 — любая ошибка проверки уходит человеку
+        except Exception as error:  # noqa: BLE001 — любая ошибка проверки — ask
             result = ('ask', f'хук {hook_name} упал: {type(error).__name__}; проверь действие вручную')
     return result
 

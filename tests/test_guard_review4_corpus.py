@@ -18,7 +18,7 @@ from typing import NamedTuple
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hook_testcase import HookTestCase, PLUGIN_ROOT, load_hook  # noqa: E402
+from hook_testcase import HookTestCase, PLUGIN_ROOT, load_hook, verdict  # noqa: E402
 from test_review_corpus import CFG, JQ, SCRIPT, layout, put_files  # noqa: E402
 
 TPG, PMG, BOTH = "third_party_guard", "package_manager_guard", "оба"
@@ -185,8 +185,7 @@ class GuardReview4CorpusTest(HookTestCase):
             result = self.run_hook(item.tool, tool_input, env=env, cwd=cwd)
         if result is None:
             return "allow", ""
-        output = result["hookSpecificOutput"]
-        return output["permissionDecision"], output["permissionDecisionReason"]
+        return verdict(result["hookSpecificOutput"])
 
     def test_round_4_findings_stay_fixed(self):
         for item in PROBES:
@@ -205,7 +204,7 @@ class GuardReview4CorpusTest(HookTestCase):
 
 class GuardTimeBudgetTest(HookTestCase):
     """Тяжёлый вход: настоящий процесс хука укладывается в 5 с (бюджет 2,5 с) и, не успев
-    проверить, спрашивает человека (ask), а не молчит (п. 8, 9 и 25)."""
+    проверить, помечает это агенту (ask), а не молчит (п. 8, 9 и 25)."""
 
     LIMIT = 5
 
@@ -218,7 +217,7 @@ class GuardTimeBudgetTest(HookTestCase):
         elapsed = time.monotonic() - started
         self.assertEqual(0, result.returncode, result.stderr.decode(errors="replace"))
         output = result.stdout.decode().strip()
-        return (json.loads(output)["hookSpecificOutput"]["permissionDecision"] if output else "allow"), elapsed
+        return (verdict(json.loads(output)["hookSpecificOutput"])[0] if output else "allow"), elapsed
 
     def test_heavy_commands_fit_budget(self):
         outside = Path(self.outside.name)
@@ -256,7 +255,7 @@ class GuardTimeBudgetTest(HookTestCase):
 
 class GuardModulesTest(HookTestCase):
     """Хуки собраны из модулей рядом (_common, _sed, _settings_guard): они находятся и при
-    python3 -I, чужой модуль с тем же именем не подменяет свой, а без модуля хук спрашивает человека."""
+    python3 -I, чужой модуль с тем же именем не подменяет свой, а без модуля хук пропускает с причиной для агента."""
 
     def run_hook_file(self, hooks, hook, flags=(), cwd=None, env=None):
         payload = json.dumps({"tool_name": "Bash", "cwd": self.cwd, "tool_input": {
@@ -285,8 +284,8 @@ class GuardModulesTest(HookTestCase):
             for hook in (TPG, PMG):
                 with self.subTest(hook=hook):
                     output = self.run_hook_file(copy, hook)
-                    self.assertEqual("ask", output["permissionDecision"])
-                    self.assertIn("ModuleNotFoundError", output["permissionDecisionReason"])
+                    self.assertNotIn("permissionDecision", output)
+                    self.assertIn("ModuleNotFoundError", output["additionalContext"])
 
 
 if __name__ == "__main__":
