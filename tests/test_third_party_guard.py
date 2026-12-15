@@ -416,7 +416,7 @@ class BashWritesTest(GuardCase):
         ):
             with self.subTest(command=command):
                 self.assertDenied(self.bash(command))
-        # Файла нет — подставленный чужой адрес виден, но контекст нет: спросить.
+        # Файла нет — подставленный чужой адрес виден, но контекст нет: ask (пропуск с пометкой).
         self.assertAsks(self.bash("sed -i 's|/a.js|https://cdn.example.com/a.js|' missing.html"))
         self.assertIsNone(self.bash("sed -i 's/a.js/b.js/g' page.html"))
 
@@ -691,9 +691,9 @@ class SettingsTest(GuardCase):
         ):
             with self.subTest(command=command):
                 self.assertDenied(self.bash(command))
-        # Копия файла, которого хук не видит, — не «выключает», а «проверь».
+        # Копия файла, которого хук не видит, — отказ с причиной «не видит», а не «выключает».
         decision = self.bash("cp /tmp/missing-settings.json .claude/settings.local.json")
-        self.assertAsks(decision)
+        self.assertDenied(decision)
         self.assertIn("не видит", self.reason(decision))
         # Человек уже выключил хук: правка рядом и удаление переключателя проходят, чтение тоже.
         self.put(".claude/settings.json", '{"env": {"THIRD_PARTY_GUARD": "off"}, "model": "a"}')
@@ -736,9 +736,9 @@ class SettingsTest(GuardCase):
         self.assertIsNone(self.write(".claude/settings.json", "{}"))
         self.assertIsNone(self.bash("jq 'del(.disableAllHooks)' .claude/settings.json > /tmp/s"))
         self.assertIsNone(self.bash("grep -n disableAllHooks .claude/settings.json"))
-        # Значение, которое хук не понял, — спросить.
-        self.assertAsks(self.write(".claude/settings.json", '{"disableAllHooks": 1}'))
-        self.assertAsks(self.bash("jq '.disableAllHooks |= not' .claude/settings.json | sponge .claude/settings.json"))
+        # Значение, которое хук не понял, — тоже отказ: неуверенность защиты настроек.
+        self.assertDenied(self.write(".claude/settings.json", '{"disableAllHooks": 1}'))
+        self.assertDenied(self.bash("jq '.disableAllHooks |= not' .claude/settings.json | sponge .claude/settings.json"))
 
 
     def test_marketplace_removal_is_denied(self):
@@ -757,7 +757,8 @@ class SettingsTest(GuardCase):
 
 
 class RobustnessTest(GuardCase):
-    """Сбой, битый вход, таймаут и запуск настоящей командой: действие не проходит молча."""
+    """Сбой, битый вход, таймаут и запуск настоящей командой: действие не проходит молча — агент
+    получает причину, пользователь — предупреждение."""
 
     def test_switched_off_by_environment(self):
         self.assertIsNone(self.write("index.scss", GOOGLE_IMPORT, env={"THIRD_PARTY_GUARD": "off"}))
@@ -812,7 +813,7 @@ class RobustnessTest(GuardCase):
                 self.bash(command)
                 self.assertLess(time.monotonic() - started, 5)
 
-    def test_hook_error_asks_human_instead_of_passing(self):
+    def test_hook_error_is_marked_instead_of_passing(self):
         with mock.patch.object(guard, "findings", side_effect=RuntimeError("boom")):
             decision = self.write("page.html", "<p>x</p>")
         self.assertAsks(decision)
@@ -908,6 +909,43 @@ class RobustnessTest(GuardCase):
                                                       "tool_input": {"command": line}})
                 self.assertLess(time.monotonic() - started, 10)
                 self.assertAsks(decision)
+
+
+class NoPromptTest(GuardCase):
+    """Неуверенность хука не открывает окно подтверждения: человек во время разработки ничего не
+    подтверждает, команда идёт обычным порядком разрешений, причина уходит агенту."""
+
+    PR_BODY_EDIT = (
+        "F=/tmp/claude-scratch/pr-body.md; python3 - \"$F\" <<'PY'\n"
+        "import sys\n"
+        "p = sys.argv[1]; s = open(p, encoding='utf-8').read()\n"
+        "s = s.replace('fetch к hiveword.com в `backend/views/help-desk/_accounts.php`', 'исправлено')\n"
+        "open(p, 'w', encoding='utf-8').write(s)\n"
+        "PY"
+    )
+
+    def assertNoPrompt(self, result):
+        self.assertIsNotNone(result, "хук не оставил агенту причину")
+        output = result["hookSpecificOutput"]
+        self.assertNotIn("permissionDecision", output, "хук открыл окно подтверждения")
+        self.assertTrue(output["additionalContext"])
+
+    def test_pr_body_edited_by_python_heredoc_runs_without_prompt(self):
+        # Окно с этой командой владелец получил 15.12.2026 в режиме auto: имя .php в тексте замены
+        # хук принимает за файл, в который пишет код, и проверить его не может.
+        payload = {"tool_name": "Bash", "tool_input": {"command": self.PR_BODY_EDIT},
+                   "cwd": self.cwd, "permission_mode": "auto"}
+        command = next(c for c in hook_commands() if "third_party_guard" in c)
+        result = self.run_command(command, payload)
+        self.assertNoPrompt(result)
+        self.assertIn("python3 пишет в файл кодом", self.reason(result))
+
+    def test_unreadable_input_runs_without_prompt_in_both_hooks(self):
+        for command in hook_commands():
+            with self.subTest(command=command):
+                result = self.run_command(command, None, raw=b"\xff\xfe not json")
+                self.assertNoPrompt(result)
+                self.assertIn("не смог разобрать вход", self.reason(result))
 
 
 if __name__ == "__main__":

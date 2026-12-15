@@ -42,15 +42,23 @@ SWITCHES = ('THIRD_PARTY_GUARD', 'PACKAGE_MANAGER_GUARD')
 
 
 def _fallback(error):
-    """Общий модуль хуков не загрузился: спросить человека, а не упасть с кодом 1 (его Claude Code
-    пропускает). Если и записать не удалось — код 2, как у emit: действие блокируется."""
+    """Общий модуль хуков не загрузился: пропустить с причиной для агента и предупреждением
+    пользователю, как сбой в _common.run_hook. Если и записать не удалось — код 2, как у emit:
+    действие блокируется."""
     if any(os.environ.get(name, '').lower() == 'off' for name in SWITCHES):
         sys.exit(0)
+    what = type(error).__name__
+    output = {
+        'hookSpecificOutput': {
+            'hookEventName': 'PreToolUse',
+            'additionalContext': f'Действие выполнено без проверки хука: хук {HOOK_NAME} упал: {what}. '
+                                 'Проверь результат: если действие положило в репозиторий сторонний код в '
+                                 'обход npm/composer, убери его.',
+        },
+        'systemMessage': f'review-kit: хук {HOOK_NAME} не сработал (упал: {what}), действие выполнено без проверки',
+    }
     try:
-        sys.stdout.write(json.dumps({'hookSpecificOutput': {
-            'hookEventName': 'PreToolUse', 'permissionDecision': 'ask',
-            'permissionDecisionReason': f'хук {HOOK_NAME} упал: {type(error).__name__}; проверь действие вручную',
-        }}, ensure_ascii=True) + '\n')
+        sys.stdout.write(json.dumps(output, ensure_ascii=True) + '\n')
         sys.stdout.flush()
     except Exception:  # noqa: BLE001
         sys.exit(2)
@@ -66,7 +74,7 @@ try:
         run_hook, shell_script, split_operators, strip_heredocs, strip_wrappers, tar_extract, text_of,
         unzip_extract, url_host, wget_outputs, within,
     )
-except Exception as _error:  # noqa: BLE001 — без общего модуля проверить нечем: спросить человека
+except Exception as _error:  # noqa: BLE001 — без общего модуля проверить нечем: _fallback
     if __name__ != '__main__':
         raise
     _fallback(_error)

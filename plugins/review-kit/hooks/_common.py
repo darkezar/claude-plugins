@@ -6,7 +6,8 @@ wget, cp, tar, unzip, git), обёртки (sudo, timeout, xargs…), bash -c и
 ($(pwd), $PWD, $HOME…), лексер Bash для third_party_guard и защиты настроек.
 
 Модуль лежит рядом с хуками: hooks.json запускает python3 <каталог>/<хук>.py, и каталог скрипта
-уже в sys.path. Если модуль не загрузился, хук не пропускает действие молча, а спрашивает человека.
+уже в sys.path. Если модуль не загрузился, хук пропускает действие с причиной для агента и
+предупреждением пользователю (_fallback).
 """
 import bisect
 import collections
@@ -26,13 +27,15 @@ CONFIG_NAME = 'third-party-guard.json'
 CONFIG_PATH = os.path.join('.claude', CONFIG_NAME)
 MAX_READ = 5 * 1024 * 1024  # больше не читаем: хук должен уложиться в таймаут
 # Больше этого текст не сканируем: на таком объёме проверка не укладывается в таймаут с запасом,
-# поэтому решение отдаётся человеку (ask), а не пропускается молча.
+# поэтому решение — ask (причина уходит агенту; в защите настроек — отказ), а не молчаливый пропуск.
 MAX_SCAN = 1024 * 1024
-# Сколько всего хук читает с диска на одну проверку (копии, sed, патчи); больше — ask.
+# Сколько всего хук читает с диска на одну проверку (копии, sed, патчи); больше — ask (в защите
+# настроек — отказ).
 READ_BUDGET = 4 * 1024 * 1024
-# Бюджет времени на проверку (без запуска Python): дольше — ask. Таймаут хука в hooks.json — 10 с,
-# а хук, который не уложился в него, Claude Code пропускает молча. Обычная команда проверяется за
-# 5–50 мс; 2,5 с оставляют запас и на машине под нагрузкой, а весь процесс укладывается в 5 с.
+# Бюджет времени на проверку (без запуска Python): дольше — ask (в защите настроек — отказ). Таймаут
+# хука в hooks.json — 10 с, а хук, который не уложился в него, Claude Code пропускает молча. Обычная
+# команда проверяется за 5–50 мс; 2,5 с оставляют запас и на машине под нагрузкой, а весь процесс
+# укладывается в 5 с.
 BUDGET_SECONDS = 2.5
 FILE_TOOLS = ('Write', 'Edit', 'MultiEdit')
 
@@ -73,7 +76,7 @@ class OverBudget(BaseException):
 
 class TooComplex(OverBudget):
     """Команду не разобрать в пределах (args[0] — почему): раскрытие фигурных скобок больше
-    BRACE_OUTPUT. Хук сразу спрашивает человека."""
+    BRACE_OUTPUT. Хук сразу отвечает ask (в защите настроек — отказ)."""
 
 
 # ---------- файлы, корень проекта, конфиг ----------
@@ -290,8 +293,8 @@ def applied_edit(tool_name, tool_input, path):
     """(файл до, файл после) для Edit и MultiEdit; None — правку к файлу не применить.
 
     Замены идут по очереди, как их применяет Claude Code: replace_all — все вхождения, иначе
-    первое. Нет файла, он больше MAX_SCAN или old_string не нашёлся — None: тогда сравниваются
-    только old_string и new_string, как раньше.
+    первое. Нет файла, он больше MAX_READ или old_string не нашёлся — None: тогда сравниваются
+    только old_string и new_string.
     """
     if tool_name == 'Edit':
         edits = [tool_input]
@@ -303,7 +306,7 @@ def applied_edit(tool_name, tool_input, path):
         return None
     try:
         real = os.path.realpath(path)
-        if not os.path.isfile(real) or os.path.getsize(real) > MAX_SCAN:
+        if not os.path.isfile(real) or os.path.getsize(real) > MAX_READ:
             return None
     except OSError:
         return None
@@ -330,17 +333,47 @@ def is_disabled(*switches):
     return any(os.environ.get(name, '').lower() == 'off' for name in switches)
 
 
-def emit(decision, reason):
-    """Решение в stdout. Только ASCII (\\uXXXX): вывод не падает на stdout не в UTF-8.
+# Начало причины ask: additionalContext агент получает вместе с результатом, то есть после действия.
+UNCHECKED_PREFIX = 'Действие выполнено без проверки хука: '
+UNCHECKED_ADVICE = (
+    'Проверь результат: если действие подключило к страницам ресурс со стороннего сервера или '
+    'положило в репозиторий сторонний код в обход npm/composer, убери это через Edit. Дальше такие '
+    'правки делай через Write или Edit — их хук проверяет целиком.'
+)
+
+
+def failure_warning(hook_name, what, outcome='действие выполнено без проверки'):
+    """systemMessage пользователю, когда хук не сработал: иначе стабильно падающий хук молча
+    перестаёт защищать. outcome — что стало с действием."""
+    return f'review-kit: хук {hook_name} не сработал ({what}), {outcome}'
+
+
+def hook_output(decision, reason, warning=None):
+    """Ответ Claude Code. deny — отказ с причиной для агента. ask — «хук не уверен»: окна
+    подтверждения нет, действие идёт обычным порядком разрешений, причина уходит агенту
+    в контекст вместе с результатом. Человек ничего не подтверждает: сторонние ресурсы ловят ревью
+    и CI. warning — systemMessage пользователю (только когда хук не сработал)."""
+    if decision == 'ask':
+        output = {'hookSpecificOutput': {'hookEventName': 'PreToolUse',
+                                         'additionalContext': UNCHECKED_PREFIX + reason}}
+    else:
+        output = {'hookSpecificOutput': {
+            'hookEventName': 'PreToolUse',
+            'permissionDecision': decision,
+            'permissionDecisionReason': reason,
+        }}
+    if warning:
+        output['systemMessage'] = warning
+    return output
+
+
+def emit(decision, reason, warning=None):
+    """Ответ в stdout. Только ASCII (\\uXXXX): вывод не падает на stdout не в UTF-8.
 
     Если записать не удалось, код выхода 2: Claude Code блокирует действие, а не пропускает его.
     """
     try:
-        sys.stdout.write(json.dumps({'hookSpecificOutput': {
-            'hookEventName': 'PreToolUse',
-            'permissionDecision': decision,
-            'permissionDecisionReason': reason,
-        }}, ensure_ascii=True) + '\n')
+        sys.stdout.write(json.dumps(hook_output(decision, reason, warning), ensure_ascii=True) + '\n')
         sys.stdout.flush()
     except Exception as error:  # noqa: BLE001
         try:
@@ -359,7 +392,7 @@ def read_payload():
 
 class SlowRegex(OverBudget):
     """Замена sed не уложилась во внутренний бюджет или заведомо не уложится (args[0] — почему).
-    Её ловит тот, кто моделирует sed, и спрашивает человека; общий бюджет — OverBudget."""
+    Её ловит тот, кто моделирует sed, и отвечает ask; общий бюджет — OverBudget."""
 
 
 def alarm_usable():
@@ -373,15 +406,18 @@ class time_budget:
 
     На SIGALRM: сигнал прерывает и долгий перебор регулярки — модуль re проверяет сигналы во время
     поиска. Бюджеты вкладываются: внутренний (замена sed) не продлевает внешний, а по выходе из
-    него внешний взводится заново на остаток. Без SIGALRM (Windows, не главный поток) внешний
-    бюджет держит запасной сторож — поток threading.Timer: в срок он вызывает on_timeout (вывести
-    ask и завершить процесс); вложенные бюджеты тогда не действуют.
+    него внешний взводится заново на остаток. Каждый бюджет поднимает исключение один раз: уже
+    сработавший заново не взводится, иначе второй OverBudget настигает обработчик первого.
+    Без SIGALRM (Windows, не главный поток) внешний бюджет держит запасной сторож — поток
+    threading.Timer: в срок он вызывает on_timeout (вывести ask и завершить процесс); вложенные
+    бюджеты тогда не действуют.
     """
     active = []  # взведённые бюджеты, внешний первым
 
     def __init__(self, seconds, why=None, error=OverBudget, on_timeout=None):
         self.seconds, self.why, self.error, self.on_timeout = seconds, why, error, on_timeout
         self.deadline, self.previous, self.armed, self.timer = None, None, False, None
+        self.fired = False
 
     def __enter__(self):
         now = time.monotonic()
@@ -400,11 +436,14 @@ class time_budget:
 
     @staticmethod
     def fire(*_):
-        """Сигнал: исключение того бюджета, срок которого вышел (внешний важнее внутреннего)."""
-        if not time_budget.active:
+        """Сигнал: исключение того бюджета, срок которого вышел (внешний важнее внутреннего); уже
+        сработавший второй раз его не поднимает."""
+        waiting = [b for b in time_budget.active if not b.fired]
+        if not waiting:
             return
         now = time.monotonic()
-        budget = next((b for b in time_budget.active if b.deadline <= now + 0.001), time_budget.active[-1])
+        budget = next((b for b in waiting if b.deadline <= now + 0.001), waiting[-1])
+        budget.fired = True
         raise budget.error(*([budget.why] if budget.why else []))
 
     def __exit__(self, *_):
@@ -415,7 +454,9 @@ class time_budget:
         if self.armed:
             outer = time_budget.active[-1] if time_budget.active else None
             if outer is not None and outer.armed:
-                signal.setitimer(signal.ITIMER_REAL, max(outer.deadline - time.monotonic(), 0.001))
+                waiting = next((b for b in reversed(time_budget.active) if not b.fired), None)
+                left = max(waiting.deadline - time.monotonic(), 0.001) if waiting else 0
+                signal.setitimer(signal.ITIMER_REAL, left)
             else:
                 signal.setitimer(signal.ITIMER_REAL, 0)
                 # None — прежний обработчик ставил не Python: возвращаем обработчик по умолчанию.
@@ -429,31 +470,66 @@ class Output:
     def __init__(self):
         self.lock, self.sent = threading.Lock(), False
 
-    def send(self, decision, reason):
+    def send(self, decision, reason, warning=None):
         """emit, если решения ещё не было; True — вывели мы."""
         with self.lock:
             if self.sent:
                 return False
             self.sent = True
-            emit(decision, reason)
+            emit(decision, reason, warning)
         return True
+
+
+class deny_on_timeout:
+    """Ответ на таймаут вместо ask: verdict отдают и OverBudget, дошедший до run_hook, и запасной
+    сторож без SIGALRM.
+
+    Пока проверка внутри блока — отказ reason; если блок прерван исключением, отказ остаётся и после
+    него. settle() закрепляет вычисленный отказ: поздний таймаут его уже не заменит. Обычный выход без
+    закреплённого отказа возвращает прежнее значение.
+    """
+    verdict = None
+
+    def __init__(self, reason):
+        self.pending, self.previous = ('deny', reason), None
+
+    def __enter__(self):
+        self.previous = deny_on_timeout.verdict
+        deny_on_timeout.verdict = self.pending
+        return self
+
+    def __exit__(self, error_type, *_):
+        if error_type is None and deny_on_timeout.verdict is self.pending:
+            deny_on_timeout.verdict = self.previous
+        return False
+
+    @staticmethod
+    def settle(result):
+        """result как есть; отказ (deny) становится ответом на любой поздний таймаут."""
+        if result and result[0] == 'deny':
+            deny_on_timeout.verdict = result
+        return result
 
 
 def run_hook(hook_name, decide, switches):
     """Каркас PreToolUse: decide(tool_name, tool_input, cwd) -> (решение, причина) или None.
 
-    Битый вход, ошибка проверки или проверка дольше BUDGET_SECONDS не пропускают действие молча:
-    решение ask с причиной. Без SIGALRM то же ask в срок выводит запасной сторож и завершает процесс.
+    Битый вход, ошибка проверки или проверка дольше BUDGET_SECONDS — ask с причиной для агента и
+    systemMessage пользователю (окна нет, hook_output). Без SIGALRM то же в срок выводит запасной
+    сторож и завершает процесс. Таймаут внутри deny_on_timeout или после вычисленного отказа — отказ.
     """
     global _reads
     if is_disabled(*switches):
         return
     _reads, output = Reads(), Output()
-    late = f'хук {hook_name} не уложился в {BUDGET_SECONDS:g} с: проверь действие вручную'
+    deny_on_timeout.verdict = None
+    late = (f'хук {hook_name} не уложился в {BUDGET_SECONDS:g} с. {UNCHECKED_ADVICE}',
+            failure_warning(hook_name, f'не уложился в {BUDGET_SECONDS:g} с'))
 
     def watchdog():
+        verdict = deny_on_timeout.verdict
         try:
-            if output.send('ask', late):
+            if output.send(*(verdict or ('ask', *late))):
                 os._exit(0)
         except SystemExit:  # вывод не удался: код 2, Claude Code блокирует действие
             os._exit(2)
@@ -461,33 +537,38 @@ def run_hook(hook_name, decide, switches):
     try:
         with time_budget(BUDGET_SECONDS, on_timeout=watchdog):
             result = evaluate(hook_name, decide)
-    except TooComplex as error:
-        result = ('ask', f'хук {hook_name}: {error.args[0]}; проверь действие вручную')
     except OverBudget as error:
         why = f' ({error.args[0]})' if error.args else ''
-        result = ('ask', f'хук {hook_name} не уложился в {BUDGET_SECONDS:g} с{why}: проверь действие вручную')
+        result = deny_on_timeout.verdict or (
+            ('ask', f'хук {hook_name}: {error.args[0]}. {UNCHECKED_ADVICE}') if isinstance(error, TooComplex)
+            else ('ask', f'хук {hook_name} не уложился в {BUDGET_SECONDS:g} с{why}. {UNCHECKED_ADVICE}', late[1]))
     finally:
         _reads = None
         time_budget.active.clear()
+        deny_on_timeout.verdict = None
     if result:
         output.send(*result)
 
 
 def evaluate(hook_name, decide):
-    """Решение по входу из stdin; ошибка входа или проверки — ask."""
+    """Решение по входу из stdin; ошибка входа или проверки — ask с предупреждением пользователю."""
     try:
         payload = read_payload()
     except Exception as error:  # noqa: BLE001 — не-UTF-8, битый JSON, не объект
-        result = ('ask', f'хук {hook_name} не смог разобрать вход: {type(error).__name__}; проверь действие вручную')
+        what = type(error).__name__
+        result = ('ask', f'хук {hook_name} не смог разобрать вход: {what}. {UNCHECKED_ADVICE}',
+                  failure_warning(hook_name, f'вход не разобран: {what}'))
     else:
         try:
             tool_input = payload.get('tool_input') or {}
             if not isinstance(tool_input, dict):
                 raise TypeError('tool_input не объект')
-            result = decide(text_of(payload.get('tool_name')), tool_input,
-                            text_of(payload.get('cwd')) or os.getcwd())
-        except Exception as error:  # noqa: BLE001 — любая ошибка проверки уходит человеку
-            result = ('ask', f'хук {hook_name} упал: {type(error).__name__}; проверь действие вручную')
+            result = deny_on_timeout.settle(decide(text_of(payload.get('tool_name')), tool_input,
+                                                   text_of(payload.get('cwd')) or os.getcwd()))
+        except Exception as error:  # noqa: BLE001 — любая ошибка проверки — ask
+            what = type(error).__name__
+            result = ('ask', f'хук {hook_name} упал: {what}. {UNCHECKED_ADVICE}',
+                      failure_warning(hook_name, f'упал: {what}'))
     return result
 
 
@@ -715,7 +796,9 @@ def hide_substitutions(command):
     """Текст, где каждая $(…) — одно слово $__SUB, и тексты подстановок по порядку.
 
     Без этого лексер режет $(ls) на «$ ( ls )», и cp $(ls) public/x.html теряет цель. Команды
-    внутри подстановки не пропадают: parse_commands разбирает их отдельно.
+    внутри подстановки не пропадают: parse_commands разбирает их отдельно. Незакрытая $( (в том
+    числе после «#»: хук комментарии не разбирает) забирает весь хвост целиком — он проверяется как
+    команда, а не теряет последний символ.
     """
     out, inner, i, size, quote = [], [], 0, len(command), None
     while i < size:
@@ -729,8 +812,8 @@ def hide_substitutions(command):
         elif char == '$' and command.startswith('$(', i):
             end = substitution_end(command, i + 2)
             out.append('$__SUB')  # значение неизвестно; одно имя на все — одинаковые копии схлопываются
-            inner.append(command[i + 2:end - 1])
-            i = end
+            inner.append(command[i + 2:end - 1] if end is not None else command[i + 2:])
+            i = size if end is None else end
             continue
         else:
             if char == "'" and not quote:
@@ -743,7 +826,7 @@ def hide_substitutions(command):
 
 
 def substitution_end(command, position):
-    """Позиция после «)», закрывающей $( (с учётом кавычек и вложенных скобок); нет — конец текста."""
+    """Позиция после «)», закрывающей $( (с учётом кавычек и вложенных скобок); нет такой — None."""
     depth, quote, size = 1, None, len(command)
     while position < size:
         char = command[position]
@@ -763,7 +846,7 @@ def substitution_end(command, position):
             if not depth:
                 return position + 1
         position += 1
-    return size
+    return None
 
 
 PLAIN_WORDS = re.compile(r'[();<>|&\n]+|[^\s();<>|&]+')

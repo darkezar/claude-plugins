@@ -18,7 +18,13 @@ Bash проверяется, когда команда пишет в файл в
 после cd, фигурные скобки раскрыты; cat/head/tail файла в страницу — как копия; sed -i и простые
 perl -pi -e 's/…/…/' моделируются, а скрипт из одних d/p/q ничего не добавляет). Если содержимое
 не видно (копия из подстановки, curl -o, dd, patch без файла, sed или perl, который модель не
-повторит, sed -i с чужим адресом по файлам из xargs или $(…)), хук спрашивает человека.
+повторит, sed -i с чужим адресом по файлам из xargs или $(…)), решение — ask.
+
+ask — «хук не уверен в содержимом»: окна подтверждения нет, действие идёт обычным порядком
+разрешений Claude Code, а причина уходит агенту в контекст вместе с результатом
+(_common.hook_output). Человек во время разработки ничего не подтверждает: такие подключения
+ловят ревью и CI проекта. Текст больше MAX_SCAN проверяется по первым MAX_SCAN символам (у правки —
+добавленных строк): найденное подключение — отказ, иначе ask.
 
 Исключения проекта — `.claude/third-party-guard.json`:
   {"allow_hosts": ["pay.example.com", "*.example.net"], "ignore_paths": ["legacy/selenium/**"]}
@@ -33,16 +39,18 @@ CLAUDE_PROJECT_DIR или рабочий каталог. Исключения в
 файла (Write, Edit, MultiEdit и любую Bash-команду с его именем, кроме чтения) хук отклоняет,
 как и выключение хуков в настройках Claude Code (settings*.json, в том числе любое значение,
 кроме true, у review-kit в enabledPlugins и пропажу true у включённого), выключение или удаление
-плагина review-kit, удаление ~/.claude и запись в установленный review-kit в каталоге плагинов
-(другие пути там — ask). Команду, которую хук не разбирает, но операнд которой — защищённый файл
-или каталог над ним, git, который откатит или удалит такой файл, и код, собирающий путь к
-настройкам, хук отдаёт человеку (ask). Эта защита проверяется первой и со своим бюджетом чтения.
+плагина review-kit, удаление ~/.claude и запись в каталог плагинов (кроме обновления git pull).
+Команду, которую хук не разбирает, но операнд которой — защищённый файл или каталог над ним, git,
+который откатит или удалит такой файл, код, собирающий путь к настройкам, и запись в настройки,
+содержимое которой не видно, хук тоже отклоняет: неуверенность этой защиты — отказ, а не ask
+(.claude и ~/.claude ревью не видит). Эта защита проверяется первой и со своим бюджетом чтения;
+не уложилась в пределы или команда больше MAX_COMMAND — тоже отказ.
 
 Общий код обоих хуков — в _common.py, защита файла исключений, .claude, настроек и плагина —
 в _settings_guard.py, движок sed — в _sed.py (рядом в этом каталоге).
-Если проверка упала, вход не разобрался или проверка не уложилась в бюджет времени (2,5 с;
-без SIGALRM его держит поток-сторож), хук не пропускает действие молча, а просит человека
-проверить его.
+Если проверка упала, вход не разобрался или проверка подключений не уложилась в бюджет времени
+(2,5 с; без SIGALRM его держит поток-сторож) — ask и предупреждение пользователю (systemMessage):
+хук не сработал, действие выполнено без проверки.
 
 Переменные окружения:
   THIRD_PARTY_GUARD=off   выключить проверку
@@ -61,15 +69,23 @@ SWITCHES = ('THIRD_PARTY_GUARD',)
 
 
 def _fallback(error):
-    """Общие модули хуков не загрузились: спросить человека, а не упасть с кодом 1 (его Claude Code
-    пропускает). Если и записать не удалось — код 2: действие блокируется."""
+    """Общие модули хуков не загрузились: пропустить с причиной для агента и предупреждением
+    пользователю, как сбой в _common.run_hook. Если и записать не удалось — код 2: действие
+    блокируется."""
     if any(os.environ.get(name, '').lower() == 'off' for name in SWITCHES):
         sys.exit(0)
+    what = type(error).__name__
+    output = {
+        'hookSpecificOutput': {
+            'hookEventName': 'PreToolUse',
+            'additionalContext': f'Действие выполнено без проверки хука: хук {HOOK_NAME} упал: {what}. '
+                                 'Проверь результат: если действие подключило к страницам ресурс со '
+                                 'стороннего сервера или изменило настройки Claude Code, верни как было.',
+        },
+        'systemMessage': f'review-kit: хук {HOOK_NAME} не сработал (упал: {what}), действие выполнено без проверки',
+    }
     try:
-        sys.stdout.write(json.dumps({'hookSpecificOutput': {
-            'hookEventName': 'PreToolUse', 'permissionDecision': 'ask',
-            'permissionDecisionReason': f'хук {HOOK_NAME} упал: {type(error).__name__}; проверь действие вручную',
-        }}, ensure_ascii=True) + '\n')
+        sys.stdout.write(json.dumps(output, ensure_ascii=True) + '\n')
         sys.stdout.flush()
     except Exception:  # noqa: BLE001
         sys.exit(2)
@@ -80,10 +96,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from _common import (  # noqa: E402
         BUDGET_SECONDS, COPIERS, FILE_TOOLS, INTERPRETERS, MARK, MAX_READ, MAX_SCAN, REMOTE_TARGET, SCRIPT_EXTENSIONS,
-        STYLE_EXTENSIONS, TAR_NAMES, WRITE_HINT, BashText, OverBudget, SlowRegex, TooLarge, changed_texts,
-        command_options, config_list, copy_parts, curl_outputs, expand_known, file_path_of, find_exec, git_subcommand,
-        in_vendor_dir, option_values, project_root, read_budgeted, read_config, read_text, readable, run_hook,
-        tar_extract, text_of, unwrap, unzip_extract, url_host, walk, wget_outputs, within,
+        STYLE_EXTENSIONS, TAR_NAMES, WRITE_HINT, BashText, OverBudget, SlowRegex, TooLarge, applied_edit,
+        changed_texts, command_options, config_list, copy_parts, curl_outputs, deny_on_timeout, edit_pairs,
+        expand_known, failure_warning, file_path_of, find_exec,
+        git_subcommand, in_vendor_dir, option_values, project_root, read_budgeted, read_config, read_text, readable,
+        run_hook, tar_extract, text_of, unwrap, unzip_extract, url_host, walk, wget_outputs, within,
     )
     from _sed import apply_sed, only_selects, perl_inplace, sed_commands, sed_script_and_files  # noqa: E402
     from _settings_guard import guard_claude  # noqa: E402
@@ -342,8 +359,12 @@ def introduced(old, new, allow_hosts=()):
 
     Закомментированное подключение не действует: закомментировать существующее можно. Сравниваются
     вид и адрес действующих подключений с учётом числа повторов: дубль существующего подключения —
-    новое подключение, а раскомментированное — новое действующее.
+    новое подключение, а раскомментированное — новое действующее. Текст больше MAX_SCAN — см.
+    introduced_in_large.
     """
+    old, new = old or '', new or ''
+    if len(old) > MAX_SCAN or len(new) > MAX_SCAN:
+        return introduced_in_large(old, new, allow_hosts)
     before = collections.Counter((f.kind, f.url) for f in findings(old or '', allow_hosts) if not f.commented)
     result = []
     for finding in findings(new or '', allow_hosts):
@@ -355,6 +376,42 @@ def introduced(old, new, allow_hosts=()):
         else:
             result.append(finding)
     return result
+
+
+def introduced_in_large(old, new, allow_hosts=()):
+    """Текст больше MAX_SCAN целиком в бюджет времени не проверить: подключения ищутся в строках,
+    которых не было в старом тексте (см. head_findings), без контекста вокруг них.
+
+    Добавленная или убранная строка с границей многострочного комментария (<!--, -->, /*, */) может
+    открыть подключение в строке, которая не менялась: тогда без найденного отказа — TooLarge (ask).
+    """
+    old_lines, new_lines = old.split('\n'), new.split('\n')
+    kept, fresh = set(old_lines), set(new_lines)
+    added = '\n'.join(line for line in new_lines if line not in kept)
+    found = head_findings(added, allow_hosts, size=max(len(old), len(new)))
+    if not any(f.level == 'deny' for f in found):
+        removed = '\n'.join(line for line in old_lines if line not in fresh)
+        if COMMENT_BOUNDARY.search(added) or COMMENT_BOUNDARY.search(removed):
+            raise TooLarge(max(len(old), len(new)))
+    return found
+
+
+COMMENT_BOUNDARY = re.compile(r'<!--|-->|/\*|\*/')
+
+
+def head_findings(text, allow_hosts=(), size=None):
+    """Действующие подключения текста. Текст не больше MAX_SCAN проверяется целиком; больший — по
+    первым MAX_SCAN символам целыми строками: подключение там — находки (отказ), иначе остальное не
+    проверено — TooLarge (ask) с размером size (по умолчанию — размер текста)."""
+    if len(text) <= MAX_SCAN:
+        return [f for f in findings(text, allow_hosts) if not f.commented]
+    head = text[:MAX_SCAN]
+    if '\n' in head:
+        head = head[:head.rfind('\n')]
+    found = [f for f in findings(head, allow_hosts) if f.level == 'deny' and not f.commented]
+    if found:
+        return found
+    raise TooLarge(size or len(text))
 
 
 # ---------- разбор Bash ----------
@@ -551,8 +608,8 @@ class BashPlan:
             self.unseen += [('dd of=', t) for t in targets if is_web_file(t)]
             self.touched.update(targets)
         elif name in ('curl', 'wget'):
-            # .js/.css и подобные скачанные файлы ведёт package_manager_guard (deny или allow_vendored_paths
-            # человека); здесь — страницы и шаблоны, в которых может быть подключение.
+            # .js/.css и подобные скачанные файлы ведёт package_manager_guard: отказ, если путь не в
+            # allow_vendored_paths файла исключений; здесь — страницы и шаблоны, в которых может быть подключение.
             outputs = [absolute(o, here) for o in
                        (curl_outputs if name == 'curl' else wget_outputs)([name] + args)[0]]
             self.downloads += [(f'{name} пишет в файл', o) for o in outputs
@@ -689,7 +746,12 @@ class BashCheck:
         found = []
         whole = [p for p in map(self.checked, plan.whole) if p]
         if whole:
-            found += findings(BASH_ESCAPE.sub(r'\1', self.bash.command), self.hosts(whole))
+            text = BASH_ESCAPE.sub(r'\1', self.bash.command)
+            try:
+                found += (findings if len(text) <= MAX_SCAN else head_findings)(text, self.hosts(whole))
+            except TooLarge as error:  # копии, sed и патчи ниже проверяются и так
+                found.append(Finding('текст команды проверен не целиком (больше предела или слишком много '
+                                     'адресов)', '', f'{error.args[0]} символов', False, 'ask'))
         texts = {}  # путь -> текст после предыдущих sed этой же команды
         for target in plan.sed:
             found += self.sed_findings(target, texts)
@@ -743,7 +805,7 @@ class BashCheck:
                 continue  # дальше в команде текст файла — как до отбора строк: в нём все строки после него
             if target.unmodeled or path in target.touched:
                 # Что окажется в файле к моменту sed, не видно: замена не судится по нынешнему файлу,
-                # а находки в ней — повод спросить, а не отклонить.
+                # а находки в ней — повод для ask, а не отказ.
                 why = f'sed {target.unmodeled}' if target.unmodeled else 'sed по файлу, который команда записала раньше'
                 found.append(Finding(f'{why}: результат хук не моделирует', '', path, False, 'ask'))
                 continue
@@ -889,8 +951,10 @@ def check(tool_name, tool_input, cwd, bash=None):
     if not is_checked_file(path, root, config_list(config, 'ignore_paths')):
         return []
     allow_hosts = allow_entries(config_list(config, 'allow_hosts'))
-    if tool_name == 'Write' and over_scan(path):
-        return written_over_large(path, text_of(tool_input.get('content')), allow_hosts)
+    if over_scan(path):
+        if tool_name == 'Write':
+            return written_over_large(path, text_of(tool_input.get('content')), allow_hosts)
+        return edited_over_large(tool_name, tool_input, path, allow_hosts)
     result = []
     for old, new in changed_texts(tool_name, tool_input, path):
         result += introduced(old, new, allow_hosts)
@@ -911,6 +975,20 @@ def written_over_large(path, content, allow_hosts):
         raise TooLarge(os.path.getsize(path))
     old = set(read_text(path).split('\n'))
     return introduced('', '\n'.join(line for line in content.split('\n') if line not in old), allow_hosts)
+
+
+def edited_over_large(tool_name, tool_input, path, allow_hosts):
+    """Edit и MultiEdit файла больше MAX_SCAN: new_string сравниваются с old_string (так виден дубль
+    существующего подключения), а правка, применённая к файлу, — по добавленным строкам
+    (introduced_in_large): так видно и подключение, с которого сняли комментарий. Файл больше MAX_READ
+    целиком не прочитать — ask."""
+    found = [f for old, new in edit_pairs(tool_name, tool_input, path) for f in introduced(old, new, allow_hosts)]
+    if any(f.level == 'deny' for f in found):
+        return found
+    if os.path.getsize(path) > MAX_READ:
+        raise TooLarge(os.path.getsize(path))
+    whole = applied_edit(tool_name, tool_input, path)
+    return found + (introduced(*whole, allow_hosts) if whole else [])
 
 
 def listed(found):
@@ -944,50 +1022,73 @@ def reason(tool_name, found):
     return text
 
 
+ADVICE = (
+    'Проверь результат: если правка подключила к страницам ресурс со стороннего сервера (шрифт, '
+    'скрипт, стиль, картинку с чужого хоста), убери его через Edit. Дальше такие правки делай через '
+    'Write или Edit — их хук проверяет целиком.'
+)
+COMMAND_TOO_LARGE_REASON = (
+    'Команда слишком большая для проверки хуком third_party_guard ({} символов без тел heredoc, '
+    'предел — {} КБ): хук не может проверить, не выключает ли она хуки и не подключает ли ресурсы со '
+    'сторонних серверов, поэтому отклоняет её. Разбей её на части или запиши файл через Write/Edit.'
+)
+GUARD_UNCHECKED_REASON = (
+    'Хук third_party_guard не успел или не смог проверить, не меняет ли действие настройки Claude Code, '
+    'файл исключений .claude/third-party-guard.json или установленный review-kit ({}), поэтому '
+    'отклоняет его. Разбей действие на части, сделай правку через Write или Edit или назови файлы '
+    'явно; если это нужно сделать именно так, скажи пользователю, какую команду выполнить.'
+)
+
+
 def ask_reason(found):
-    return (
-        'Хук third_party_guard не может уверенно проверить правку:\n' + listed(found) + '\n\n'
-        'Проверь, что она не подключает к страницам ресурсы со сторонних серверов (шрифты, '
-        'скрипты, стили, картинки с чужих хостов). Правку через Write или Edit хук проверяет '
-        'целиком.'
-    )
+    return 'third_party_guard не смог уверенно проверить правку:\n' + listed(found) + '\n\n' + ADVICE
 
 
 def decide(tool_name, tool_input, cwd):
-    """Сначала защита файла исключений, настроек и плагина (свой бюджет чтения): найденное
-    выключение — отказ, даже если проверка подключений не уложится в пределы. Затем подключения."""
+    """Сначала защита файла исключений, настроек и плагина (свой бюджет чтения): любой её вердикт —
+    отказ, в том числе когда она не уложилась в пределы, упала и когда команда больше MAX_COMMAND
+    (такую не разобрать в бюджет). Вычисленный отказ закрепляется (deny_on_timeout.settle): поздний
+    таймаут его не заменит. Затем подключения: найденное — отказ, неуверенность — ask."""
     bash = BashText(text_of(tool_input.get('command'))) if tool_name == 'Bash' else None
     if bash and len(bash.stripped) > MAX_COMMAND:
-        return 'ask', too_large_reason(TooLarge(len(bash.command)))  # такую команду не разобрать в бюджет
+        return 'deny', COMMAND_TOO_LARGE_REASON.format(len(bash.stripped), MAX_COMMAND // 1024)
+    verdict = None
     try:
-        verdict = guard_claude(tool_name, tool_input, cwd, bash)
-    except TooLarge as error:
-        return 'ask', too_large_reason(error)
-    if verdict and verdict[0] == 'deny':
-        return verdict
-    also = f'\n\nКроме того: {verdict[1]}' if verdict else ''
+        with deny_on_timeout(GUARD_UNCHECKED_REASON.format(f'не уложился в {BUDGET_SECONDS:g} с')):
+            verdict = deny_on_timeout.settle(guard_claude(tool_name, tool_input, cwd, bash))
+        if verdict:
+            return verdict
+    except (TooLarge, OverBudget) as error:
+        return verdict or deny_on_timeout.settle(('deny', GUARD_UNCHECKED_REASON.format(guard_limit(error))))
+    except Exception as error:  # noqa: BLE001 — сбой защиты настроек — отказ с предупреждением, не пропуск
+        what = f'упал: {type(error).__name__}'
+        return verdict or deny_on_timeout.settle(('deny', GUARD_UNCHECKED_REASON.format(what),
+                                                  failure_warning(HOOK_NAME, what, 'действие отклонено')))
     try:
         found = check(tool_name, tool_input, cwd, bash)
     except TooLarge as error:
-        return 'ask', too_large_reason(error) + also
-    except OverBudget:
-        if not verdict:
-            raise
-        return 'ask', f'Хук third_party_guard не уложился в {BUDGET_SECONDS:g} с: проверь действие вручную.' + also
+        return 'ask', too_large_reason(error)
     denied = [f for f in found if f.level == 'deny']
     if denied:
         return 'deny', reason(tool_name, denied)
-    if verdict:
-        return verdict
     if found:
         return 'ask', ask_reason(found)
     return None
 
 
+def guard_limit(error):
+    """Какой предел защиты настроек превышен — для причины отказа."""
+    if isinstance(error, TooLarge):
+        return f'прочитать нужно больше предела: {error.args[0]} символов'
+    if error.args:
+        return error.args[0]
+    return f'не уложился в {BUDGET_SECONDS:g} с'
+
+
 def too_large_reason(error):
-    return (f'Правка слишком большая для хука third_party_guard ({error.args[0]} символов) или '
-            'в ней слишком много адресов: проверь вручную, что она не подключает ресурсы со '
-            'сторонних серверов.')
+    return (f'правка слишком большая для хука third_party_guard ({error.args[0]} символов) или в ней '
+            'слишком много адресов. Проверь результат: если правка подключила к страницам ресурс со '
+            'стороннего сервера, убери его через Edit. Дальше большие правки разбивай на части.')
 
 
 def main():

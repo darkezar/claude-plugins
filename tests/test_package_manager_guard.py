@@ -658,7 +658,8 @@ class ConfigTest(GuardCase):
 
 
 class RobustnessTest(GuardCase):
-    """Сбой, битый вход, таймаут и запуск настоящей командой: действие не проходит молча."""
+    """Сбой, битый вход, таймаут и запуск настоящей командой: действие не проходит молча — агент
+    получает причину, пользователь — предупреждение."""
 
     def test_switched_off_by_environment(self):
         for env in ({"PACKAGE_MANAGER_GUARD": "off"}, {"THIRD_PARTY_GUARD": "off"}):
@@ -674,12 +675,12 @@ class RobustnessTest(GuardCase):
         self.assertAsks(decision)
         self.assertIn("не уложился", self.reason(decision))
 
-    def test_hook_error_asks_human_instead_of_passing(self):
+    def test_hook_error_is_marked_instead_of_passing(self):
         with mock.patch.object(guard, "check", side_effect=RuntimeError("boom")):
             decision = self.bash("true")
         self.assertAsks(decision)
         self.assertIn("RuntimeError", self.reason(decision))
-        self.assertIn("проверь действие вручную", self.reason(decision))
+        self.assertTrue(self.reason(decision).startswith("Действие выполнено без проверки хука"))
 
     def test_unreadable_input_asks_instead_of_passing(self):
         for data in (b"{not json", b"[1, 2]", b"\xff\xfe{}"):

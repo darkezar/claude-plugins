@@ -83,12 +83,12 @@ class GitArgumentInjectionTest(GitRepoCase):
                 f"git checkout -f --end-of-options --output={victim}",
                 f"git restore --source='HEAD --output={victim}' .", "git restore --source=$'HEAD\\t-c' ."]
 
-    def test_option_like_revision_asks_without_git(self):
+    def test_option_like_revision_denied_without_git(self):
         for command in self.commands():
             with self.subTest(command=command):
                 result = self.decide(command)
                 self.assertEqual("precious\n", Path(self.victim).read_text())  # на 664ed48 — пустой файл
-                self.assertAsks(result)
+                self.assertDenied(result)
                 self.assertNotCrashed(result)
 
     def test_through_hooks_json_command(self):
@@ -99,7 +99,7 @@ class GitArgumentInjectionTest(GitRepoCase):
                 payload = {"tool_name": "Bash", "tool_input": {"command": bash}, "cwd": self.cwd}
                 result = self.run_command(command, payload, env=self.env())
                 self.assertEqual("precious\n", Path(self.victim).read_text())
-                self.assertAsks(result)
+                self.assertDenied(result)
 
     def test_revision_is_never_passed_as_option(self):
         calls = []
@@ -179,7 +179,7 @@ class CheckoutForceTest(GitRepoCase):
         for command in ("git checkout -f old", "git checkout --force old", "git switch -f old",
                         "git switch --discard-changes old", "git switch --disc old"):
             with self.subTest(command=command):
-                self.assertAsks(self.decide(command))
+                self.assertDenied(self.decide(command))
         self.assertIsNone(self.decide("git checkout -f main"))
 
     def test_untracked_settings_absent_from_target_stay(self):
@@ -192,7 +192,7 @@ class CheckoutForceTest(GitRepoCase):
     def test_untracked_settings_present_in_target_are_overwritten(self):
         self.branch("other", {".claude/settings.local.json": RK_OFF})
         self.put(".claude/settings.local.json", RK_ON)
-        self.assertAsks(self.decide("git checkout -f other"))
+        self.assertDenied(self.decide("git checkout -f other"))
         git(self.cwd, "checkout", "-q", "-f", "other")
         self.assertEqual(RK_OFF, Path(self.cwd, ".claude/settings.local.json").read_text())
 
@@ -203,13 +203,14 @@ class CheckoutForceTest(GitRepoCase):
         git(self.cwd, "add", "-A")
         git(self.cwd, "commit", "-qm", "bare")
         git(self.cwd, "checkout", "-q", "-f", "main")
-        self.assertAsks(self.decide("git checkout -f bare"))
+        self.assertDenied(self.decide("git checkout -f bare"))
         git(self.cwd, "checkout", "-q", "-f", "bare")
         self.assertFalse(os.path.exists(Path(self.cwd, ".claude/settings.json")))
 
 
 class RunGitTest(GitRepoCase):
-    """п. 5, п. 14: git ищется только в абсолютных каталогах PATH; без ответа git — ask."""
+    """п. 5, п. 14: git ищется только в абсолютных каталогах PATH; без ответа git — отказ
+    (неуверенность защиты настроек)."""
 
     def test_git_lookup_skips_current_and_relative_directories(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -259,14 +260,14 @@ class RunGitTest(GitRepoCase):
                     mock.patch.object(settings.subprocess, "run", side_effect=error):
                 self.assertIsNone(settings.run_git(self.cwd, ["ls-files"]))
 
-    def test_no_answer_or_failure_asks(self):
+    def test_no_answer_or_failure_denies(self):
         self.put(".claude/settings.json", RK_ON.replace('"opus"', '"sonnet"'))
         for answer in (None, (128, b""), (1, b"")):
             with self.subTest(answer=answer), mock.patch.object(settings, "run_git", return_value=answer):
                 for command in ("git reset --hard", "git checkout .", "git clean -fdx", "git checkout -f main"):
-                    self.assertAsks(self.decide(command))
+                    self.assertDenied(self.decide(command))
         with mock.patch.dict(os.environ, {"PATH": ""}):
-            self.assertAsks(self.bash("git reset --hard", env={**self.env(), "PATH": ""}))
+            self.assertDenied(self.bash("git reset --hard", env={**self.env(), "PATH": ""}))
 
 
 class RemoveReasonTest(HookTestCase):
@@ -312,7 +313,8 @@ class LazyGlobTest(HookTestCase):
 
 
 class BraceLimitsTest(HookTestCase):
-    """п. 11: незакрытые скобки не ищутся квадратично, раскрытие больше 256 КБ — ask."""
+    """п. 11: незакрытые скобки не ищутся квадратично, раскрытие больше 256 КБ — отказ защиты настроек у
+    third_party_guard (команду не разобрать) и ask у package_manager_guard."""
 
     guard = guard
 
@@ -326,11 +328,11 @@ class BraceLimitsTest(HookTestCase):
         command = "echo " + " ".join(["x{1..255}"] * 370)
         with self.assertRaises(common.TooComplex):
             common.expand_braces(command)
-        for module in (guard, pm_guard):
+        for module, expected in ((guard, "deny"), (pm_guard, "ask")):
             with self.subTest(hook=module.__name__):
                 self.guard = module
                 result = self.bash(command)
-                self.assertAsks(result)
+                self.assertDecision(expected, result, "хук промолчал")
                 self.assertIn("фигурных скобок", self.reason(result))
                 self.assertNotIn("упал", self.reason(result))
 

@@ -25,7 +25,7 @@ GIT = shutil.which("git")
 class LazyFetchTest(GitRepoCase):
     """п. 1: частичный клон с promisor-удалённым ext:: и protocol.ext.allow=always; git без
     GIT_NO_LAZY_FETCH (обёртка снимает переменную) — cat-file не догружает объект и не исполняет
-    команду из .git/config: маркер не появляется, ответ ask."""
+    команду из .git/config: маркер не появляется, ответ — отказ (git не ответил)."""
 
     def setUp(self):
         super().setUp()
@@ -53,7 +53,7 @@ class LazyFetchTest(GitRepoCase):
         self.assertTrue(os.path.exists(self.marker))
 
     def test_hook_does_not_run_ext_command(self):
-        self.assertAsks(self.bash("git reset --hard", env={**self.env(), "PATH": self.path}))
+        self.assertDenied(self.bash("git reset --hard", env={**self.env(), "PATH": self.path}))
         self.assertFalse(os.path.exists(self.marker), "git хука догрузил объект через ext::")
 
 
@@ -98,7 +98,7 @@ class GitReasonTest(GitRepoCase):
     def test_untracked(self):
         self.put(".claude/settings.local.json", RK_ON)
         result = self.decide("git clean -fd")
-        self.assertAsks(result)
+        self.assertDenied(result)
         self.assertIn("удалит неотслеживаемый файл", self.reason(result))
         self.assertIn(".gitignore", self.reason(result))
 
@@ -107,7 +107,7 @@ class GitReasonTest(GitRepoCase):
         git(self.cwd, "commit", "-qam", "off")
         self.put(".claude/settings.json", RK_ON)
         result = self.decide("git reset --hard")
-        self.assertAsks(result)
+        self.assertDenied(result)
         self.assertIn("откатит", self.reason(result))
         self.assertNotIn("неотслеживаем", self.reason(result))
         self.assertNotIn("не отслеживается", self.reason(result))

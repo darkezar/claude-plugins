@@ -7,9 +7,12 @@
 плагинов. Проверка — страховка от небрежности, а не граница защиты.
 
 Настройки проверяются по тому, что команда в них записывает: текст (echo, printf, heredoc),
-источник копии, результат sed. Если содержимое не видно (файл из подстановки, git show, curl), хук
-спрашивает человека; отказ «выключает хуки» — только когда выключение найдено. Команду, которую хук
-не разбирает, но операнд которой — защищённый файл или каталог над ним, он отдаёт человеку (ask).
+источник копии, результат sed. Если содержимое не видно (файл из подстановки, git show, curl), —
+вердикт ask («не уверен»); причина «выключает хуки» — только когда выключение найдено.
+Команда, которую хук не разбирает, но операнд которой — защищённый файл или каталог над ним, — тоже ask.
+Внутренний ask guard_claude отдаёт отказом: правку .claude и ~/.claude ревью не видит, поэтому
+пропуск с пометкой её бы не остановил. ask и deny различаются видом причины и тем, какой вердикт
+главнее (strongest).
 
 Для git reset --hard, checkout, restore, stash, clean, checkout -f и switch -f хук сам запускает git, но
 только git ls-files, ls-tree, cat-file blob и rev-parse --verify --end-of-options (см. run_git): они не
@@ -1018,10 +1021,11 @@ class ClaudeGuard:
                     previous, in_claude = in_claude, previous if target == '-' else enters_claude_dir(target, in_claude)
                 elif name == 'popd':
                     previous, in_claude = in_claude, stack.pop() if stack else False
-        except (Exception, OverBudget):  # noqa: BLE001 — ошибка проверки дальше станет ask
-            # Не успели, не смогли прочитать всё или проверка упала: найденное выключение — по-прежнему отказ.
+        except (Exception, OverBudget):  # noqa: BLE001 — предел дальше станет отказом, сбой — ask
+            # Не успели, не смогли прочитать всё или проверка упала: уже найденное — по-прежнему отказ
+            # со своей причиной (guard_claude отклоняет и ask).
             found = strongest(self.verdicts)
-            if found and found[0] == 'deny':
+            if found:
                 return found
             raise
         return strongest(self.verdicts)
@@ -1411,7 +1415,7 @@ class ClaudeGuard:
         сам .claude проекта или каталог, под которым лежат настройки с включённым review-kit, —
         отказ; в каталоге плагинов — как plugin_area (review-kit — отказ, остальное — ask); в
         неохраняемом подкаталоге (rm ~/.claude/todos/${SESSION}.json) — проходит: подстановку с «../»
-        хук не моделирует; в предке ~/.claude ($HOME/$X) — спросить."""
+        хук не моделирует; в предке ~/.claude ($HOME/$X) — ask (отказ, см. guard_claude)."""
         known = re.split(r'[$`' + MARK + ']', expand_known(word, cwd) or word, maxsplit=1)[0]
         prefix = resolve_in(os.path.dirname(known) if not known.endswith('/') else known, cwd) if known else None
         if not prefix:
@@ -2187,15 +2191,21 @@ SWITCH_REASON = (
     'человек, а не агент. Не обходи это другим инструментом: если проверка мешает, объясни пользователю '
     'почему — он решит сам.'
 )
+# Причины ниже, кроме явных выключений, — неуверенность защиты: guard_claude отклоняет и её. В каждой —
+# выход для агента: Write/Edit (их хук проверяет целиком), явное имя файла, другой текст или команда
+# для пользователя.
 SWITCH_ASK_REASON = (
     'Действие меняет disableAllHooks или review-kit в настройках Claude Code (settings*.json), а хук '
-    'не понял, выключает ли это хуки: проверь вручную. Выключать хуки решает человек, а не агент.'
+    'не понял, выключает ли это хуки, поэтому отклонил его. Запиши значение явно через Write или Edit: '
+    '"disableAllHooks": false или без ключа, у review-kit в enabledPlugins — true. Выключать хуки решает '
+    'человек, а не агент: если это нужно, скажи пользователю, что изменить.'
 )
 UNSEEN_REASON = (
     'Команда пишет в настройки Claude Code (settings*.json) содержимое, которое хук не видит (результат '
-    'другой команды, файл из подстановки, git, скачанное): проверь, что оно не выключает хуки '
-    '(THIRD_PARTY_GUARD, PACKAGE_MANAGER_GUARD, disableAllHooks, review-kit в enabledPlugins). Правку '
-    'настроек через Write или Edit хук проверяет сам.'
+    'другой команды, файл из подстановки, git, скачанное), поэтому отклонена: не выключает ли оно хуки '
+    '(THIRD_PARTY_GUARD, PACKAGE_MANAGER_GUARD, disableAllHooks, review-kit в enabledPlugins), не проверить. '
+    'Сделай правку настроек через Write или Edit — их хук проверяет целиком; если содержимое должно '
+    'прийти из команды, скажи пользователю, какую команду выполнить.'
 )
 MARKETPLACE_REASON = (
     'Команда удаляет каталог плагинов (claude plugin marketplace remove): вместе с ним снимаются его '
@@ -2212,10 +2222,11 @@ PLUGIN_REASON = (
     'объясни пользователю почему — он решит сам.'
 )
 PLUGIN_ASK_REASON = (
-    'Каталог плагинов: подтверди. Действие меняет каталог плагинов Claude Code (~/.claude/plugins, '
+    'Действие меняет каталог плагинов Claude Code (~/.claude/plugins, '
     '$CLAUDE_CONFIG_DIR/plugins) вне установленного review-kit (другой плагин, в том числе того же '
-    'маркетплейса, data/…) или откатывает версию каталога плагинов (git checkout/reset). Обновление '
-    'каталога (git pull) проходит без вопроса.'
+    'маркетплейса, data/…) или откатывает версию каталога плагинов (git checkout/reset): хук не уверен, '
+    'что это не задевает review-kit, и отклоняет его. Обновление каталога (git pull) и чтение проходят. '
+    'Если правка нужна, скажи пользователю, какую команду выполнить, — он сделает это сам.'
 )
 REMOVE_REASON = (
     'Команда удаляет или переносит ~/.claude ($CLAUDE_CONFIG_DIR), каталог над ним, файлы в нём по маске '
@@ -2233,18 +2244,21 @@ REMOVE_PROJECT_REASON = (
 FIND_REASON = (
     'find может удалить или изменить настройки Claude Code, где включён review-kit, файл исключений, '
     '.claude или установленный review-kit: до действия (-delete, -exec) он доходит через условие, которое '
-    'хук не вычисляет (-mtime, -size, -newer, -regex…). Проверь, что эти файлы под него не попадают, или '
-    'исключи их (-not -path \'./.claude/*\').'
+    'хук не вычисляет (-mtime, -size, -newer, -regex…), поэтому команда отклонена. Исключи эти файлы '
+    '(-not -path \'./.claude/*\') или назови удаляемые файлы явно.'
 )
 PLUGIN_TEXT_REASON = (
     'Похоже, команда выключает или удаляет плагины Claude Code (plugin disable|uninstall|remove или plugin '
     'marketplace remove рядом с claude за обёрткой, которую хук не разбирает, или в коде): с --all, без имени '
     'или с именем, которого хук не знает. Если это затронет review-kit, выключатся хуки third_party_guard '
-    'и package_manager_guard. Подтверди; если это только текст (документация), так и есть.'
+    'и package_manager_guard, поэтому команда отклонена. Если это только текст (документация, сообщение '
+    'коммита, описание PR), перефразируй его или запиши файл через Write/Edit и передай путь; если плагин '
+    'действительно нужно выключить, скажи пользователю, какую команду выполнить.'
 )
 REMOVE_ASK_REASON = (
     'Команда удаляет или переносит путь из подстановки в каталоге над ~/.claude ($HOME/$X): хук не видит, '
-    'не окажется ли это ~/.claude с настройками и плагинами Claude Code. Проверь путь.'
+    'не окажется ли это ~/.claude с настройками и плагинами Claude Code, и отклоняет её. Назови путь явно '
+    'или скажи пользователю, какую команду выполнить.'
 )
 ENV_REASON = (
     'Запись добавляет или меняет в env настроек Claude Code PATH, PYTHON* (PYTHONPATH, PYTHONUSERBASE…), '
@@ -2252,34 +2266,38 @@ ENV_REASON = (
     'запуститься или исполнить чужой код, и '
     'Claude Code пропустит действие без проверки), HOME или CLAUDE_CONFIG_DIR (другой ~/.claude с '
     'настройками и плагинами), GIT_DIR, GIT_WORK_TREE, GIT_CONFIG*, GIT_EXEC_PATH (git команды агента '
-    'смотрит в другой репозиторий или с другими настройками). Подтверди, что это нужно.'
+    'смотрит в другой репозиторий или с другими настройками), поэтому запись отклонена: менять окружение '
+    'хуков решает человек. Если это нужно, скажи пользователю, что добавить в env настроек, — он внесёт '
+    'сам.'
 )
 UNMODELED_REASON = (
     'Команда может изменить настройки Claude Code, где включён review-kit, файл исключений '
     '.claude/third-party-guard.json, установленный review-kit или каталог над ними (~/.claude, .claude, '
     'каталог плагинов), а хук её не разбирает (gawk -i inplace, yq -i, ed, vim -es, chmod, rename, '
-    'tar --remove-files, zip -m, свой скрипт…): проверь, что она их не меняет. Правку настроек через '
-    'Write или Edit хук проверяет сам.'
+    'tar --remove-files, zip -m, свой скрипт…), поэтому отклоняет её. Сделай правку настроек через '
+    'Write или Edit — их хук проверяет целиком; если скрипт только читает, передай файл через stdin или '
+    'копию; иначе скажи пользователю, какую команду выполнить.'
 )
 GIT_REASON = (
     'Команда git откатит настройки Claude Code, где включён review-kit, или файл исключений к другой '
     'версии (git reset --hard/checkout/restore/stash/checkout -f/switch -f): у настроек там review-kit не '
     'включён или они выключают хуки, файл исключений отличается, либо файла нет в целевой ревизии и git '
     'его удалит (git не ответил или ревизия в команде начинается с «-» или содержит пробелы — тоже). '
-    'Проверь, что это нужно: выключать хуки и менять исключения решает человек.'
+    'Поэтому команда отклонена: выключать хуки и менять исключения решает человек. Назови нужные пути '
+    'явно, не задевая эти файлы, или скажи пользователю, какую команду выполнить.'
 )
 GIT_UNTRACKED_REASON = (
     'Команда git удалит неотслеживаемый файл: настройки Claude Code, где включён review-kit, или файл '
-    'исключений не отслеживаются и попадают под git clean/stash -u/--all. '
-    'Проверь, что это нужно: выключать хуки и менять исключения решает человек. Чтобы '
-    'git clean -fd и git stash -u не задевали локальные настройки, добавь .claude/settings.local.json в '
-    '.gitignore.'
+    'исключений не отслеживаются и попадают под git clean/stash -u/--all. Поэтому команда отклонена: '
+    'выключать хуки и менять исключения решает человек. Назови нужные пути явно или скажи пользователю, '
+    'какую команду выполнить. Чтобы git clean -fd и git stash -u не задевали локальные настройки, добавь '
+    '.claude/settings.local.json в .gitignore.'
 )
 CODE_REASON = (
     'Код интерпретатора пишет в файл и упоминает настройки Claude Code (settings…, путь из частей с '
     '.claude или CLAUDE_CONFIG_DIR, либо команда идёт внутри .claude): хук не видит, что окажется в '
-    'настройках. Проверь, что код не выключает хуки; правку настроек через Write или Edit хук проверяет '
-    'сам.'
+    'настройках, и отклоняет команду. Правку настроек делай через Write или Edit — их хук проверяет '
+    'целиком; если код пишет только текст (описание PR, документацию), запиши его файлом через Write.'
 )
 REASONS = {'dir': DIR_REASON, 'mask': MASK_REASON, 'switch': SWITCH_REASON, 'unclear': SWITCH_ASK_REASON,
            'unseen': UNSEEN_REASON, 'plugin': PLUGIN_REASON, 'plugin-other': PLUGIN_ASK_REASON,
@@ -2290,7 +2308,11 @@ REASONS = {'dir': DIR_REASON, 'mask': MASK_REASON, 'switch': SWITCH_REASON, 'unc
 
 
 def guard_claude(tool_name, tool_input, cwd, bash=None):
-    """Файл исключений, каталог .claude, выключение хуков и плагина: (решение, причина) или None."""
+    """Файл исключений, каталог .claude, выключение хуков и плагина: ('deny', причина) или None.
+
+    Внутренний вердикт ask («не уверен») — тоже отказ: правку .claude и ~/.claude ревью не видит,
+    а пропуск без человека её бы не остановил. Вид неуверенности и выход для агента — в причине.
+    """
     if tool_name == 'Bash':
         bash = bash or BashText(text_of(tool_input.get('command')))
         verdict = ClaudeGuard(bash, cwd).verdict()
@@ -2298,9 +2320,9 @@ def guard_claude(tool_name, tool_input, cwd, bash=None):
         verdict = file_verdict(tool_name, tool_input, cwd)
     if not verdict:
         return None
-    decision, kind = verdict
+    kind = verdict[1]
     if kind == 'config':
         if tool_name == 'Bash':
-            return decision, 'Команда может изменить ' + CONFIG_REASON + BASH_CONFIG_HINT
-        return decision, 'Действие меняет ' + CONFIG_REASON
-    return decision, REASONS[kind]
+            return 'deny', 'Команда может изменить ' + CONFIG_REASON + BASH_CONFIG_HINT
+        return 'deny', 'Действие меняет ' + CONFIG_REASON
+    return 'deny', REASONS[kind]
