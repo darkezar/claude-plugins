@@ -72,19 +72,19 @@ pre-commit хуки и их требуется осознанно пропуст
 
 ## Шаг 5. Push
 
-Remote выбирай явно, не `origin` по умолчанию, по
-[правилу push](../references/fix-scope.md#push). `<ветка>` — текущее локальное имя ветки,
-для существующего PR — его `headRefName`, а remote — его головного репозитория (в форке —
-форк). Без PR — upstream ветки, без него — `remote.pushDefault` или единственный remote;
-несколько равноправных — спроси; upstream, имя ветки которого не совпадает с локальной, —
-стоп, сообщи причину. Ветку назначения проверь по
-[fix-scope.md#базовая-ветка](../references/fix-scope.md#базовая-ветка): базовая — стоп.
+Цель не угадывай и `origin` по умолчанию не бери: её выбирает скрипт по
+[правилу push](../references/fix-scope.md#push) — для PR головной репозиторий и `headRefName`
+(в форке — форк), без PR — upstream с тем же именем ветки или единственный remote:
 
 ```bash
-git push -u <remote> HEAD:refs/heads/<ветка>
+python3 -I "${CLAUDE_PLUGIN_ROOT}/scripts/publish_check.py" target --repo "$(git rev-parse --show-toplevel)" \
+  [--pr <URL PR>] --base-branch <BASE_BRANCH>
 ```
 
-Если remote-ветки нет — push создаст её с флагом `-u`. Force push запрещён.
+`push: false` — стоп, причина из `reason`; при нескольких равноправных remote спроси
+пользователя. Иначе сохрани JSON во временный файл, проверь диапазон
+`publish_check.py scan --repo … --target-json <файл>` (`block_push` — стоп) и отправь
+`git push <remote|url> <refspec>` из ответа, с `-u` при `set_upstream: true`. Force push запрещён.
 
 ## Шаг 6. Pull Request
 
