@@ -21,6 +21,7 @@ git branch --show-current
 ```
 
 **Если текущая ветка совпадает с базовой (`main`/`master`/`develop`) — СТОП.**
+Пустой вывод — отсоединённый `HEAD`: создай именованную ветку на текущем коммите так же.
 
 - Коммитить в базовую ветку строго запрещено.
 - Спроси у пользователя название фичи или задачи.
@@ -69,11 +70,16 @@ pre-commit хуки и их требуется осознанно пропуст
 
 ## Шаг 5. Push
 
+Remote выбирай явно, не `origin` по умолчанию, по
+[правилу push](../references/fix-scope.md#push): для существующего PR — remote его головного
+репозитория (в форке — форк) и его `headRefName`; иначе upstream ветки, без него —
+`remote.pushDefault` или единственный remote. Несколько равноправных — спроси.
+
 ```bash
-git push -u origin $(git branch --show-current)
+git push -u <remote> HEAD:refs/heads/<ветка>
 ```
 
-Если remote-ветки нет — push создаст её с флагом `-u`.
+Если remote-ветки нет — push создаст её с флагом `-u`. Force push запрещён.
 
 ## Шаг 6. Pull Request
 
