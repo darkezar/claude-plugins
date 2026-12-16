@@ -77,6 +77,7 @@ $review-kit:agent-full-review 14343
 $review-kit:agent-full-review https://github.com/owner/repo/pull/14343 security,auth
 $review-kit:agent-full-review 14343 --comment
 $review-kit:agent-full-review 14343 --fix
+$review-kit:agent-full-review 14343 --loop
 $review-kit:agent-full-review 14343 --no-pr-log
 $review-kit:pr-comments Опубликуй готовый отчёт в PR 14343
 $review-kit:apply-fixes Исправь все замечания последнего ревью
@@ -219,6 +220,7 @@ $context-kit:context-refresh backend/AGENTS.md
 Аргументы к первой: `all` — все шестеро принудительно, `min` — только код-ревью,
 `security,auth` — ровно перечисленные, `--fix` — применить все замечания после отчёта,
 `--comment` — выложить все замечания в PR: важное inline, остальные блоком `suggestion`;
+`--loop` — ревью, правки и коммит по кругу до `READY TO PR`, не больше пяти кругов;
 номер или ссылка PR — ревьюить ветку этого PR.
 
 ### Точечно, когда нужен один ревьюер
@@ -251,6 +253,12 @@ $context-kit:context-refresh backend/AGENTS.md
 [общей политике исправлений](plugins/review-kit/references/fix-scope.md).
 
 Запуск: `/agent-full-review --fix` или `/apply-fixes`.
+
+`/agent-full-review --loop` доводит ветку до `READY TO PR` сам: ревью, правки, коммит и снова
+ревью — уже дешёвое, по приросту. Не больше пяти кругов ревью; раньше останавливается, если
+правки ничего не изменили, проверки или хук коммита не пропустили, замечание пережило две
+правки подряд или нужен выбор пользователя. Нужно чистое дерево; push — только при отдельном
+основании. Правила — в [политике цикла](plugins/review-kit/references/review-loop.md).
 
 В Claude и Codex `apply-fixes` отвечает на **каждый inline-комментарий PR, по которому
 внесена правка**: что изменено, чем проверено, известный коммит. Целиком решённые обсуждения

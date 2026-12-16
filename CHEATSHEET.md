@@ -19,6 +19,7 @@ $review-kit:agent-full-review 14343
 $review-kit:agent-full-review 14343 security,auth
 $review-kit:agent-full-review 14343 --comment
 $review-kit:agent-full-review 14343 --fix
+$review-kit:agent-full-review 14343 --loop
 $review-kit:agent-full-review 14343 --no-pr-log
 $review-kit:pr-comments Опубликуй последний отчёт
 $review-kit:apply-fixes Исправь все замечания, включая предложения
@@ -135,6 +136,7 @@ codex plugin add context-kit@darkezar
 | `security,auth` | Ровно перечисленные |
 | `--fix` | Исправить все готовые замечания, включая необязательные; вопрос только при неоднозначности |
 | `--comment` | Весь отчёт в PR: важное inline, остальное блоком suggestion |
+| `--loop` | Ревью → правки → коммит по кругу до `READY TO PR`, не больше пяти кругов; нужно чистое дерево |
 | `14343` или ссылка на PR | Ревьюить ветку этого PR и писать журнал в него |
 
 Комбинируются: `/agent-full-review all --fix`, `/agent-full-review 14343 --comment`.
@@ -156,12 +158,15 @@ codex plugin add context-kit@darkezar
 … пишешь код …
 /agent-full-review          # отчёт: что не так
 /agent-full-review --fix    # или сразу с правками
+/agent-full-review --loop   # или правки и повтор до READY TO PR, ≤ 5 кругов
 /ship                       # коммит, push, PR-черновик
 ```
 
 `--fix` применит все однозначные замечания, включая предложения и необязательные оптимизации.
 Только при существенно разных допустимых решениях покажет сценарий, варианты и рекомендацию.
 На исправленные inline ответит; полностью решённые в опубликованном PR обсуждения закроет.
+`--loop` начинает с чистого дерева — свои правки сначала закоммить. Правки кругов коммитит
+сам, по коммиту на круг; отправить их — `/ship`.
 
 ### Тимлид ревьюит PR программиста
 
