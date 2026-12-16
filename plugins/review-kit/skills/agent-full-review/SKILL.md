@@ -448,8 +448,8 @@ PY
 В начале каждого круга заново зафиксируй `HEAD_SHA` (для PR после push — и `headRefOid`),
 `REPORT_FILE` и `CI_FILE` этого круга: `report-<круг>.json` и `ci-<круг>.json` в одном
 каталоге артефактов. Push не прошёл — `HEAD_SHA` круга — локальный `HEAD`, не `headRefOid`.
-Rebase при push принёс чужие коммиты — пересчитай merge-base `BASE`. Стек и номер PR
-не пересчитываются.
+Rebase при push принёс коммиты — пересчитай merge-base `BASE` и обнови `BASE_SHA` и
+`headRefOid` для CI и снимка. Стек и номер PR не пересчитываются.
 
 `apply-fixes` закрыт для вызова моделью, поэтому исправления круга выполняй здесь по его
 шагам: один `agent-fixer` через Agent tool с `model` и `effort` параметрами запуска по

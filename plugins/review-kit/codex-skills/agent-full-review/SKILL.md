@@ -174,7 +174,8 @@ python3 "$PLUGIN_ROOT/scripts/review_snapshot.py" record --repo "$REVIEW_ROOT" \
   старта — остановка до ревью. Дерево проверки, в том числе временный worktree по
   [review-target.md](../references/review-target.md), создаётся один раз в первом круге и
   переиспользуется; каждый следующий круг — шаги 1–4 с новым снимком и `HEAD_SHA` этого
-  дерева после коммита правок (rebase при push принёс чужие коммиты — пересчитай `BASE`).
+  дерева после коммита правок (rebase при push принёс коммиты — пересчитай `BASE`, обнови
+  `BASE_SHA` и `headRefOid` для CI и снимка).
   Исправления круга — по шагам `apply-fixes` без ответов и
   resolve обсуждений PR: его шаг 6 пропускается, `fix-review-threads.md` исполнителю не
   передаётся; `--fix` вместе с `--loop` этого не меняет.

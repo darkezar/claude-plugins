@@ -77,8 +77,10 @@ keystore и service accounts не отправляй; учитывай прав�
 
 ## 4. Push и Pull Request
 
-Отправь текущую feature-ветку обычным push в согласованный remote, установив upstream
-при первом push. Не используй force и не переписывай историю для обхода отказа.
+Отправь текущую feature-ветку в согласованный remote по
+[правилу push](../../references/fix-scope.md#push): явный refspec `HEAD:refs/heads/<ветка>`
+(для PR — его `headRefName`), upstream при первом push. Не используй force и не
+переписывай историю для обхода отказа.
 При non-fast-forward сначала выясни расхождение; не меняй чужую историю автоматически.
 Если ответ push неопределённый, проверь SHA remote-ветки перед повторной отправкой.
 
