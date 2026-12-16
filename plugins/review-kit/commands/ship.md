@@ -71,9 +71,12 @@ pre-commit хуки и их требуется осознанно пропуст
 ## Шаг 5. Push
 
 Remote выбирай явно, не `origin` по умолчанию, по
-[правилу push](../references/fix-scope.md#push): для существующего PR — remote его головного
-репозитория (в форке — форк) и его `headRefName`; иначе upstream ветки, без него —
-`remote.pushDefault` или единственный remote. Несколько равноправных — спроси.
+[правилу push](../references/fix-scope.md#push). `<ветка>` — текущее локальное имя ветки,
+для существующего PR — его `headRefName`, а remote — его головного репозитория (в форке —
+форк). Без PR — upstream ветки, без него — `remote.pushDefault` или единственный remote;
+несколько равноправных — спроси; upstream, имя ветки которого не совпадает с локальной, —
+стоп, сообщи причину. Ветку назначения проверь по
+[fix-scope.md#базовая-ветка](../references/fix-scope.md#базовая-ветка): базовая — стоп.
 
 ```bash
 git push -u <remote> HEAD:refs/heads/<ветка>
