@@ -3,14 +3,18 @@
 
 target — куда и можно ли пушить; scan — секреты и постороннее в коммите или публикуемом
 диапазоне. Вывод — JSON в stdout. Любая неуверенность в git/gh даёт отказ (fail-closed).
-Значения секретов не выводятся: только файл, строка, вид находки и SHA коммита.
+Значения секретов не выводятся: только файл, строка, вид находки и SHA коммита; учётные
+данные в адресах заменяются на ***.
 
 Коды выхода: 0 — можно (коммит и push / без блокирующих находок); 3 — только локальный
 коммит, push нет; 4 — коммита нет; 1 — ошибка данных или git (JSON с причиной); 2 — вызов.
 """
 
 import argparse
+from collections import Counter
+from dataclasses import dataclass, field
 import fnmatch
+from functools import lru_cache
 import json
 import math
 import os
@@ -20,16 +24,42 @@ import subprocess
 from urllib.parse import quote, urlsplit
 
 
-EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_NO_PUSH, EXIT_NO_COMMIT = 0, 1, 2, 3, 4
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_NO_PUSH = 3
+EXIT_NO_COMMIT = 4
+
 TIMEOUT = 30
+LONG_TIMEOUT = 300
+SSH_TIMEOUT = 10
+REMERGE_GIT = (2, 36)
 WELL_KNOWN_BASES = ("main", "master", "develop", "trunk")
+PR_FIELDS = ("url,headRepository,headRepositoryOwner,isCrossRepository,headRefName,headRefOid,"
+             "baseRefName,maintainerCanModify")
+UNKNOWN = object()
+# Переменные, которые увели бы git дочернего процесса в чужой репозиторий или индекс.
+GIT_LOCATION_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR")
+
 SCP_URL = re.compile(r"^(?:[^@/]+@)?([^:/]+):(?!//)(.+)$")
+SSH_SCHEMES = ("ssh", "git+ssh", "ssh+git")
+HOST_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+BRANCH_NAME = re.compile(r"^[A-Za-z0-9._/-]+$")
+OBJECT_ID = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*)://([^/@\s'\"]+)@")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
-NOT_FOUND = re.compile(r"HTTP 404")
+C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
 
 TEMPLATE_SUFFIXES = (".example", ".dist", ".sample", ".template")
 KEY_FILE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".p8", ".jks", ".keystore")
-BUILD_DIRS = {"node_modules", "vendor", "dist", "build"}
+SSH_KEY_FILES = {"id_rsa", "id_ecdsa", "id_ed25519", "id_dsa"}
+CREDENTIAL_FILES = {"credentials", "credentials.json", "credentials.yaml", "credentials.yml",
+                    ".npmrc", ".pypirc", ".netrc", ".pgpass"}
+CREDENTIAL_NAME = re.compile(r"^.+-credentials\.json$")
+SERVICE_ACCOUNT = re.compile(r"^service[-_]?account.*\.json$")
+ROOT_BUILD_DIRS = {"dist", "build"}
+DEPENDENCY_DIRS = {"node_modules", "vendor"}
 ARTIFACT_DIRS = {"coverage", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
                  ".phpunit.cache", ".nyc_output"}
 ARTIFACT_FILES = {".phpunit.result.cache", ".coverage"}
@@ -38,20 +68,36 @@ TEST_FILE = re.compile(r"(?:_test\.|\.test\.|\.spec\.)[^/]*$")
 
 EDGE = r"(?<![A-Za-z0-9_-])"
 CONTENT_PATTERNS = (
-    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")),
     ("aws-access-key", re.compile(r"(?<![0-9A-Z])AKIA[0-9A-Z]{16}(?![0-9A-Z])")),
-    ("github-token", re.compile(EDGE + r"gh[pousr]_[A-Za-z0-9]{36,}")),
+    ("github-token", re.compile(EDGE + r"(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})")),
+    ("stripe-key", re.compile(EDGE + r"[rs]k_live_[A-Za-z0-9]{20,}")),
+    ("npm-token", re.compile(EDGE + r"npm_[A-Za-z0-9]{36}")),
+    ("google-api-key", re.compile(EDGE + r"AIza[0-9A-Za-z_-]{35}")),
     ("sk-key", re.compile(EDGE + r"sk-[A-Za-z0-9_-]{20,}")),
     ("slack-token", re.compile(EDGE + r"xox[abprs]-[A-Za-z0-9-]{10,}")),
-    ("jwt", re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
 )
-SECRET_KEY = r"[A-Za-z0-9_.-]*(?:password|passwd|token|secret|api[_-]?key)[A-Za-z0-9_.-]*"
-ASSIGNED = (
-    re.compile(r"(?i)" + SECRET_KEY + r"[\"']?\s*[:=]>?\s*[\"']([^\"'\s]{16,})[\"']"),
-    re.compile(r"(?i)^\s*(?:export\s+)?" + SECRET_KEY + r"=([^\s\"'#]{16,})\s*(?:#.*)?$"),
-)
-PLACEHOLDER = re.compile(r"\$\{|\{\{|<[^>]*>|%\(|\bchangeme\b|x{6,}|\*{4,}", re.IGNORECASE)
-MIN_ENTROPY = 3.5
+# Части JWT `eyJ…{10,}.eyJ…{10,}.…{10,}` ищутся по участкам, а не регуляркой: та квадратична на eyJeyJ….
+TOKEN_PART = re.compile(r"[A-Za-z0-9_-]+")
+
+# «Ключ = значение»: ключ — целое слово password/token/… или последнее слово key; находка
+# блокирует, только если значение похоже на секрет. Разбор линейный: без вложенных повторов.
+SECRET_KEY_WORDS = {"password", "passwd", "pass", "pwd", "secret", "token", "apikey"}
+IDENTIFIER = re.compile(r"[A-Za-z0-9_.-]+")
+KEY_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+SEPARATOR = re.compile(r"[\"']?[ \t]*(?:=>|[:=])[ \t]*")
+DEFINE = re.compile(r"define\(\s*([\"'])([A-Za-z0-9_.-]+)\1\s*,\s*([\"'])([^\"'\n]*)\3")
+UNQUOTED_VALUE = re.compile(r"[^\s#]+")
+# Значение без кавычек с такими символами — выражение кода, а не секрет из YAML/INI/.env.
+CODE_CHARS = re.compile(r"[()\[\]{}\"',;]")
+PLACEHOLDER = re.compile(r"\$\{|\{\{|%\(|%[A-Za-z0-9_]+%|<[^<>]*>|changeme|example|x{3,}|\*{3,}",
+                         re.IGNORECASE)
+DOTTED_WORDS = re.compile(r"[A-Za-z]+(?:[._-][A-Za-z]+)+")
+LITERALS = {"null", "none", "true", "false"}
+CHAR_CLASSES = (str.islower, str.isupper, str.isdigit, lambda char: not char.isalnum())
+
+DIFF_FLAGS = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--text",
+              "--src-prefix=a/", "--dst-prefix=b/", "-U0")
 
 
 class Failure(Exception):
@@ -63,20 +109,25 @@ class ArgumentParser(argparse.ArgumentParser):
         self.exit(EXIT_USAGE, f"{self.prog}: {message}\n")
 
 
-def run(args, cwd, timeout=TIMEOUT):
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1", "LC_ALL": "C"}
+def run(args, cwd, timeout=TIMEOUT, label=None):
+    env = {key: value for key, value in os.environ.items() if key not in GIT_LOCATION_ENV}
+    env.update(GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1", LC_ALL="C")
     try:
         return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout,
                               env=env, errors="replace")
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise Failure(f"{args[0]} {args[1] if len(args) > 1 else ''}: {error}") from error
+        raise Failure(f"{label or ' '.join(args[:2])}: {error}") from error
 
 
-def git(repo, *args, ok=(0,)):
-    result = run(["git", "-c", "core.quotePath=false", *args], repo)
+def checked(result, label, ok=(0,)):
     if result.returncode not in ok:
-        raise Failure(f"git {args[0]}: {result.stderr.strip() or result.returncode}")
+        raise Failure(f"{label}: {result.stderr.strip() or result.returncode}")
     return result
+
+
+def git(repo, *args, ok=(0,), timeout=TIMEOUT):
+    label = f"git {args[0]}"
+    return checked(run(["git", "-c", "core.quotePath=false", *args], repo, timeout, label), label, ok)
 
 
 def git_out(repo, *args):
@@ -84,33 +135,63 @@ def git_out(repo, *args):
 
 
 def git_config(repo, key):
-    result = git(repo, "config", "--get", key, ok=(0, 1))
-    return result.stdout.strip() or None
+    return git(repo, "config", "--get", key, ok=(0, 1)).stdout.strip() or None
+
+
+def git_version(repo):
+    match = re.search(r"(\d+)\.(\d+)", git_out(repo, "version"))
+    return (int(match[1]), int(match[2])) if match else (0, 0)
 
 
 def gh_json(repo, *args):
-    result = run(["gh", *args], repo)
-    if result.returncode != 0:
-        raise Failure(f"gh {' '.join(args[:2])}: {result.stderr.strip() or result.returncode}")
+    label = f"gh {' '.join(args[:2])}"
+    result = checked(run(["gh", *args], repo, label=label), label)
     try:
         return json.loads(result.stdout)
     except ValueError as error:
-        raise Failure(f"gh {' '.join(args[:2])}: ответ не JSON") from error
+        raise Failure(f"{label}: ответ не JSON") from error
+
+
+def secret_userinfo(match):
+    """Учётные данные в адресе: любые для http(s), с паролем — для прочих схем (не ssh-пользователь)."""
+    return match[1].lower() in ("http", "https") or ":" in match[2]
+
+
+def hide_userinfo(match):
+    return f"{match[1]}://***@" if secret_userinfo(match) else match[0]
+
+
+def without_userinfo(url):
+    return USERINFO.sub(lambda match: f"{match[1]}://" if secret_userinfo(match) else match[0], url)
+
+
+def redact(value):
+    """Учётные данные адресов (https://user:token@…) → ***; имя пользователя ssh остаётся."""
+    if isinstance(value, str):
+        return USERINFO.sub(hide_userinfo, value)
+    if isinstance(value, list):
+        return [redact(item) for item in value]
+    if isinstance(value, dict):
+        return {key: redact(item) for key, item in value.items()}
+    return value
 
 
 def parse_repo_url(url):
     """Адрес git → (хост, owner/repo) в нижнем регистре; локальный путь и прочее → None."""
     url = (url or "").strip()
-    if "://" in url:
-        parts = urlsplit(url)
-        if parts.scheme.lower() not in ("https", "http", "ssh", "git", "git+ssh", "ssh+git"):
-            return None
-        host, path = parts.hostname, parts.path
-    else:
-        match = SCP_URL.match(url)
-        if not match:
-            return None
-        host, path = match.groups()
+    try:
+        if "://" in url:
+            parts = urlsplit(url)
+            if parts.scheme.lower() not in ("https", "http", "git", *SSH_SCHEMES):
+                return None
+            host, path = parts.hostname, parts.path
+        else:
+            match = SCP_URL.match(url)
+            if not match:
+                return None
+            host, path = match.groups()
+    except ValueError:
+        return None
     path = path.strip("/")
     if path.lower().endswith(".git"):
         path = path[:-4]
@@ -120,28 +201,52 @@ def parse_repo_url(url):
     return host.lower(), "/".join(segments).lower()
 
 
+def is_ssh_url(url):
+    url = (url or "").strip()
+    if "://" in url:
+        return url.split("://", 1)[0].lower() in SSH_SCHEMES
+    return bool(SCP_URL.match(url))
+
+
+@lru_cache(maxsize=None)
+def ssh_hostname(repo, host):
+    """Настоящий хост SSH-алиаса из `ssh -G` (только конфигурация, без соединения); иначе None."""
+    if not HOST_NAME.match(host):
+        return None
+    try:
+        result = run(["ssh", "-G", host], repo, timeout=SSH_TIMEOUT)
+    except Failure:
+        return None
+    match = re.search(r"^hostname (\S+)$", result.stdout, re.MULTILINE)
+    return match[1].lower() if result.returncode == 0 and match else None
+
+
+def same_repo(repo, url, target):
+    parsed = parse_repo_url(url)
+    if not parsed or not target or parsed[1] != target[1]:
+        return False
+    return parsed[0] == target[0] or (is_ssh_url(url) and ssh_hostname(repo, parsed[0]) == target[0])
+
+
+def points_to(repo, urls, target):
+    return bool(urls) and all(same_repo(repo, url, target) for url in urls)
+
+
 def remote_urls(repo, remote, push):
-    args = ["remote", "get-url", "--all", remote]
-    if push:
-        args.insert(2, "--push")
-    result = git(repo, *args, ok=(0, 2, 128))
-    return result.stdout.split() if result.returncode == 0 else []
+    push_flag = ("--push",) if push else ()
+    result = git(repo, "remote", "get-url", *push_flag, "--all", "--", remote, ok=(0, 2, 128))
+    return result.stdout.splitlines() if result.returncode == 0 else []
 
 
 def remotes(repo):
     return git_out(repo, "remote").split()
 
 
-def points_to(urls, target):
-    return bool(urls) and all(parse_repo_url(url) == target for url in urls)
-
-
-def remote_for(repo, target, push):
-    """Первый remote, все адреса которого (push или fetch) ведут в target."""
-    for name in remotes(repo):
-        if points_to(remote_urls(repo, name, push), target):
-            return name
-    return None
+def valid_branch(repo, name):
+    """Имя ветки назначения: безопасные символы, без ведущего '-' и '..', check-ref-format."""
+    if not name or not BRANCH_NAME.match(name) or name.startswith("-") or ".." in name:
+        return False
+    return run(["git", "check-ref-format", "--branch", name], repo).returncode == 0
 
 
 def default_branch(repo, parsed, ls_source):
@@ -155,7 +260,7 @@ def default_branch(repo, parsed, ls_source):
         except (Failure, AttributeError):
             pass
     if ls_source:
-        result = run(["git", "ls-remote", "--symref", ls_source, "HEAD"], repo)
+        result = run(["git", "ls-remote", "--symref", "--", ls_source, "HEAD"], repo)
         match = re.search(r"^ref: refs/heads/(\S+)\tHEAD$", result.stdout, re.MULTILINE)
         if result.returncode == 0 and match:
             return match.group(1)
@@ -163,14 +268,17 @@ def default_branch(repo, parsed, ls_source):
 
 
 def protected(repo, parsed, branch):
-    """True/False по GitHub API; 404 — ветки нет (False); не удалось — None."""
+    """True/False по GitHub API; 404 — ветки нет (False); не удалось (нет gh, сеть) — None."""
     if not parsed:
         return None
     host, name = parsed
-    result = run(["gh", "api", f"repos/{name}/branches/{quote(branch, safe='')}",
-                  "--hostname", host], repo)
+    try:
+        result = run(["gh", "api", f"repos/{name}/branches/{quote(branch, safe='')}",
+                      "--hostname", host], repo)
+    except Failure:
+        return None
     if result.returncode != 0:
-        return False if NOT_FOUND.search(result.stderr) else None
+        return False if "HTTP 404" in result.stderr else None
     try:
         value = json.loads(result.stdout).get("protected")
     except (ValueError, AttributeError):
@@ -178,9 +286,12 @@ def protected(repo, parsed, branch):
     return value if isinstance(value, bool) else None
 
 
+@dataclass
 class Decision:
-    def __init__(self):
-        self.commit, self.push, self.reasons, self.limitations = True, True, [], []
+    commit: bool = True
+    push: bool = True
+    reasons: list = field(default_factory=list)
+    limitations: list = field(default_factory=list)
 
     def no_push(self, reason):
         self.push = False
@@ -191,11 +302,22 @@ class Decision:
         self.reasons.append(reason)
 
 
+def base_branch_names(base_branch, *more):
+    """Статичный набор базовых веток: --base-branch, известные имена и переданные."""
+    return {name for name in (base_branch, *WELL_KNOWN_BASES, *more) if name}
+
+
+def check_local_static(decision, local, names):
+    """До любых ранних выходов: локальная ветка из статичного списка — коммита нет."""
+    if local in names:
+        decision.no_commit(f"текущая ветка {local} — базовая")
+
+
 def check_bases(repo, decision, parsed, names, branches, fork):
     """Ветка из names или защищённая — базовая; local — без коммита, назначение — без push."""
     found = set(names)
     for role, branch in branches:
-        if not branch:
+        if not branch or (role == "local" and not decision.commit):
             continue
         is_base = branch in names
         if not is_base:
@@ -215,123 +337,173 @@ def check_bases(repo, decision, parsed, names, branches, fork):
     return sorted(found)
 
 
-def target_for_pr(repo, pr_url, base_branch, local):
-    decision, out = Decision(), {"pr": pr_url}
-    fields = ("url,headRepository,headRepositoryOwner,isCrossRepository,headRefName,"
-              "baseRefName,maintainerCanModify")
-    pr = gh_json(repo, "pr", "view", pr_url, "--json", fields)
-    pr_parts = urlsplit(pr.get("url") or pr_url)
-    host = (pr_parts.hostname or "").lower()
-    base_path = pr_parts.path.strip("/").split("/")
-    if not host or len(base_path) < 4 or base_path[2] != "pull":
+def set_destination(repo, decision, out, dest_branch):
+    if dest_branch and not valid_branch(repo, dest_branch):
+        decision.no_push("недопустимое имя ветки назначения")
+        dest_branch = None
+    out.update(dest_branch=dest_branch, refspec=f"HEAD:refs/heads/{dest_branch}" if dest_branch else None)
+    return dest_branch
+
+
+def pr_base_repo(url):
+    parts = urlsplit(url)
+    host, path = (parts.hostname or "").lower(), parts.path.strip("/").split("/")
+    if not host or len(path) < 4 or path[2] != "pull":
         raise Failure("не удалось разобрать URL PR")
-    base = (host, f"{base_path[0]}/{base_path[1]}".lower())
+    return host, f"{path[0]}/{path[1]}".lower()
+
+
+def check_pr_head(repo, decision, oid):
+    """HEAD обязан содержать голову PR; объекта нет локально — fetch не делаем, push нет."""
+    known = (isinstance(oid, str) and OBJECT_ID.match(oid)
+             and git(repo, "cat-file", "-e", f"{oid}^{{commit}}", ok=(0, 1, 128)).returncode == 0)
+    if not known:
+        decision.no_push("голова PR неизвестна локально — сделай git fetch")
+    elif git(repo, "merge-base", "--is-ancestor", oid, "HEAD", ok=(0, 1)).returncode != 0:
+        decision.no_push("HEAD не содержит голову PR: другая ветка или история разошлась")
+
+
+def resolve_push_remote(repo, head, local, names):
+    """(remote, None) — remote, все push-адреса которого ведут в head; иначе (None, URL)."""
+    for name in names:
+        if points_to(repo, remote_urls(repo, name, True), head):
+            return name, None
+    for key in ("pushRemote", "remote"):
+        value = git_config(repo, f"branch.{local}.{key}") if local else None
+        if value and value not in names and points_to(repo, [value], head):
+            return None, value
+    return None, f"https://{head[0]}/{head[1]}.git"
+
+
+def target_for_pr(repo, args, local):
+    decision, out = Decision(), {"pr": args.pr, "local_branch": local}
+    pr = gh_json(repo, "pr", "view", args.pr, "--json", PR_FIELDS)
+    base = pr_base_repo(pr.get("url") or args.pr)
+    fork, base_ref = bool(pr.get("isCrossRepository")), pr.get("baseRefName")
+    names = set() if fork else base_branch_names(args.base_branch, base_ref)
+    check_local_static(decision, local, names)
+    out["is_fork"] = fork
+    dest_branch = set_destination(repo, decision, out, pr.get("headRefName"))
+    known = remotes(repo)
+    base_source = next((name for name in known if points_to(repo, remote_urls(repo, name, False), base)),
+                       f"https://{base[0]}/{base[1]}.git")
+    out["base_fetch"] = {"source": base_source, "branch": base_ref}
     head_repo = (pr.get("headRepository") or {}).get("name")
     head_owner = (pr.get("headRepositoryOwner") or {}).get("login")
-    fork = bool(pr.get("isCrossRepository"))
-    dest_branch, base_ref = pr.get("headRefName"), pr.get("baseRefName")
-    out.update(is_fork=fork, dest_branch=dest_branch, local_branch=local,
-               refspec=f"HEAD:refs/heads/{dest_branch}" if dest_branch else None)
-    base_source = remote_for(repo, base, push=False) or f"https://{host}/{base[1]}.git"
-    out["base_fetch"] = {"source": base_source, "branch": base_ref}
     if not head_repo or not head_owner or not dest_branch:
-        decision.no_push("головной репозиторий PR недоступен (форк удалён?)")
+        if not head_repo or not head_owner:
+            decision.no_push("головной репозиторий PR недоступен (форк удалён?)")
+        out["base_branches"] = sorted(names)
         return decision, out
-    head = (host, f"{head_owner}/{head_repo}".lower())
-    out["dest_repo"] = f"{host}/{head_owner}/{head_repo}"
+    head = (base[0], f"{head_owner}/{head_repo}".lower())
+    out["dest_repo"] = f"{base[0]}/{head_owner}/{head_repo}"
+    check_pr_head(repo, decision, pr.get("headRefOid"))
     if fork and not pr.get("maintainerCanModify"):
         try:
-            viewer = gh_json(repo, "api", "user", "--hostname", host).get("login")
+            viewer = gh_json(repo, "api", "user", "--hostname", base[0]).get("login")
         except (Failure, AttributeError):
             viewer = None
         if not viewer or viewer.lower() != head_owner.lower():
             decision.no_push("нет прав на push в форк: не свой форк и maintainerCanModify=false")
-    remote = remote_for(repo, head, push=True)
-    url = None
-    if not remote and local:
-        for key in ("pushRemote", "remote"):
-            value = git_config(repo, f"branch.{local}.{key}")
-            if value in remotes(repo) and points_to(remote_urls(repo, value, True), head):
-                remote = value
-            elif value and points_to([value], head):
-                url = value
-            if remote or url:
-                break
-    if remote:
-        out["remote"] = remote
-    else:
-        out["url"] = url or f"https://{host}/{head[1]}.git"
-    names = set()
+    remote, url = resolve_push_remote(repo, head, local, known)
+    out["remote" if remote else "url"] = remote or url
     if not fork:
-        names = {name for name in (base_branch, base_ref, *WELL_KNOWN_BASES) if name}
         default = default_branch(repo, base, base_source)
-        if not default:
-            decision.no_push("не удалось прочитать ветку по умолчанию репозитория базы")
-        else:
+        if default:
             names.add(default)
+        else:
+            decision.no_push("не удалось прочитать ветку по умолчанию репозитория базы")
     out["base_branches"] = check_bases(repo, decision, head, names,
                                        (("local", local), ("dest", dest_branch)), fork)
     return decision, out
 
 
-def target_without_pr(repo, base_branch, local):
-    decision, out = Decision(), {"pr": None, "is_fork": False, "local_branch": local}
+def upstream_remote(repo, decision, local, known, chosen):
+    """(remote, ветка назначения, set_upstream) без PR; remote не определён — (None, …)."""
+    if chosen is not None and chosen not in known:
+        decision.no_push(f"remote {chosen} не найден")
+        return None, None, False
+    upstream = git_config(repo, f"branch.{local}.remote")
+    if not upstream:
+        remote = chosen or git_config(repo, "remote.pushDefault") or (known[0] if len(known) == 1 else None)
+        if not remote:
+            decision.no_push("remote не однозначен: нет upstream, remote.pushDefault и единственного "
+                             "remote — передай --remote")
+        return remote, local, True
+    if chosen and chosen != upstream:
+        decision.no_push(f"--remote {chosen} не совпадает с upstream ветки")
+    if upstream == ".":
+        decision.no_push("upstream — локальная ветка")
+    merge, dest_branch = git_config(repo, f"branch.{local}.merge"), local
+    if merge != f"refs/heads/{local}":
+        dest_branch = (merge or "").removeprefix("refs/heads/") or None
+        decision.no_push("имя ветки upstream не совпадает с локальной")
+    return upstream, dest_branch, False
+
+
+def target_without_pr(repo, args, local):
+    decision = Decision()
+    out = {"pr": None, "is_fork": False, "local_branch": local, "base_branches": []}
+    names = base_branch_names(args.base_branch)
+    check_local_static(decision, local, names)
     if not local:
         decision.no_push("отсоединённый HEAD без PR")
         return decision, out
-    upstream = git_config(repo, f"branch.{local}.remote")
-    merge = git_config(repo, f"branch.{local}.merge")
     known = remotes(repo)
-    if upstream:
-        remote, dest_branch, set_upstream = upstream, local, False
-        if upstream == ".":
-            decision.no_push("upstream — локальная ветка")
-        if merge != f"refs/heads/{local}":
-            dest_branch = (merge or "").removeprefix("refs/heads/") or None
-            decision.no_push("имя ветки upstream не совпадает с локальной")
-    else:
-        dest_branch, set_upstream = local, True
-        remote = git_config(repo, "remote.pushDefault") or (known[0] if len(known) == 1 else None)
-        if not remote:
-            decision.no_push("remote не однозначен: нет upstream, remote.pushDefault и единственного remote")
-            out["base_branches"] = []
-            return decision, out
+    remote, dest_branch, set_upstream = upstream_remote(repo, decision, local, known, args.remote)
+    if not remote:
+        return decision, out
     urls = remote_urls(repo, remote, True) if remote in known else [remote]
-    parsed = {parse_repo_url(url) for url in urls}
-    dest = parsed.pop() if len(parsed) == 1 else None
-    if len(parsed) > 0 or not urls:
+    distinct = {parse_repo_url(url) for url in urls}
+    dest = next(iter(distinct)) if len(distinct) == 1 else None
+    if not urls:
+        decision.no_push(f"у remote {remote} нет адреса push")
+    elif len(distinct) > 1:
         decision.no_push(f"адреса push remote {remote} ведут в разные репозитории")
-        dest = None
+    elif dest is None:
+        decision.limitations.append(f"адрес push {remote} не разобран как хост/владелец/репозиторий: "
+                                    "ветка по умолчанию и защита через GitHub не проверены")
     out["remote" if remote in known else "url"] = remote
-    out.update(dest_branch=dest_branch, set_upstream=set_upstream,
-               refspec=f"HEAD:refs/heads/{dest_branch}" if dest_branch else None,
-               dest_repo=f"{dest[0]}/{dest[1]}" if dest else None)
+    dest_branch = set_destination(repo, decision, out, dest_branch)
+    out["dest_repo"] = f"{dest[0]}/{dest[1]}" if dest else None
     default = default_branch(repo, dest, remote)
-    names = {name for name in (base_branch, *WELL_KNOWN_BASES) if name}
-    if not default:
-        decision.no_push("не удалось прочитать ветку по умолчанию remote")
-    else:
+    if default:
         names.add(default)
-    out["base_fetch"] = {"source": remote, "branch": base_branch or default}
+    else:
+        decision.no_push("не удалось прочитать ветку по умолчанию remote")
+    out["base_fetch"] = {"source": remote, "branch": args.base_branch or default}
     out["base_branches"] = check_bases(repo, decision, dest, names,
                                        (("local", local), ("dest", dest_branch)), False)
+    if decision.push:
+        out["set_upstream"] = set_upstream
     return decision, out
 
 
 def command_target(args):
+    args.local_branch = UNKNOWN
     repo = git_out(args.repo, "rev-parse", "--show-toplevel")
     local = git(repo, "symbolic-ref", "--quiet", "--short", "HEAD", ok=(0, 1)).stdout.strip() or None
-    if args.pr:
-        decision, out = target_for_pr(repo, args.pr, args.base_branch, local)
-    else:
-        decision, out = target_without_pr(repo, args.base_branch, local)
-    if not decision.push:
-        out.pop("set_upstream", None)
+    args.local_branch = local
+    decision, out = (target_for_pr if args.pr else target_without_pr)(repo, args, local)
+    fetch = out.get("base_fetch") or {}
+    for holder, key in ((out, "url"), (fetch, "source")):
+        value = holder.get(key)
+        if value and without_userinfo(value) != value:
+            holder[key] = without_userinfo(value)
+            note = "учётные данные из адреса не используются, push через credential helper"
+            if note not in decision.limitations:
+                decision.limitations.append(note)
     result = {"commit": decision.commit, "push": decision.push, **out,
               "reason": "; ".join(decision.reasons) or "цель push определена",
               "limitations": decision.limitations, "repo_dir": repo}
     code = EXIT_OK if decision.push else EXIT_NO_PUSH if decision.commit else EXIT_NO_COMMIT
     return result, code
+
+
+def target_failure(args, reason):
+    local = getattr(args, "local_branch", UNKNOWN)
+    commit = local is not UNKNOWN and local not in base_branch_names(args.base_branch)
+    return {"commit": commit, "push": False, "reason": reason}
 
 
 def is_test_path(path):
@@ -340,24 +512,26 @@ def is_test_path(path):
 
 
 def name_kind(path, forbid):
-    base_name = PurePosixPath(path).name
-    parts = [part.lower() for part in PurePosixPath(path).parts]
+    pure = PurePosixPath(path)
+    if any(fnmatch.fnmatch(path, glob) or fnmatch.fnmatch(pure.name, glob) for glob in forbid):
+        return "project-rule"
+    parts = [part.lower() for part in pure.parts]
     name = parts[-1]
     if name.endswith(TEMPLATE_SUFFIXES):
         return None
-    if any(fnmatch.fnmatch(path, glob) or fnmatch.fnmatch(base_name, glob) for glob in forbid):
-        return "project-rule"
     if name.startswith(".env"):
         return "env-file"
-    if name.endswith(KEY_FILE_SUFFIXES):
+    if name.endswith(KEY_FILE_SUFFIXES) or name in SSH_KEY_FILES:
         return "private-key-file"
-    if "credentials" in name:
+    if name in CREDENTIAL_FILES or CREDENTIAL_NAME.match(name):
         return "credentials-file"
-    if re.search(r"service[-_]?account", name) and name.endswith(".json"):
+    if SERVICE_ACCOUNT.match(name):
         return "service-account"
-    if ".local." in name or name.endswith(".local") or path.endswith(".idea/workspace.xml"):
+    if (".local." in name or name.endswith((".local", "-local.php"))
+            or path.endswith(".idea/workspace.xml")):
         return "local-settings"
-    if any(part in BUILD_DIRS for part in parts[:-1]):
+    if ((len(parts) > 1 and parts[0] in ROOT_BUILD_DIRS)
+            or any(part in DEPENDENCY_DIRS for part in parts[:-1])):
         return "dependency-or-build"
     if (any(part in ARTIFACT_DIRS for part in parts[:-1]) or name in ARTIFACT_FILES
             or name.endswith(".pyc")):
@@ -366,83 +540,195 @@ def name_kind(path, forbid):
 
 
 def entropy(value):
-    counts = {char: value.count(char) for char in set(value)}
-    return -sum(n / len(value) * math.log2(n / len(value)) for n in counts.values())
+    return -sum(n / len(value) * math.log2(n / len(value)) for n in Counter(value).values())
+
+
+def is_secret_key(name):
+    words = [word.lower() for word in KEY_WORD.findall(name)]
+    return bool(words) and (words[-1] == "key" or any(word in SECRET_KEY_WORDS for word in words))
+
+
+def looks_like_secret(value):
+    if (not value or any(char.isspace() for char in value) or "://" in value or "|" in value
+            or value.startswith(("/", "./", "../")) or value.lower() in LITERALS
+            or DOTTED_WORDS.fullmatch(value) or PLACEHOLDER.search(value)):
+        return False
+    bits = entropy(value)
+    classes = sum(any(test(char) for char in value) for test in CHAR_CLASSES)
+    return (len(value) >= 16 and bits >= 3.5 and classes >= 3) or (len(value) >= 32 and bits >= 4.0)
+
+
+def assigned_values(line):
+    """(значение, в кавычках ли) у секретных ключей: `key = v`, `key: v`, `'key' => 'v'`, define()."""
+    for match in DEFINE.finditer(line):
+        if is_secret_key(match[2]):
+            yield match[4], True
+    last_quote, consumed = {quote_char: line.rfind(quote_char) for quote_char in "\"'"}, 0
+    for run_match in IDENTIFIER.finditer(line):
+        if run_match.start() < consumed:
+            continue
+        separator = SEPARATOR.match(line, run_match.end())
+        if not separator or not is_secret_key(run_match[0]):
+            continue
+        start = separator.end()
+        quote_char = line[start] if start < len(line) else ""
+        if quote_char in ("\"", "'") and start < last_quote[quote_char]:
+            end = line.find(quote_char, start + 1)
+            yield line[start + 1:end], True
+            consumed = end + 1
+        else:
+            value_match = UNQUOTED_VALUE.match(line, start)
+            value, consumed = (value_match[0], value_match.end()) if value_match else ("", start)
+            yield value, False
+
+
+def has_jwt(line):
+    """Три участка через точку: в первом есть eyJ и ≥10 символов после, второй — eyJ + ≥10, третий ≥10."""
+    parts = [(match.start(), match.end()) for match in TOKEN_PART.finditer(line)]
+    for (start1, end1), (start2, end2), (start3, end3) in zip(parts, parts[1:], parts[2:]):
+        first = line.find("eyJ", start1, end1)
+        if (start2 == end1 + 1 and start3 == end2 + 1 and line[end1] == line[end2] == "."
+                and first != -1 and end1 - first >= 13
+                and line.startswith("eyJ", start2) and end2 - start2 >= 13 and end3 - start3 >= 10):
+            return True
+    return False
 
 
 def content_kinds(line):
     kinds = [kind for kind, pattern in CONTENT_PATTERNS if pattern.search(line)]
-    for pattern in ASSIGNED:
-        match = pattern.search(line)
-        if match and not PLACEHOLDER.search(match.group(1)) and entropy(match.group(1)) >= MIN_ENTROPY:
-            kinds.append("assigned-secret")
-            break
+    if has_jwt(line):
+        kinds.append("jwt")
+    if any(looks_like_secret(value) and (quoted or not CODE_CHARS.search(value))
+           for value, quoted in assigned_values(line)):
+        kinds.append("assigned-secret")
     return kinds
 
 
+def c_unquote(text):
+    """Путь в C-кавычках git ("a\\tb", \\", восьмеричные байты) → строка."""
+    if len(text) < 2 or not (text.startswith('"') and text.endswith('"')):
+        return text
+    body, out, index = text[1:-1], bytearray(), 0
+    while index < len(body):
+        char = body[index]
+        if char == "\\" and index + 1 < len(body):
+            octal = body[index + 1:index + 4]
+            if re.fullmatch(r"[0-7]{3}", octal):
+                out.append(int(octal, 8))
+                index += 4
+                continue
+            if body[index + 1] in C_ESCAPES:
+                out.append(C_ESCAPES[body[index + 1]])
+                index += 2
+                continue
+        out += char.encode("utf-8", "surrogateescape")
+        index += 1
+    return out.decode("utf-8", "replace")
+
+
+def diff_path(header):
+    target = c_unquote(header.removesuffix("\t"))
+    return target[2:] if target.startswith("b/") else None
+
+
 def added_lines(diff_text):
-    """Добавленные строки unified diff с -U0: (файл, номер строки, текст)."""
-    path, line = None, 0
-    for raw in diff_text.splitlines():
-        if raw.startswith("+++ "):
-            target = raw[4:].strip('"')
-            path = target[2:] if target.startswith("b/") else None
+    """Добавленные строки unified diff с -U0: (файл, номер строки, текст); строки с NUL — мимо."""
+    path, line, in_header, after_minus = None, 0, False, False
+    for raw in diff_text.split("\n"):
+        if raw.startswith("diff --git "):
+            path, in_header, after_minus = None, True, False
+        elif in_header and raw.startswith("--- "):
+            after_minus = True
+        elif in_header and after_minus and raw.startswith("+++ "):
+            path = diff_path(raw[4:])
         elif raw.startswith("@@"):
+            in_header = False
             match = HUNK.match(raw)
             line = int(match.group(1)) if match else 0
-        elif raw.startswith("+") and path:
-            yield path, line, raw[1:]
+        elif not in_header and path and raw.startswith("+"):
+            if "\0" not in raw:
+                yield path, line, raw[1:]
             line += 1
-        elif raw.startswith(" "):
-            line += 1
 
 
-def finding(path, line, kind, commit, content):
-    test = content and is_test_path(path)
-    return {"file": path, "line": line, "kind": kind, "commit": commit,
-            "test_path": bool(test), "blocking": not test}
+def name_finding(path, kind, commit):
+    test = is_test_path(path)
+    return {"file": path, "line": None, "kind": kind, "commit": commit,
+            "test_path": test, "blocking": not test or kind == "project-rule"}
 
 
-DIFF_FLAGS = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0")
+def content_findings(path, line, text, commit):
+    test = is_test_path(path)
+    return [{"file": path, "line": line, "kind": kind, "commit": commit,
+             "test_path": test, "blocking": not test} for kind in content_kinds(text)]
 
 
-def scan_commit_files(repo, files, forbid):
-    findings, has_head = [], git(repo, "rev-parse", "--verify", "--quiet", "HEAD", ok=(0, 1)).returncode == 0
+def has_head(repo):
+    return git(repo, "rev-parse", "--verify", "--quiet", "HEAD", ok=(0, 1)).returncode == 0
+
+
+def in_tree(repo, tree, path):
+    return git(repo, "cat-file", "-e", f"{tree}:{path}", ok=(0, 1, 128)).returncode == 0
+
+
+def commit_files(repo, items):
+    """Пути --files от корня: каталог — его отслеживаемые и новые файлы; пути нет нигде — Failure."""
+    root, head, result = Path(repo).resolve(), has_head(repo), []
+    for item in items:
+        path = (root / item).resolve()
+        if not path.is_relative_to(root):
+            raise Failure(f"файл вне репозитория: {item}")
+        relative = path.relative_to(root).as_posix()
+        if path.is_dir():
+            listed = git(repo, "ls-files", "-z", "--", relative).stdout
+            listed += git(repo, "ls-files", "-z", "-o", "--exclude-standard", "--", relative).stdout
+            result += filter(None, listed.split("\0"))
+        elif path.exists() or path.is_symlink() or (head and in_tree(repo, "HEAD", relative)):
+            result.append(relative)
+        else:
+            raise Failure(f"нет ни на диске, ни в HEAD: {item}")
+    return list(dict.fromkeys(result))
+
+
+def scan_tracked_file(repo, path):
+    diff = git(repo, "diff", *DIFF_FLAGS, "HEAD", "--", path).stdout
+    return [item for file, line, text in added_lines(diff)
+            for item in content_findings(file, line, text, None)]
+
+
+def scan_new_file(repo, path, forbid):
+    full, kind = Path(repo) / path, name_kind(path, forbid)
+    findings = [name_finding(path, kind, None)] if kind else []
+    if full.is_symlink() or not full.is_file():
+        return findings
+    for number, text in enumerate(full.read_bytes().decode("utf-8", "replace").split("\n"), 1):
+        if "\0" not in text:
+            findings += content_findings(path, number, text, None)
+    return findings
+
+
+def scan_files(repo, files, forbid):
+    head, findings = has_head(repo), []
     for path in files:
-        in_head = has_head and git(repo, "cat-file", "-e", f"HEAD:{path}", ok=(0, 128)).returncode == 0
-        if in_head:
-            diff = git(repo, "diff", *DIFF_FLAGS, "HEAD", "--", path).stdout
-            for file, line, text in added_lines(diff):
-                findings += [finding(file, line, kind, None, True) for kind in content_kinds(text)]
-            continue
-        full = Path(repo) / path
-        if not full.is_file():
-            continue
-        kind = name_kind(path, forbid)
-        if kind:
-            findings.append(finding(path, None, kind, None, False))
-        data = full.read_bytes()
-        if b"\0" in data:
-            continue
-        for number, text in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
-            findings += [finding(path, number, kind, None, True) for kind in content_kinds(text)]
+        tracked = head and in_tree(repo, "HEAD", path)
+        findings += scan_tracked_file(repo, path) if tracked else scan_new_file(repo, path, forbid)
     return findings
 
 
 def fetch_tip(repo, source, branch):
     """SHA ветки на сервере; ветки нет — None; ошибка сети/доступа — Failure."""
-    probe = run(["git", "ls-remote", "--exit-code", source, f"refs/heads/{branch}"], repo)
+    probe = run(["git", "ls-remote", "--exit-code", "--", source, f"refs/heads/{branch}"], repo)
     if probe.returncode == 2:
         return None
-    if probe.returncode != 0:
-        raise Failure(f"git ls-remote {source}: {probe.stderr.strip() or probe.returncode}")
-    git(repo, "fetch", "--no-tags", "--quiet", source, f"refs/heads/{branch}")
+    checked(probe, "git ls-remote")
+    git(repo, "fetch", "--no-tags", "--quiet", "--", source, f"refs/heads/{branch}", timeout=LONG_TIMEOUT)
     return git_out(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
 
 
-def scan_range(repo, target, forbid):
-    source = target.get("remote") or target.get("url")
-    dest_branch, base = target.get("dest_branch"), target.get("base_fetch") or {}
+def range_start(repo, target):
+    """(исключаемые вершины: ветка назначения и база, вершина базы, ограничения)."""
+    source, dest_branch = target.get("remote") or target.get("url"), target.get("dest_branch")
+    base = target.get("base_fetch") or {}
     if not source or not dest_branch:
         raise Failure("в target нет цели push или ветки назначения")
     limitations, base_tip = [], None
@@ -452,57 +738,98 @@ def scan_range(repo, target, forbid):
             base_tip = fetch_tip(repo, base["source"], base["branch"])
         except Failure as error:
             limitations.append(f"база не прочитана: {error}")
-    if start is None:
-        if base_tip is None:
-            raise Failure("ветки назначения на сервере нет, а базовая ветка не прочитана")
-        start = base_tip
-    span = f"{start}..HEAD"
+    if start is None and base_tip is None:
+        raise Failure("ветки назначения на сервере нет, а базовая ветка не прочитана")
+    return list(dict.fromkeys(sha for sha in (start, base_tip) if sha)), base_tip, limitations
+
+
+def added_paths(log):
+    """Разбор `git log -z --name-only --format=%H`: (коммит, путь), от новых к старым."""
+    commit, first = None, False
+    for token in log.split("\0"):
+        if not token:
+            commit = None
+        elif commit is None:
+            commit, first = token.strip(), True
+        else:
+            yield commit, token.removeprefix("\n") if first else token
+            first = False
+
+
+def new_file_findings(repo, revs, base_tip, forbid, merge_flags):
+    log = git(repo, "log", "-z", "--no-renames", *merge_flags, "--diff-filter=A", "--name-only",
+              "--format=%H", *revs, "--").stdout
+    oldest = {}
+    for commit, path in added_paths(log):
+        oldest[path] = commit
     findings = []
-    names = git(repo, "diff", "--diff-filter=A", "--name-only", "-z", span).stdout.split("\0")
-    for path in filter(None, names):
-        if base_tip and git(repo, "cat-file", "-e", f"{base_tip}:{path}", ok=(0, 128)).returncode == 0:
-            continue
+    for path, commit in oldest.items():
         kind = name_kind(path, forbid)
-        if kind:
-            added = git_out(repo, "log", "--format=%H", "--diff-filter=A", span, "--", path).split()
-            findings.append(finding(path, None, kind, added[-1] if added else None, False))
-    log = git(repo, "log", "-p", *DIFF_FLAGS, "--format=%x01%H", span).stdout
-    for chunk in log.split("\x01")[1:]:
-        commit, _, diff = chunk.partition("\n")
+        if kind and not (base_tip and in_tree(repo, base_tip, path)):
+            findings.append(name_finding(path, kind, commit))
+    return findings
+
+
+def commit_diffs(log):
+    """Разбор `git log -p --format=%x00%H`: (коммит, diff); строка коммита начинается с NUL."""
+    commit, lines = None, []
+    for raw in log.split("\n"):
+        if raw.startswith("\0"):
+            if commit:
+                yield commit, "\n".join(lines)
+            commit, lines = raw[1:].strip(), []
+        else:
+            lines.append(raw)
+    if commit:
+        yield commit, "\n".join(lines)
+
+
+def scan_range(repo, target, forbid):
+    exclude, base_tip, limitations = range_start(repo, target)
+    revs, force_block = ["HEAD", *(f"^{sha}" for sha in exclude)], False
+    merge_flags = ("--diff-merges=remerge",) if git_version(repo) >= REMERGE_GIT else ()
+    if not merge_flags and git_out(repo, "rev-list", "--merges", "--count", *revs, "--") != "0":
+        limitations.append("git старше 2.36: разрешение конфликтов в merge-коммитах не проверено")
+        force_block = True
+    findings = new_file_findings(repo, revs, base_tip, forbid, merge_flags)
+    log = git(repo, "log", "-p", *DIFF_FLAGS, *merge_flags, "--format=%x00%H", *revs, "--",
+              timeout=LONG_TIMEOUT).stdout
+    for commit, diff in commit_diffs(log):
         for file, line, text in added_lines(diff):
-            findings += [finding(file, line, kind, commit.strip(), True) for kind in content_kinds(text)]
-    return findings, span, limitations
+            findings += content_findings(file, line, text, commit)
+    return findings, " ".join(revs), limitations, force_block
 
 
-def relative_files(repo, files):
-    root, result = Path(repo).resolve(), []
-    for item in files:
-        path = (root / item).resolve() if not Path(item).is_absolute() else Path(item).resolve()
-        if not path.is_relative_to(root):
-            raise Failure(f"файл вне репозитория: {item}")
-        result.append(path.relative_to(root).as_posix())
-    return result
+def read_target(path):
+    if not path:
+        raise Failure("для проверки диапазона нужен --target-json")
+    try:
+        target = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise Failure(f"не прочитан --target-json: {error}") from error
+    if not isinstance(target, dict):
+        raise Failure("--target-json не объект")
+    return target
+
+
+def scan_result(mode, findings, limitations, force_block=False, **extra):
+    block = force_block or any(item["blocking"] for item in findings)
+    result = {"mode": mode, **extra, "block_commit": block and mode == "commit",
+              "block_push": block and mode == "push", "findings": findings, "limitations": limitations}
+    code = EXIT_OK if not block else EXIT_NO_COMMIT if mode == "commit" else EXIT_NO_PUSH
+    return result, code
 
 
 def command_scan(args):
     repo = git_out(args.repo, "rev-parse", "--show-toplevel")
     if args.files:
-        findings = scan_commit_files(repo, relative_files(repo, args.files), args.forbid)
-        block = any(item["blocking"] for item in findings)
-        return {"mode": "commit", "block_commit": block, "block_push": False,
-                "findings": findings, "limitations": []}, EXIT_NO_COMMIT if block else EXIT_OK
-    if not args.target_json:
-        raise Failure("для проверки диапазона нужен --target-json")
-    try:
-        target = json.loads(Path(args.target_json).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise Failure(f"не прочитан --target-json: {error}") from error
-    if not isinstance(target, dict):
-        raise Failure("--target-json не объект")
-    findings, span, limitations = scan_range(repo, target, args.forbid)
-    block = any(item["blocking"] for item in findings)
-    return {"mode": "push", "range": span, "block_commit": False, "block_push": block,
-            "findings": findings, "limitations": limitations}, EXIT_NO_PUSH if block else EXIT_OK
+        return scan_result("commit", scan_files(repo, commit_files(repo, args.files), args.forbid), [])
+    findings, revs, limitations, force_block = scan_range(repo, read_target(args.target_json), args.forbid)
+    return scan_result("push", findings, limitations, force_block, range=revs)
+
+
+def scan_failure(args, reason):
+    return {"block_commit": bool(args.files), "block_push": not args.files, "findings": [], "reason": reason}
 
 
 def main():
@@ -512,24 +839,26 @@ def main():
     target.add_argument("--repo", required=True, help="каталог git worktree")
     target.add_argument("--pr", help="канонический URL PR")
     target.add_argument("--base-branch", help="BASE_BRANCH из detect-stack")
+    target.add_argument("--remote", help="remote для push без PR, когда их несколько")
+    target.set_defaults(func=command_target, on_failure=target_failure)
     scan = sub.add_parser("scan", help="секреты и постороннее")
     scan.add_argument("--repo", required=True, help="каталог git worktree")
     scan.add_argument("--target-json", help="файл с JSON от target: проверка публикуемого диапазона")
-    scan.add_argument("--files", nargs="+", help="файлы коммита (пути от корня репозитория): проверка их изменений от HEAD")
+    scan.add_argument("--files", nargs="+",
+                      help="файлы или каталоги коммита (от корня репозитория): проверка их изменений от HEAD")
     scan.add_argument("--forbid", action="append", default=[],
                       help="glob запрещённых правилами проекта файлов, можно повторять")
+    scan.set_defaults(func=command_scan, on_failure=scan_failure)
     args = parser.parse_args()
+    if args.command == "target" and args.pr and args.remote:
+        parser.error("--remote только без --pr: цель PR задаёт его головной репозиторий")
     try:
-        result, code = (command_target if args.command == "target" else command_scan)(args)
-    except Failure as error:
-        # Без уверенности — отказ: target — коммит только локальный, scan — блок своего шага.
-        if args.command == "target":
-            result = {"commit": True, "push": False, "reason": str(error)}
-        else:
-            result = {"block_commit": bool(args.files), "block_push": not args.files,
-                      "findings": [], "reason": str(error)}
-        code = EXIT_ERROR
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+        result, code = args.func(args)
+    except Exception as error:  # noqa: BLE001 — любая ошибка даёт отказ с JSON, а не traceback
+        reason = (str(error) if isinstance(error, Failure)
+                  else f"внутренняя ошибка: {type(error).__name__}: {error}")
+        result, code = args.on_failure(args, reason), EXIT_ERROR
+    print(json.dumps(redact(result), ensure_ascii=False, indent=2))
     raise SystemExit(code)
 
 

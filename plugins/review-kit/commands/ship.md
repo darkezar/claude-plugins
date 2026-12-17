@@ -78,11 +78,11 @@ pre-commit хуки и их требуется осознанно пропуст
 
 ```bash
 python3 -I "${CLAUDE_PLUGIN_ROOT}/scripts/publish_check.py" target --repo "$(git rev-parse --show-toplevel)" \
-  [--pr <URL PR>] --base-branch <BASE_BRANCH>
+  [--pr <URL PR>] --base-branch <BASE_BRANCH> [--remote <имя>]
 ```
 
-`push: false` — стоп, причина из `reason`; при нескольких равноправных remote спроси
-пользователя. Иначе сохрани JSON во временный файл, проверь диапазон
+`push: false` — стоп, причина из `reason`; при нескольких remote без PR спроси пользователя
+и передай выбранный `--remote <имя>`. Иначе сохрани JSON во временный файл, проверь диапазон
 `publish_check.py scan --repo … --target-json <файл>` (`block_push` — стоп) и отправь
 `git push <remote|url> <refspec>` из ответа, с `-u` при `set_upstream: true`. Force push запрещён.
 

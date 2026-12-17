@@ -104,7 +104,8 @@
 
 До правщика запомни `git status --porcelain` (по нему видны чужие правки) и сохрани в
 приватный артефакт ответ `publish_check.py target` с аргументами
-`--repo <worktree> [--pr <URL PR>] --base-branch <BASE_BRANCH>`: цель (`remote`/`url`,
+`--repo <worktree> [--pr <URL PR>] --base-branch <BASE_BRANCH>` (без PR при нескольких remote —
+`--remote <имя>`, названный пользователем): цель (`remote`/`url`,
 `refspec`, `is_fork`) и проверка, что ни текущая ветка, ни ветка назначения не базовые
 (в форке базовые — только защищённые, его `main` пушится).
 `commit: false` — до правщика скажи, что правки останутся в дереве; `--loop` не стартует.
@@ -127,9 +128,11 @@
 
 ### Секреты и постороннее
 
-Перед коммитом — `publish_check.py scan --repo <worktree> --files <файлы исполнителя>`, перед
-push — `scan --repo <worktree> --target-json <файл target>` (диапазон от ветки назначения на
-сервере, без неё — от базовой); запреты правил проекта — `--forbid <glob>`. `block_commit` —
+Перед коммитом — `publish_check.py scan --repo <worktree> --files <файлы исполнителя>`
+(список — из `git status --porcelain -uall`, каталог раскрывается в файлы; пути нет ни на
+диске, ни в HEAD — отказ), перед push — `scan --repo <worktree> --target-json <файл target>`
+(коммиты ветки без опубликованных и без базы; merge — по разрешению конфликтов, на git старше
+2.36 — ограничение и `block_push`); запреты правил проекта — `--forbid <glob>`. `block_commit` —
 коммита нет, `block_push` — push нет; находки с `blocking: false` (тестовые пути) — в отчёт.
 Настроен gitleaks или trufflehog — запусти на тот же диапазон; нет — ограничение, не ставь.
 

@@ -1,77 +1,87 @@
 """Выбор цели push, базовые ветки и поиск секретов перед публикацией правок ревью."""
 
+import importlib.util
 import json
 import os
 from pathlib import Path
+import random
+import shutil
+import string
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "plugins/review-kit/scripts/publish_check.py"
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "plugins/review-kit/scripts/publish_check.py"
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+REAL_GIT = shutil.which("git")
 UPSTREAM = "https://github.com/owner/repo"
+PR_URL = f"{UPSTREAM}/pull/7"
 AWS_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"
 JWT = "eyJ" + "hbGciOiJIUzI1NiJ9" + ".eyJ" + "zdWIiOiIxMjM0NTYifQ" + ".c2lnbmF0dXJlLXRlc3Q"
 
-FAKE_GH = '''#!/usr/bin/env python3
-import json, os, sys
-spec = json.load(open(os.environ["FAKE_GH_SPEC"]))
-args = sys.argv[1:]
-with open(os.environ["FAKE_GH_LOG"], "a") as log:
-    log.write(json.dumps(args) + "\\n")
-def fail(message):
-    print(message, file=sys.stderr)
-    sys.exit(1)
-if args[:2] == ["pr", "view"]:
-    print(json.dumps(spec["pr"]))
-elif args[:2] == ["repo", "view"]:
-    if spec.get("default_branch") is None:
-        fail("HTTP 502")
-    print(json.dumps({"defaultBranchRef": {"name": spec["default_branch"]}}))
-elif args[:2] == ["api", "user"]:
-    print(json.dumps({"login": spec.get("viewer", "someone")}))
-elif args[0] == "api" and "/branches/" in args[1]:
-    state = spec.get("protected", {}).get(args[1].rsplit("/", 1)[1], "404")
-    if state == "404":
-        fail("gh: Branch not found (HTTP 404)")
-    if state == "error":
-        fail("gh: HTTP 502")
-    print(json.dumps({"protected": state}))
-else:
-    fail("unexpected gh call")
-'''
+
+def random_value(length, seed, alphabet=string.ascii_letters + string.digits):
+    """Случайная строка без литерала в репозитории; префикс гарантирует три класса символов."""
+    rng = random.Random(seed)
+    return "Qm7" + "".join(rng.choice(alphabet) for _ in range(length - 3))
 
 
-def pull_request(head_owner="owner", head_ref="feature", fork=False, maintainer=False):
-    return {"url": f"{UPSTREAM}/pull/7", "headRepository": {"name": "repo"},
-            "headRepositoryOwner": {"login": head_owner}, "isCrossRepository": fork,
-            "headRefName": head_ref, "baseRefName": "main", "maintainerCanModify": maintainer}
+def load_script():
+    spec = importlib.util.spec_from_file_location("publish_check_under_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def write_launcher(path, script):
+    path.write_text(f'#!/bin/sh\nexec "{sys.executable}" -I "{script}" "$@"\n')
+    path.chmod(0o755)
+
+
+def isolated_env(root, bin_dir, spec_file, log_file):
+    """Окружение без чужих GIT_*/GH_*: PATH — только поддельные gh/ssh и git, сеть git закрыта."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("GIT_", "GH_"))}
+    env.update({
+        "PATH": str(bin_dir), "HOME": str(root), "GIT_CONFIG_GLOBAL": str(root / "gitconfig"),
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "Dev", "GIT_AUTHOR_EMAIL": "dev@example.com",
+        "GIT_COMMITTER_NAME": "Dev", "GIT_COMMITTER_EMAIL": "dev@example.com",
+        "GIT_CONFIG_COUNT": "3",
+        "GIT_CONFIG_KEY_0": "protocol.https.allow", "GIT_CONFIG_VALUE_0": "never",
+        "GIT_CONFIG_KEY_1": "protocol.http.allow", "GIT_CONFIG_VALUE_1": "never",
+        "GIT_CONFIG_KEY_2": "protocol.ssh.allow", "GIT_CONFIG_VALUE_2": "never",
+        "FAKE_SPEC": str(spec_file), "FAKE_LOG": str(log_file),
+    })
+    return env
+
+
+class Check:
+    """Запуск publish_check.py: .proc — процесс, .json — разобранный stdout."""
+
+    def __init__(self, proc):
+        self.proc = proc
+        self.json = json.loads(proc.stdout)
+
+    def kinds(self):
+        return [(item["file"], item["kind"], item["blocking"]) for item in self.json["findings"]]
 
 
 class PublishCheckCase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        bin_dir = self.root / "bin"
-        bin_dir.mkdir()
-        (bin_dir / "gh").write_text(FAKE_GH)
-        (bin_dir / "gh").chmod(0o755)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        write_launcher(self.bin / "gh", FIXTURES / "fake_gh.py")
+        write_launcher(self.bin / "ssh", FIXTURES / "fake_ssh.py")
+        (self.bin / "git").symlink_to(REAL_GIT)
         (self.root / "gitconfig").write_text("")
-        self.spec_file, self.gh_log = self.root / "gh.json", self.root / "gh.log"
-        self.gh_spec({"default_branch": "main"})
-        # Сеть закрыта: https/ssh-адреса тестов не должны покидать машину.
-        self.env = {
-            **os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-            "HOME": str(self.root), "GIT_CONFIG_GLOBAL": str(self.root / "gitconfig"),
-            "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "Dev", "GIT_AUTHOR_EMAIL": "dev@example.com",
-            "GIT_COMMITTER_NAME": "Dev", "GIT_COMMITTER_EMAIL": "dev@example.com",
-            "GIT_CONFIG_COUNT": "3",
-            "GIT_CONFIG_KEY_0": "protocol.https.allow", "GIT_CONFIG_VALUE_0": "never",
-            "GIT_CONFIG_KEY_1": "protocol.http.allow", "GIT_CONFIG_VALUE_1": "never",
-            "GIT_CONFIG_KEY_2": "protocol.ssh.allow", "GIT_CONFIG_VALUE_2": "never",
-            "FAKE_GH_SPEC": str(self.spec_file), "FAKE_GH_LOG": str(self.gh_log),
-        }
+        self.spec_file, self.log_file = self.root / "spec.json", self.root / "calls.log"
+        self.gh_spec({})
+        self.env = isolated_env(self.root, self.bin, self.spec_file, self.log_file)
         self.bare = self.root / "remote.git"
         self.work = self.root / "work"
         self.git(self.root, "init", "--quiet", "--bare", "-b", "main", str(self.bare))
@@ -84,13 +94,16 @@ class PublishCheckCase(unittest.TestCase):
         self.temp.cleanup()
 
     def gh_spec(self, spec):
-        self.spec_file.write_text(json.dumps(spec))
+        self.spec_file.write_text(json.dumps({"default_branch": "main", **spec}))
 
     def git(self, cwd, *args):
         result = subprocess.run(["git", *args], cwd=cwd, env=self.env, capture_output=True,
                                 text=True, timeout=30)
         self.assertEqual(0, result.returncode, result.stderr)
         return result.stdout.strip()
+
+    def head(self):
+        return self.git(self.work, "rev-parse", "HEAD")
 
     def write(self, path, text):
         target = self.work / path
@@ -101,17 +114,32 @@ class PublishCheckCase(unittest.TestCase):
         self.write(path, text)
         self.git(self.work, "add", "--", path)
         self.git(self.work, "commit", "--quiet", "-m", f"change {path}")
-        return self.git(self.work, "rev-parse", "HEAD")
+        return self.head()
 
-    def check(self, *args, code=None):
-        result = subprocess.run([sys.executable, "-I", str(SCRIPT), *args], cwd=self.root,
-                                env=self.env, capture_output=True, text=True, timeout=60)
+    def check(self, *args, code=None, env=None):
+        proc = subprocess.run([sys.executable, "-I", str(SCRIPT), *args], cwd=self.root,
+                              env={**self.env, **(env or {})}, capture_output=True, text=True, timeout=60)
         if code is not None:
-            self.assertEqual(code, result.returncode, result.stdout + result.stderr)
-        return json.loads(result.stdout), result
+            self.assertEqual(code, proc.returncode, proc.stdout + proc.stderr)
+        return Check(proc)
 
-    def target(self, *extra, code=None):
-        return self.check("target", "--repo", str(self.work), *extra, code=code)[0]
+    def target(self, *extra, code=None, env=None):
+        return self.check("target", "--repo", str(self.work), *extra, code=code, env=env).json
+
+    def pull_request(self, head_owner="owner", head_ref="feature", fork=False, maintainer=False, oid=None):
+        return {"url": PR_URL, "headRepository": {"name": "repo"},
+                "headRepositoryOwner": {"login": head_owner}, "isCrossRepository": fork,
+                "headRefName": head_ref, "headRefOid": oid or self.head(), "baseRefName": "main",
+                "maintainerCanModify": maintainer}
+
+    def scan_files(self, *files, code=None, forbid=()):
+        extra = [arg for glob in forbid for arg in ("--forbid", glob)]
+        return self.check("scan", "--repo", str(self.work), *extra, "--files", *files, code=code)
+
+    def scan_range(self, code=None, target=None):
+        path = self.root / "target.json"
+        path.write_text(json.dumps(target or self.target()))
+        return self.check("scan", "--repo", str(self.work), "--target-json", str(path), code=code)
 
 
 class TargetWithPullRequestTest(PublishCheckCase):
@@ -120,8 +148,8 @@ class TargetWithPullRequestTest(PublishCheckCase):
         self.git(self.work, "remote", "set-url", "origin", f"{UPSTREAM}.git")
         self.git(self.work, "config", "branch.main.remote", "git@github.com:Me/Repo.git")
         self.git(self.work, "config", "branch.main.merge", "refs/heads/main")
-        self.gh_spec({"pr": pull_request("me", "main", fork=True), "viewer": "me"})
-        result = self.target("--pr", f"{UPSTREAM}/pull/7", "--base-branch", "main", code=0)
+        self.gh_spec({"pr": self.pull_request("me", "main", fork=True), "viewer": "me"})
+        result = self.target("--pr", PR_URL, "--base-branch", "main", code=0)
         self.assertTrue(result["push"])
         self.assertTrue(result["is_fork"])
         self.assertEqual("git@github.com:Me/Repo.git", result["url"])
@@ -130,17 +158,17 @@ class TargetWithPullRequestTest(PublishCheckCase):
 
     def test_protected_fork_branch_and_foreign_fork_are_not_pushed(self):
         self.git(self.work, "config", "branch.main.remote", "https://github.com/me/repo.git")
-        for case, spec, code in (
+        pr = self.pull_request("me", "main", fork=True)
+        for case, spec, code, commit in (
             # Защищённая в форке main — базовая и для локальной ветки: коммита тоже нет.
-            ("protected", {"pr": pull_request("me", "main", fork=True), "viewer": "me",
-                           "protected": {"main": True}}, 4),
-            ("foreign", {"pr": pull_request("me", "main", fork=True), "viewer": "reviewer"}, 3),
+            ("protected", {"pr": pr, "viewer": "me", "protected": {"main": True}}, 4, False),
+            ("foreign", {"pr": pr, "viewer": "reviewer"}, 3, True),
         ):
             with self.subTest(case=case):
                 self.gh_spec(spec)
-                result = self.target("--pr", f"{UPSTREAM}/pull/7", code=code)
+                result = self.target("--pr", PR_URL, code=code)
                 self.assertFalse(result["push"])
-                self.assertEqual(code == 3, result["commit"])
+                self.assertEqual(commit, result["commit"])
 
     def test_remote_counts_only_if_every_push_url_points_to_the_head_repository(self):
         self.git(self.work, "checkout", "--quiet", "-b", "feature")
@@ -149,48 +177,85 @@ class TargetWithPullRequestTest(PublishCheckCase):
         self.git(self.work, "remote", "set-url", "--add", "--push", "mirror",
                  "https://github.com/other/repo.git")
         self.git(self.work, "remote", "add", "gh", "git@github.com:Owner/Repo.git")
-        self.gh_spec({"pr": pull_request(), "default_branch": "main"})
-        result = self.target("--pr", f"{UPSTREAM}/pull/7", code=0)
+        self.gh_spec({"pr": self.pull_request()})
+        result = self.target("--pr", PR_URL, code=0)
         self.assertEqual("gh", result["remote"])
         self.git(self.work, "remote", "remove", "gh")
-        result = self.target("--pr", f"{UPSTREAM}/pull/7", code=0)
+        result = self.target("--pr", PR_URL, code=0)
         self.assertNotIn("remote", result)
         self.assertEqual(f"{UPSTREAM}.git", result["url"])
         self.assertEqual("HEAD:refs/heads/feature", result["refspec"])
 
+    def test_ssh_host_alias_resolves_through_ssh_config(self):
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.git(self.work, "remote", "add", "fork", "git@gh-me:me/repo.git")
+        self.gh_spec({"pr": self.pull_request("me", fork=True), "viewer": "me",
+                      "ssh_hosts": {"gh-me": "github.com"}})
+        result = self.target("--pr", PR_URL, code=0)
+        self.assertEqual("fork", result["remote"])
+        ssh_calls = [call for call in map(json.loads, self.log_file.read_text().splitlines())
+                     if call[0] == "ssh"]
+        self.assertTrue(ssh_calls)
+        self.assertTrue(all(call[1] == "-G" for call in ssh_calls))
+
     def test_deleted_fork_gives_no_target(self):
-        pr = {**pull_request("me", fork=True), "headRepository": None}
+        pr = {**self.pull_request("me", fork=True), "headRepository": None}
         self.gh_spec({"pr": pr})
-        result = self.target("--pr", f"{UPSTREAM}/pull/7", code=3)
+        result = self.target("--pr", PR_URL, code=3)
         self.assertFalse(result["push"])
         self.assertNotIn("url", result)
         self.assertNotIn("remote", result)
 
     def test_same_repository_pr_from_main_is_a_base_branch(self):
         self.git(self.work, "checkout", "--quiet", "-b", "feature")
-        self.gh_spec({"pr": pull_request(head_ref="main"), "default_branch": "main"})
-        result = self.target("--pr", f"{UPSTREAM}/pull/7", code=3)
+        self.gh_spec({"pr": self.pull_request(head_ref="main")})
+        result = self.target("--pr", PR_URL, code=3)
         self.assertFalse(result["push"])
         self.assertIn("main", result["base_branches"])
         self.git(self.work, "checkout", "--quiet", "main")
-        result = self.target("--pr", f"{UPSTREAM}/pull/7", code=4)
+        result = self.target("--pr", PR_URL, code=4)
         self.assertFalse(result["commit"])
 
     def test_default_or_protected_base_blocks_and_unchecked_protection_is_a_limitation(self):
         self.git(self.work, "checkout", "--quiet", "-b", "release")
-        for case, spec, code in (
-            ("unreadable-default", {"pr": pull_request(head_ref="release"), "default_branch": None}, 3),
-            ("default", {"pr": pull_request(head_ref="release"), "default_branch": "release"}, 4),
-            ("protected", {"pr": pull_request(head_ref="release"), "protected": {"release": True}}, 4),
-            ("unchecked", {"pr": pull_request(head_ref="release"), "protected": {"release": "error"}}, 0),
+        pr = self.pull_request(head_ref="release")
+        for case, spec, code, push, limited in (
+            ("unreadable-default", {"default_branch": None}, 3, False, False),
+            ("default", {"default_branch": "release"}, 4, False, False),
+            ("protected", {"protected": {"release": True}}, 4, False, False),
+            ("unchecked", {"protected": {"release": "error"}}, 0, True, True),
         ):
             with self.subTest(case=case):
-                self.gh_spec({"default_branch": "main", **spec})
-                result = self.target("--pr", f"{UPSTREAM}/pull/7", code=code)
-                if case == "unchecked":
-                    self.assertTrue(result["push"])
-                    self.assertTrue(result["limitations"])
-                self.assertEqual(case == "unchecked", result["push"])
+                self.gh_spec({"pr": pr, **spec})
+                result = self.target("--pr", PR_URL, code=code)
+                self.assertEqual(push, result["push"])
+                self.assertEqual(limited, bool(result["limitations"]))
+
+    def test_unsafe_head_ref_names_are_not_pushed(self):
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        for name in ("-oops", "a..b", "feat;rm", "bad name", "x.lock", "a//b"):
+            with self.subTest(name=name):
+                self.gh_spec({"pr": self.pull_request(head_ref=name)})
+                result = self.target("--pr", PR_URL, code=3)
+                self.assertEqual("недопустимое имя ветки назначения", result["reason"])
+                self.assertIsNone(result["refspec"])
+
+    def test_head_must_contain_the_pr_head_commit(self):
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        published = self.head()
+        self.git(self.work, "checkout", "--quiet", "-b", "other")
+        foreign = self.commit("other.txt", "x\n")
+        self.git(self.work, "checkout", "--quiet", "feature")
+        self.commit("mine.txt", "y\n")
+        for case, oid, code, reason in (
+            ("unknown", "1" * 40, 3, "голова PR неизвестна локально"),
+            ("diverged", foreign, 3, "HEAD не содержит голову PR"),
+            ("ancestor", published, 0, "цель push определена"),
+        ):
+            with self.subTest(case=case):
+                self.gh_spec({"pr": self.pull_request(oid=oid)})
+                result = self.target("--pr", PR_URL, code=code)
+                self.assertIn(reason, result["reason"])
 
 
 class TargetWithoutPullRequestTest(PublishCheckCase):
@@ -214,78 +279,336 @@ class TargetWithoutPullRequestTest(PublishCheckCase):
         self.git(self.work, "config", "remote.pushDefault", "second")
         self.assertEqual("second", self.target(code=0)["remote"])
 
+    def test_explicit_remote_chooses_among_several(self):
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.git(self.work, "remote", "add", "second", str(self.bare))
+        for case, extra, code, remote in (
+            ("ambiguous", (), 3, None),
+            ("chosen", ("--remote", "second"), 0, "second"),
+            ("missing", ("--remote", "nope"), 3, None),
+        ):
+            with self.subTest(case=case):
+                result = self.target(*extra, code=code)
+                self.assertEqual(remote, result.get("remote"))
+                self.assertEqual(code == 0, "set_upstream" in result)
+        self.git(self.work, "checkout", "--quiet", "main")
+        self.assertFalse(self.target("--remote", "second", code=4)["commit"])
+
+    def test_base_branch_without_upstream_and_with_two_remotes_is_not_committed(self):
+        self.git(self.work, "branch", "--unset-upstream")
+        self.git(self.work, "remote", "add", "second", str(self.bare))
+        result = self.target(code=4)
+        self.assertFalse(result["commit"])
+
     def test_detached_head_without_pr_stays_local(self):
         self.git(self.work, "checkout", "--quiet", "--detach")
         result = self.target(code=3)
         self.assertTrue(result["commit"])
         self.assertFalse(result["push"])
 
+    def test_upstream_value_is_not_a_git_option(self):
+        marker = self.root / "pwned"
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        # PATH тестов урезан: touch — абсолютным путём, иначе команда не выполнилась бы и без `--`.
+        upload_pack = f"--upload-pack={shutil.which('touch')} {marker}"
+        self.git(self.work, "config", "branch.feature.remote", upload_pack)
+        self.git(self.work, "config", "branch.feature.merge", "refs/heads/feature")
+        result = self.target(code=3)
+        self.assertFalse(result["push"])
+        self.assertFalse(marker.exists())
+
+    def test_credentials_in_the_upstream_url_are_hidden(self):
+        token = "s3cr3t" + "Token"
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        url = f"https://dev:{token}@github.com/owner/repo.git"
+        self.git(self.work, "config", "branch.feature.remote", url)
+        self.git(self.work, "config", "branch.feature.merge", "refs/heads/feature")
+        check = self.check("target", "--repo", str(self.work), code=0)
+        self.assertNotIn(token, check.proc.stdout + check.proc.stderr)
+        self.assertTrue(check.json["push"])
+        self.assertEqual("https://github.com/owner/repo.git", check.json["url"])
+        self.assertEqual("https://github.com/owner/repo.git", check.json["base_fetch"]["source"])
+        self.assertIn("учётные данные из адреса не используются, push через credential helper",
+                      check.json["limitations"])
+
+    def test_unparsable_upstream_url_still_answers_with_json(self):
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.git(self.work, "config", "branch.feature.remote", "https://[::1/x")
+        self.git(self.work, "config", "branch.feature.merge", "refs/heads/feature")
+        result = self.target()
+        self.assertFalse(result["push"])
+        self.assertTrue(result["commit"])
+
+    def test_git_location_variables_of_the_caller_are_ignored(self):
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        other = self.root / "other"
+        other.mkdir()
+        env = {"GIT_DIR": str(self.bare), "GIT_WORK_TREE": str(other),
+               "GIT_INDEX_FILE": str(self.root / "index")}
+        result = self.target(code=0, env=env)
+        self.assertEqual("feature", result["local_branch"])
+
+    def test_missing_gh_is_only_a_limitation(self):
+        (self.bin / "gh").unlink()
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.git(self.work, "remote", "set-url", "--push", "origin", f"{UPSTREAM}.git")
+        result = self.target(code=0)
+        self.assertTrue(result["push"])
+        self.assertEqual("github.com/owner/repo", result["dest_repo"])
+        self.assertIn("защита ветки feature не проверена", result["limitations"])
+
 
 class ScanTest(PublishCheckCase):
-    def scan_files(self, *files, code=None):
-        return self.check("scan", "--repo", str(self.work), "--files", *files, code=code)
-
     def test_templates_and_test_fixtures_do_not_block_the_commit(self):
         self.write(".env.example", "API_KEY=changeme\n")
         self.write("tests/fixtures/session.txt", f"token: {JWT}\n")
-        result, _ = self.scan_files(".env.example", "tests/fixtures/session.txt", code=0)
-        self.assertFalse(result["block_commit"])
-        self.assertEqual([("jwt", True, False)],
-                         [(f["kind"], f["test_path"], f["blocking"]) for f in result["findings"]])
+        check = self.scan_files(".env.example", "tests/fixtures/session.txt", code=0)
+        self.assertFalse(check.json["block_commit"])
+        # JWT у ключа token — ещё и assigned-secret; в тестовом пути обе находки не блокируют.
+        self.assertEqual([("jwt", True, False), ("assigned-secret", True, False)],
+                         [(f["kind"], f["test_path"], f["blocking"]) for f in check.json["findings"]])
 
     def test_real_key_in_a_new_file_blocks_the_commit_without_printing_it(self):
         self.write("src/settings.py", f'AWS_ID = "{AWS_KEY}"\n')
         self.write(".env", "DEBUG=1\n")
-        result, raw = self.scan_files("src/settings.py", ".env", code=4)
-        self.assertTrue(result["block_commit"])
-        kinds = {(f["file"], f["kind"]) for f in result["findings"]}
-        self.assertEqual({("src/settings.py", "aws-access-key"), (".env", "env-file")}, kinds)
-        self.assertNotIn(AWS_KEY, raw.stdout + raw.stderr)
+        check = self.scan_files("src/settings.py", ".env", code=4)
+        self.assertTrue(check.json["block_commit"])
+        self.assertEqual({("src/settings.py", "aws-access-key", True), (".env", "env-file", True)},
+                         set(check.kinds()))
+        self.assertNotIn(AWS_KEY, check.proc.stdout + check.proc.stderr)
 
-    def test_patterns_match_tokens_not_substrings(self):
-        lines = {
-            'name = "task-abcdefghijklmnopqrstuvwxyz"': [],
-            "key = sk-abcdefghijklmnopqrstuvwx": ["sk-key"],
-            'api_key = "Zx8Qm2Lp9Rt4Vw7Ky3Nb6Hc1"': ["assigned-secret"],
-            'password = "aaaaaaaaaaaaaaaaaaaa"': [],
-            'password = "${DB_PASSWORD_FROM_ENV}"': [],
-        }
+    def test_file_names(self):
+        cases = (
+            # путь, --forbid, ожидаемый вид (None — не находка), блокирует ли
+            (".npmrc", (), "credentials-file", True),
+            (".pypirc", (), "credentials-file", True),
+            (".netrc", (), "credentials-file", True),
+            (".pgpass", (), "credentials-file", True),
+            ("keys/id_rsa", (), "private-key-file", True),
+            ("keys/id_ed25519", (), "private-key-file", True),
+            ("keys/id_ed25519.pub", (), None, None),
+            ("config/main-local.php", (), "local-settings", True),
+            ("config/credentials.json", (), "credentials-file", True),
+            ("deploy/gcp-credentials.json", (), "credentials-file", True),
+            ("service-account-prod.json", (), "service-account", True),
+            ("src/auth/credentials.py", (), None, None),
+            ("dist/app.js", (), "dependency-or-build", True),
+            ("src/build/plan.py", (), None, None),
+            ("packages/a/node_modules/x.js", (), "dependency-or-build", True),
+            ("tests/.env", (), "env-file", False),
+            ("src/app.test.js.pem", (), "private-key-file", False),
+            ("tests/dump.sql", ("*.sql",), "project-rule", True),
+            ("config/app.env.example", ("*.example",), "project-rule", True),
+        )
+        for path, forbid, kind, blocking in cases:
+            with self.subTest(path=path):
+                self.write(path, "x\n")
+                check = self.scan_files(path, forbid=forbid)
+                expected = [(path, kind, blocking)] if kind else []
+                self.assertEqual(expected, check.kinds())
+
+    def test_exact_token_formats(self):
+        cases = (
+            ("stripe-key", "sk_" + "live_" + random_value(24, 1)),
+            ("stripe-key", "rk_" + "live_" + random_value(24, 2)),
+            ("github-token", "github_" + "pat_" + random_value(30, 3, string.ascii_letters + "_")),
+            ("npm-token", "npm_" + random_value(36, 4)),
+            ("google-api-key", "AIza" + random_value(35, 5, string.ascii_letters + "_-")),
+            ("private-key", "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----"),
+        )
         self.commit("app.py", "x = 1\n")
-        for line, kinds in lines.items():
+        for kind, token in cases:
+            with self.subTest(kind=kind):
+                self.write("app.py", f'x = 1\nvalue = "{token}"\n')
+                check = self.scan_files("app.py", code=4)
+                self.assertEqual([("app.py", kind, True)], check.kinds())
+                self.assertNotIn(token, check.proc.stdout)
+
+    def test_assigned_values_block_only_when_they_look_like_secrets(self):
+        value = random_value(24, 11)
+        catches = (
+            f'ENCRYPTION_KEY = "{random_value(27, 12)}"',
+            f'PRIVATE_KEY="{value}"',
+            f"    'cookieValidationKey' => '{value}',",
+            f"POSTGRES_PASSWORD: {value}",
+            f"  password: {value}",
+            f"      - DB_PASSWORD={value}",
+            f"db.password = {value}",
+            f"aws_secret_access_key = {value}",
+            f"define('API_TOKEN', '{value}');",
+            f"//registry.npmjs.org/:_authToken={value}",
+            f'api_key = "{value}"',
+        )
+        ignores = (
+            "'password' => 'required|string|min:8|confirmed',",
+            'token_url = "https://oauth2.googleapis.com/token"',
+            'PASSWORD_RESET_ROUTE = "/account/password/reset"',
+            'const TOKEN_STORAGE_KEY = "app.auth.accessToken";',
+            'tokenizer = "bert-base-uncased-whole"',
+            "password: ${DB_PASSWORD}",
+            "secret: changeme",
+            'password = "aaaaaaaaaaaaaaaaaaaa"',
+            'name = "task-abcdefghijklmnopqrstuvwxyz"',
+            f'passport = "{value}"',
+            f'keyboard = "{value}"',
+            'TOKEN_PART = re.compile(r"[A-Za-z0-9_-]+")',
+            'SECRET_KEY = os.environ["SECRET_KEY"]',
+            'api_key = settings.get("api_key", default)',
+        )
+        self.commit("app.py", "x = 1\n")
+        for line, expected in [(line, [("app.py", "assigned-secret", True)]) for line in catches] + \
+                              [(line, []) for line in ignores]:
             with self.subTest(line=line):
                 self.write("app.py", f"x = 1\n{line}\n")
-                result, _ = self.scan_files("app.py")
-                self.assertEqual(kinds, [f["kind"] for f in result["findings"]])
-                self.assertTrue(all(f["line"] == 2 for f in result["findings"]))
+                check = self.scan_files("app.py")
+                self.assertEqual(expected, check.kinds())
+                self.assertTrue(all(f["line"] == 2 for f in check.json["findings"]))
+
+    def test_own_source_and_tests_do_not_block_a_commit(self):
+        sources = ((SCRIPT, "scripts/publish_check.py"), (Path(__file__), "tests/test_publish_check.py"))
+        for source, path in sources:
+            self.write(path, source.read_text(encoding="utf-8"))
+        check = self.scan_files("scripts/publish_check.py", "tests/test_publish_check.py", code=0)
+        self.assertFalse(check.json["block_commit"])
+        self.assertEqual([], [f for f in check.json["findings"] if f["blocking"]])
+
+    def test_long_lines_are_scanned_in_linear_time(self):
+        module, size = load_script(), 100_000
+        for name, line in (("a", "a" * size), ("token", "token" * (size // 5)),
+                           ("token=", "token=" * (size // 6)), ("quote", 'token="' + "a'" * (size // 2)),
+                           ("jwt", "eyJ" * (size // 3))):
+            with self.subTest(line=name):
+                started = time.monotonic()
+                module.content_kinds(line)
+                self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_directories_expand_and_unknown_paths_fail_closed(self):
+        self.commit("src/old.py", "x = 1\n")
+        self.write("src/old.py", f'x = 1\nKEY = "{AWS_KEY}"\n')
+        self.write("src/new/leak.py", f'KEY = "{AWS_KEY}"\n')
+        self.write("src/new/clean.txt", "ok\n")
+        check = self.scan_files("src", code=4)
+        expected = {("src/old.py", "aws-access-key", True), ("src/new/leak.py", "aws-access-key", True)}
+        self.assertEqual(expected, set(check.kinds()))
+        (self.work / "README.md").unlink()
+        self.assertEqual([], self.scan_files("README.md", code=0).json["findings"])
+        check = self.scan_files("missing.py", code=1)
+        self.assertTrue(check.json["block_commit"])
+
+    def test_diff_prefix_settings_do_not_hide_added_lines(self):
+        self.commit("app.py", "x = 1\n")
+        self.write("app.py", f'x = 1\nKEY = "{AWS_KEY}"\n')
+        for setting in ("mnemonicPrefix", "noprefix"):
+            with self.subTest(setting=setting):
+                (self.root / "gitconfig").write_text(f"[diff]\n\t{setting} = true\n")
+                check = self.scan_files("app.py", code=4)
+                self.assertEqual([("app.py", "aws-access-key", True)], check.kinds())
 
 
 class ScanRangeTest(PublishCheckCase):
-    def scan_range(self, code=None):
-        target = self.target()
-        path = self.root / "target.json"
-        path.write_text(json.dumps(target))
-        return self.check("scan", "--repo", str(self.work), "--target-json", str(path), code=code)
-
     def test_secret_in_an_earlier_unpublished_commit_blocks_push(self):
-        base = self.git(self.work, "rev-parse", "HEAD")
+        base = self.head()
         self.git(self.work, "checkout", "--quiet", "-b", "feature")
         leaked = self.commit("config.py", f'KEY = "{AWS_KEY}"\n')
         self.commit("config.py", "KEY = None\n")
-        result, raw = self.scan_range(code=3)
-        self.assertEqual(f"{base}..HEAD", result["range"])
+        check = self.scan_range(code=3)
+        self.assertEqual(f"HEAD ^{base}", check.json["range"])
         self.assertEqual([(leaked, "aws-access-key")],
-                         [(f["commit"], f["kind"]) for f in result["findings"]])
-        self.assertNotIn(AWS_KEY, raw.stdout)
+                         [(f["commit"], f["kind"]) for f in check.json["findings"]])
+        self.assertNotIn(AWS_KEY, check.proc.stdout)
 
     def test_range_starts_at_the_published_destination_branch(self):
+        base = self.head()
         self.git(self.work, "checkout", "--quiet", "-b", "feature")
         self.commit("config.py", f'KEY = "{AWS_KEY}"\n')
         self.git(self.work, "push", "--quiet", "-u", "origin", "feature")
-        published = self.git(self.work, "rev-parse", "HEAD")
+        published = self.head()
         self.commit("notes.txt", "clean\n")
-        result, _ = self.scan_range(code=0)
-        self.assertEqual(f"{published}..HEAD", result["range"])
-        self.assertEqual([], result["findings"])
+        check = self.scan_range(code=0)
+        self.assertEqual(f"HEAD ^{published} ^{base}", check.json["range"])
+        self.assertEqual([], check.json["findings"])
+
+    def test_base_commits_merged_into_the_branch_are_not_scanned(self):
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.commit("feature.txt", "work\n")
+        self.git(self.work, "push", "--quiet", "-u", "origin", "feature")
+        self.git(self.work, "checkout", "--quiet", "main")
+        self.commit("legacy.py", f'KEY = "{AWS_KEY}"\n')
+        self.git(self.work, "push", "--quiet", "origin", "main")
+        self.git(self.work, "checkout", "--quiet", "feature")
+        self.git(self.work, "merge", "--quiet", "--no-edit", "main")
+        self.commit("fix.txt", "fixed\n")
+        check = self.scan_range(code=0)
+        self.assertEqual([], check.json["findings"])
+
+    def test_key_added_while_resolving_a_merge_blocks_push(self):
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.commit("feature.txt", "work\n")
+        self.git(self.work, "checkout", "--quiet", "main")
+        self.commit("base.txt", "base\n")
+        self.git(self.work, "push", "--quiet", "origin", "main")
+        self.git(self.work, "checkout", "--quiet", "feature")
+        self.git(self.work, "merge", "--quiet", "--no-commit", "--no-ff", "main")
+        self.write("leak.py", f'KEY = "{AWS_KEY}"\n')
+        self.git(self.work, "add", "leak.py")
+        self.git(self.work, "commit", "--quiet", "--no-edit")
+        check = self.scan_range(code=3)
+        self.assertEqual([("leak.py", "aws-access-key", self.head())],
+                         [(f["file"], f["kind"], f["commit"]) for f in check.json["findings"]])
+
+    def test_git_without_remerge_blocks_a_range_with_merges(self):
+        (self.bin / "git").unlink()
+        (self.bin / "git").write_text(
+            '#!/bin/sh\nfor last; do :; done\n'
+            'if [ "$last" = version ]; then echo "git version 2.35.0"; exit 0; fi\n'
+            f'exec "{REAL_GIT}" "$@"\n')
+        (self.bin / "git").chmod(0o755)
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.commit("feature.txt", "work\n")
+        self.assertEqual([], self.scan_range(code=0).json["findings"])
+        self.git(self.work, "checkout", "--quiet", "main")
+        self.commit("base.txt", "base\n")
+        self.git(self.work, "push", "--quiet", "origin", "main")
+        self.git(self.work, "checkout", "--quiet", "feature")
+        self.git(self.work, "merge", "--quiet", "--no-edit", "main")
+        check = self.scan_range(code=3)
+        self.assertTrue(check.json["block_push"])
+        self.assertTrue(check.json["limitations"])
+
+    def test_renamed_template_becomes_a_new_env_file(self):
+        self.commit(".env.example", "API_KEY=changeme\nDEBUG=1\n")
+        self.git(self.work, "push", "--quiet", "origin", "main")
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.git(self.work, "mv", ".env.example", ".env")
+        self.git(self.work, "commit", "--quiet", "-m", "rename")
+        check = self.scan_range(code=3)
+        self.assertEqual([(".env", "env-file", True)], check.kinds())
+
+    def test_binary_diff_attribute_does_not_hide_a_key(self):
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.commit(".gitattributes", "*.sql -diff\n")
+        self.commit("dump.sql", f"INSERT INTO keys VALUES ('{AWS_KEY}');\n")
+        check = self.scan_range(code=3)
+        self.assertEqual([("dump.sql", "aws-access-key", True)], check.kinds())
+
+    def test_paths_with_spaces_quotes_and_plus_lines(self):
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        for path, text in (("my dir/my file.py", f'KEY = "{AWS_KEY}"\n'),
+                           ('quote"d.py', f'KEY = "{AWS_KEY}"\n'),
+                           ("notes.py", f'++ note\nKEY = "{AWS_KEY}"\n')):
+            self.commit(path, text)
+        check = self.scan_range(code=3)
+        self.assertEqual({("my dir/my file.py", 1), ('quote"d.py', 1), ("notes.py", 2)},
+                         {(f["file"], f["line"]) for f in check.json["findings"]})
+
+    def test_diff_prefix_settings_do_not_hide_range_lines(self):
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.commit("config.py", f'KEY = "{AWS_KEY}"\n')
+        for setting in ("mnemonicPrefix", "noprefix"):
+            with self.subTest(setting=setting):
+                (self.root / "gitconfig").write_text(f"[diff]\n\t{setting} = true\n")
+                check = self.scan_range(code=3)
+                self.assertEqual([("config.py", "aws-access-key", True)], check.kinds())
 
     def test_new_file_already_tracked_in_base_is_not_a_finding(self):
         self.git(self.work, "branch", "feature")
@@ -295,18 +618,15 @@ class ScanRangeTest(PublishCheckCase):
         self.git(self.work, "checkout", "--quiet", "feature")
         self.git(self.work, "branch", "--set-upstream-to", "origin/feature")
         self.git(self.work, "merge", "--quiet", "--ff-only", "main")
-        result, _ = self.scan_range(code=0)
-        self.assertEqual([], result["findings"])
+        self.assertEqual([], self.scan_range(code=0).json["findings"])
         self.commit("other.local.json", "{}\n")
-        result, _ = self.scan_range(code=3)
-        self.assertEqual([("other.local.json", "local-settings")],
-                         [(f["file"], f["kind"]) for f in result["findings"]])
+        check = self.scan_range(code=3)
+        self.assertEqual([("other.local.json", "local-settings", True)], check.kinds())
 
     def test_unreachable_destination_fails_closed(self):
-        path = self.root / "target.json"
-        path.write_text(json.dumps({"remote": str(self.root / "missing.git"), "dest_branch": "x"}))
-        result, _ = self.check("scan", "--repo", str(self.work), "--target-json", str(path), code=1)
-        self.assertTrue(result["block_push"])
+        target = {"remote": str(self.root / "missing.git"), "dest_branch": "x"}
+        check = self.scan_range(code=1, target=target)
+        self.assertTrue(check.json["block_push"])
 
 
 if __name__ == "__main__":
