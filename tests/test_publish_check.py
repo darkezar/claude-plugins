@@ -176,6 +176,23 @@ class PublishCheckCase(unittest.TestCase):
                 self.assertEqual(expected, check.kinds())
                 self.assertTrue(all(f["line"] == 2 for f in check.json["findings"]))
 
+    def assert_private_key(self, cases, blocks):
+        """Файлы целиком: scan --files нового файла и диапазон с его коммитом — private-key или нет."""
+        self.git(self.work, "checkout", "--quiet", "-B", "pem-check", "main")
+        for path, text, lines in cases:
+            expected = [(path, line) for line in lines] if blocks else []
+            self.write(path, text)
+            with self.subTest(path=path, mode="files"):
+                check = self.scan_files(path)
+                self.assertEqual(expected, [(f["file"], f["line"]) for f in check.json["findings"]
+                                            if f["kind"] == "private-key"])
+            self.git(self.work, "add", "--", path)
+            self.git(self.work, "commit", "--quiet", "-m", f"add {path}")
+            with self.subTest(path=path, mode="range"):
+                check = self.scan_range(target=self.branch_target("pem-check"))
+                self.assertEqual(expected, [(f["file"], f["line"]) for f in check.json["findings"]
+                                            if f["kind"] == "private-key" and f["file"] == path])
+
     def set_fake_git(self, body):
         """bin/git — sh-обёртка: body перед вызовом настоящего git."""
         (self.bin / "git").unlink()
@@ -660,15 +677,25 @@ class ScanTest(PublishCheckCase):
             with self.subTest(value=value):
                 self.assertTrue(module.is_identifier(value))
 
-    def test_private_key_header_blocks_only_with_a_key_body_or_on_its_own_line(self):
+    def test_private_key_header_blocks_only_with_a_key_body_in_the_file(self):
         body = random_value(64, 71, BASE64)
         self.write("keys/server.pem", f"{PEM_HEADER}\n{body}\n{body}\n")
         self.assertEqual([("keys/server.pem", "private-key-file", True),
                           ("keys/server.pem", "private-key", True)],
                          self.scan_files("keys/server.pem", code=4).kinds())
+        self.assert_private_key((
+            ("app/Inline.php", f'<?php\n    $key = "{PEM_HEADER}\\n{body}";\n', [2]),
+            ("app/Own.php", f"<?php\n    {PEM_HEADER}\n    {body}\n", [2]),
+            ("app/List.php", f'<?php\n$k = [\n  "{PEM_HEADER}",\n  "{body}",\n];\n', [3]),
+            ("app/key.json", f'{{\n  "key": "{PEM_HEADER}\\\\n{body}",\n}}\n', [2]),
+        ), blocks=True)
+        # Заголовок без тела в окне — не ключ: константа, проверка префикса, конец файла.
         self.assert_assigned(
-            (f'    $key = "{PEM_HEADER}\\n{body}";', f"    {PEM_HEADER}", f'  "{PEM_HEADER}",',
-             f'  "key": "{PEM_HEADER}\\\\n{body}",'),
+            (),
+            (f"    {PEM_HEADER}", f'  "{PEM_HEADER}",'),
+            "app/Header.php", kind="private-key")
+        self.assert_assigned(
+            (),
             (f'        $private_key = "{PEM_PLAIN}\\n" . wordwrap($private_key, 64, "\\n") . "\\n{PEM_END}";',
              '        return "-----BEGIN PUBLIC KEY-----\\n" . chunk_split($body, 64, "\\n")'
              ' . "-----END PUBLIC KEY-----";'),
@@ -712,16 +739,20 @@ class ScanTest(PublishCheckCase):
                              "src/client.ts")
 
     def test_private_key_header_before_a_multiline_or_concatenated_body_blocks(self):
-        body = random_value(64, 72, BASE64)
+        body, tail = random_value(64, 72, BASE64), random_value(64, 74, BASE64)
         ec_header = "-----BEGIN EC " + "PRIVATE KEY-----"
-        for path, lines in (("app/keys.py", (f'KEY = """{PEM_HEADER}', f'key = ("{PEM_HEADER}\\n"')),
-                            ("src/keys.js", (f"const key = `{PEM_HEADER}", f"const k = '{PEM_HEADER}\\n' +",
-                                             f"const k = '{PEM_PLAIN}\\r\\n{body}'")),
-                            ("main/keys.go", (f"const key = `{PEM_HEADER}",)),
-                            ("src/Keys.java", (f'String k = "{PEM_PLAIN}\\n" +',)),
-                            ("app/Keys.php", (f'$key = "{PEM_HEADER}',)),
-                            ("deploy/values.yaml", (f'tls_key: "{PEM_HEADER}\\', f'key: "{ec_header}'))):
-            self.assert_assigned(lines, (), path, kind="private-key")
+        self.assert_private_key((
+            ("app/keys.py", f'KEY = """{PEM_HEADER}\n{body}\n{tail}\n"""\n', [1]),
+            ("app/concat.py", f'key = ("{PEM_HEADER}\\n"\n       "{body}\\n"\n       "{tail}")\n', [1]),
+            ("src/keys.js", f"const key = `{PEM_HEADER}\n{body}\n`;\n", [1]),
+            ("src/concat.js", f"const k = '{PEM_HEADER}\\n' +\n  '{body}\\n' +\n  '{tail}';\n", [1]),
+            ("src/crlf.js", f"const k = '{PEM_PLAIN}\\r\\n{body}'\n", [1]),
+            ("main/keys.go", f"const key = `{PEM_HEADER}\n{body}\n`\n", [1]),
+            ("src/Keys.java", f'String k = "{PEM_PLAIN}\\n" +\n    "{body}\\n" +\n    "{tail}";\n', [1]),
+            ("app/Keys.php", f'<?php\n$key = "{PEM_HEADER}\n{body}\n{tail}";\n', [2]),
+            ("deploy/values.yaml", f'tls_key: "{PEM_HEADER}\\\n  {body}\\\n  {tail}"\n'
+                                   f'key: "{ec_header}\n  {body}"\n', [1, 4]),
+        ), blocks=True)
         self.assert_assigned(
             (),
             (f'        $private_key = "{PEM_PLAIN}\\n" . wordwrap($private_key, 64, "\\n") . "\\n{PEM_END}";',
@@ -747,6 +778,74 @@ class ScanTest(PublishCheckCase):
         self.write("app/Bot.php", "<?php\n" + leak)
         self.assertEqual([("app/Bot.php", "private-key", True)],
                          self.scan_files("app/Bot.php", code=4).kinds())
+
+    def test_private_key_body_after_code_lines_in_the_window_blocks(self):
+        body, tail = random_value(64, 75, BASE64), random_value(64, 76, BASE64)
+        rsa_end = "-----END RSA " + "PRIVATE KEY-----"
+        self.assert_private_key((
+            ("app/key.py", f'KEY = "\\n".join([\n    "{PEM_HEADER}",\n    dedent("""\\\n'
+                           f'        {body}\n        {tail}\n    """).strip(),\n    "{rsa_end}",\n])\n', [2]),
+            ("app/Key.php", f"<?php\n$key = implode(\"\\n\", [\n    '{PEM_HEADER}',\n    trim('\n"
+                            f"{body}\n{tail}\n'),\n    '{rsa_end}',\n]);\n", [3]),
+            ("src/Key.java", f'String[] lines = {{\n    "{PEM_PLAIN}",\n    "{body}",\n    "{tail}",\n'
+                             f'    "{PEM_END}",\n}};\n', [2]),
+            ("main/key.go", f'var key = strings.Join([]string{{"{PEM_HEADER}", "{body}",\n'
+                            f'\t"{tail}", "{rsa_end}"}}, "\\n")\n', [1]),
+        ), blocks=True)
+
+    def test_pem_assembled_from_a_variable_is_not_a_key(self):
+        body = random_value(64, 77, BASE64)
+        public = "-----BEGIN PUBLIC KEY-----"
+        self.assert_private_key((
+            ("app/Pem.php", f'<?php\n        return "{PEM_PLAIN}\\n"\n'
+                            '            . wordwrap($private_key, 64, "\\n", true)\n'
+                            f'            . "\\n{PEM_END}\\n";\n', []),
+            ("app/Der.php", f'<?php\nreturn "{PEM_HEADER}\\n" . chunk_split(base64_encode($der), 64, "\\n")\n'
+                            '    . "-----END RSA PRIVATE KEY-----\\n";\n', []),
+            ("lib/Doc.php", f"<?php\n/**\n * {PEM_PLAIN}\n * <unencrypted_key_value>\n * {PEM_END}\n */\n",
+             []),
+            ("keys/public.txt", f"{public}\n{body}\n{body}\n-----END PUBLIC KEY-----\n", []),
+        ), blocks=False)
+
+    def test_editing_only_the_header_of_a_committed_pem_assembly_is_not_a_key(self):
+        assembly = ('<?php\nfunction pem($private_key) {{\n    return "{header}\\n"\n'
+                    '        . wordwrap($private_key, 64, "\\n", true)\n'
+                    f'        . "\\n{PEM_END}\\n";\n}}}}\n')
+        self.commit("app/Bot.php", assembly.format(header=PEM_PLAIN))
+        self.git(self.work, "push", "--quiet", "origin", "main")
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.write("app/Bot.php", assembly.format(header="-----BEGIN RSA " + "PRIVATE KEY-----"))
+        diff = self.git(self.work, "diff", "-U0", "--", "app/Bot.php")
+        added = [line for line in diff.split("\n") if line.startswith("+") and not line.startswith("+++")]
+        self.assertEqual(1, len(added))
+        self.assertEqual([], self.scan_files("app/Bot.php", code=0).json["findings"])
+        self.git(self.work, "commit", "--quiet", "-am", "rsa header")
+        self.assertEqual([], self.scan_range(code=0, target=self.branch_target("feature")).json["findings"])
+
+    def test_editing_a_body_line_of_a_committed_key_blocks(self):
+        rows = [random_value(64, seed, BASE64) for seed in range(100, 110)]
+        text = "<?php\nreturn [\n    'key' => \"{header}\n{rows}\n-----END RSA PRIVATE KEY-----\",\n];\n"
+        self.commit("config/key.php", text.format(header=PEM_HEADER, rows="\n".join(rows)))
+        self.git(self.work, "push", "--quiet", "origin", "main")
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        rows[7] = random_value(64, 120, BASE64)
+        self.write("config/key.php", text.format(header=PEM_HEADER, rows="\n".join(rows)))
+        check = self.scan_files("config/key.php", code=4)
+        self.assertEqual([("config/key.php", 11)], [(f["file"], f["line"]) for f in check.json["findings"]])
+        self.git(self.work, "commit", "--quiet", "-am", "rotate")
+        check = self.scan_range(code=3, target=self.branch_target("feature"))
+        self.assertEqual([("config/key.php", 11, "private-key")],
+                         [(f["file"], f["line"], f["kind"]) for f in check.json["findings"]])
+
+    def test_header_and_body_edited_in_different_hunks_give_one_finding(self):
+        text = '<?php\n$key = "{header}\\n"\n    . trim("\n{body}\n{tail}\n");\n'
+        rows = [random_value(64, seed, BASE64) for seed in (130, 131, 132)]
+        self.commit("app/Key.php", text.format(header=PEM_PLAIN, body=rows[0], tail=rows[1]))
+        self.write("app/Key.php", text.format(header=PEM_HEADER, body=rows[2], tail=rows[1]))
+        diff = self.git(self.work, "diff", "-U0", "--", "app/Key.php")
+        self.assertEqual(2, diff.count("\n@@"))
+        self.assertEqual([("app/Key.php", 2)], [(f["file"], f["line"]) for f in
+                                                self.scan_files("app/Key.php", code=4).json["findings"]])
 
     def test_unquoted_values_are_checked_everywhere_except_source_files(self):
         value = random_value(24, 52)
@@ -864,6 +963,51 @@ class ScanTest(PublishCheckCase):
         self.assertEqual("fatal: https://***@example.org/owner/repo.git",
                          module.redact("fatal: https://ci:short@example.org/owner/repo.git", True))
 
+    def test_userinfo_password_is_masked_in_context_at_any_length(self):
+        module = load_script()
+        password = random_value(6, 141, string.ascii_letters + string.digits + "!")
+        stranger = random_value(5, 142)
+        module.remember_url(f"deploy:{password}@git.internal:org/repo.git")
+        command = (f"git ls-remote: Command '['git', 'ls-remote', '--', "
+                   f"'deploy:{password}@git.internal:org/repo.git']' timed out after 30 seconds; "
+                   f"https://ci:{password}@example.org/x; other:{stranger}@host.lan:a/b")
+        result = module.redact({"reason": command, "limitations": [f"password {password} at deploy"]})
+        self.assertNotIn(password, result["reason"])
+        self.assertNotIn(stranger, result["reason"])
+        self.assertIn("'deploy:***@git.internal:org/repo.git'", result["reason"])
+        self.assertIn("other:***@host.lan:a/b", result["reason"])
+        # Без контекста адреса короткий пароль не заменяется: он испортил бы обычные слова.
+        self.assertEqual([f"password {password} at deploy"], result["limitations"])
+
+    def test_schema_and_build_files_are_sources(self):
+        for path in ("api/schema.graphqls", "api/queries.gql", "proto/auth.proto", "build.gradle"):
+            self.assert_assigned((), ("  accessToken: AccessTokenPayload!", "  password: PasswordInput!"),
+                                 path)
+
+    def test_code_examples_in_documentation_are_expressions(self):
+        lines = ("  apiKey: process.env.NEXT_PUBLIC_API_KEY!,", "    'token' => $user?->accessToken,",
+                 "  token: session?.user?.accessToken!!", "  apiKey: config.apiKeys!.primaryApiKey!")
+        for path in ("README.md", "docs/index.html"):
+            self.assert_assigned((f"API_TOKEN={random_value(24, 143)}!",), lines, path)
+
+    def test_go_type_is_a_string_type_or_declared_with_var(self):
+        value = random_value(24, 144)
+        self.assert_assigned((f'var password hash = "{value}"', f'\tToken []byte = "{value}"'),
+                             (f'password hash = "{value}"', f'\tsecret := password hash = "{value}"'),
+                             "main/auth.go")
+
+    def test_number_segments_under_a_password_key_are_not_words(self):
+        self.assert_assigned((f"    'password' => '{'Company/Admin/' + '2025'}',",
+                              f"    'password' => '{'Admin.Password.' + '2024'}',"),
+                             ("    'password' => 'auth.password.label',",
+                              "    'password' => 'auth.v2.password',"),
+                             "app/Auth.php")
+
+    def test_env_files_with_a_source_extension_are_configuration(self):
+        value = random_value(24, 145)
+        for path in (".env.php", ".env.local.js"):
+            self.assert_assigned((f"DB_PASSWORD={value}",), (), path)
+
     def test_symlinks_are_checked_as_links_not_as_their_targets(self):
         outside = self.root / "outside.txt"
         outside.write_text(f'KEY = "{AWS_KEY}"\n')
@@ -904,6 +1048,14 @@ class ScanTest(PublishCheckCase):
                 started = time.monotonic()
                 module.content_kinds(line, "app.conf")
                 module.content_kinds(line, "app.py")
+                module.pem_candidate(line)
+                module.private_key_lines({1}, [line, line])
+                self.assertLess(time.monotonic() - started, 1.0)
+        for name, line in (("pieces", ("Qm7" + "a" * 13 + " x ") * (size // 19)),
+                           ("glue", ("A" * 16 + "\\n\"+") * (size // 20))):
+            with self.subTest(line=name):
+                started = time.monotonic()
+                module.private_key_lines({1}, [PEM_PLAIN + line])
                 self.assertLess(time.monotonic() - started, 1.0)
 
     def test_directories_expand_and_unknown_paths_fail_closed(self):
@@ -1156,6 +1308,19 @@ class ScanRangeTest(PublishCheckCase):
         self.assertIn("unable to access", check.json["reason"])
         for part in ("Pq'w", 'w "Zy', secret_tail):
             self.assertNotIn(part, check.proc.stdout + check.proc.stderr)
+
+    def test_git_errors_do_not_print_a_short_password_of_an_scp_push_url(self):
+        password = random_value(6, 146, string.ascii_letters + string.digits + "!")
+        url = f"deploy:{password}@git.internal:org/repo.git"
+        self.git(self.work, "remote", "set-url", "--push", "origin", url)
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.set_fake_git('case "$*" in *ls-remote*) eval "src=\\${$(($# - 1))}"; '
+                          'echo "fatal: \'$src\' does not appear to be a git repository" >&2; '
+                          'exit 128;; esac')
+        check = self.scan_range(code=1, target=self.branch_target("feature"))
+        self.assertTrue(check.json["block_push"])
+        self.assertIn("'deploy:***@git.internal:org/repo.git' does not appear", check.json["reason"])
+        self.assertNotIn(password, check.proc.stdout + check.proc.stderr)
 
     def test_unreachable_destination_fails_closed(self):
         target = {"remote": str(self.root / "missing.git"), "dest_branch": "x"}

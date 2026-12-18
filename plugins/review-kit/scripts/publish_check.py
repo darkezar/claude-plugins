@@ -71,17 +71,19 @@ TEST_DIRS = {"tests", "test", "__tests__", "fixtures"}
 TEST_FILE = re.compile(r"(?:_test\.|\.test\.|\.spec\.)[^/]*$")
 
 EDGE = r"(?<![A-Za-z0-9_-])"
-# Заголовок закрытого ключа — находка, если за ним тело ключа (≥40 символов base64 после
-# необязательных \n/\r/пробелов) или до конца строки только шум: кавычки, экранированные \n \r \t, `\`,
-# `,` `;` `+` `.` `(` и пробелы — начало многострочной строки или склейки. Не находка — выражение после
-# заголовка на той же или следующей строке (сборка PEM в коде: "…-----\n" . wordwrap(…)) и закрытая
-# константа из одного заголовка (`HEADER = "-----BEGIN … KEY-----";`): ключа в ней нет.
+# Закрытый ключ решается по окну итогового содержимого файла (post-image), а не по строке diff:
+# заголовок — находка, если в тексте после него и в PEM_WINDOW следующих строках есть тело ключа;
+# строка тела — находка, если выше в пределах окна заголовок (правка тела существующего ключа).
+# Тело — ≥40 символов base64 из кусков от 16 символов, разделённых только кавычками, экранированными
+# \n \r \t, `\`, `,` `;` `+` `.` `=` и пробелами/переводами строк, с тремя классами символов и
+# случайным распределением. Сборка PEM в коде (`. wordwrap($key, 64)`), константа из одного
+# заголовка, заглушка `<key>` в комментарии тела не содержат.
 PRIVATE_KEY_HEADER = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")
-# Жадный повтор без откатов: match всегда успешен, конец сравнивается с длиной строки.
-PRIVATE_KEY_NOISE = re.compile(r"(?:\\+[nrt]?|[\"'`,;+.(]|\s)*")
-PRIVATE_KEY_BASE64 = re.compile(r"[A-Za-z0-9+/]{40}")
-CLOSED_HEADER_TAIL = re.compile(r"[\"'][ \t]*[;,)]*[ \t]*")
-CODE_CONTINUATION = re.compile(r"[\s.+]*[A-Za-z_$][A-Za-z0-9_$]*[ \t]*\(")
+PEM_WINDOW = 6
+PEM_ESCAPES = re.compile(r"\\+[nrt]?")
+KEY_BODY_PIECE = re.compile(r"[A-Za-z0-9+/]{16,}")
+KEY_BODY_GLUE = re.compile(r"[\s\"'`,;+.=]*")
+MIN_KEY_BODY = 40
 CONTENT_PATTERNS = (
     ("aws-access-key", re.compile(r"(?<![0-9A-Z])AKIA[0-9A-Z]{16}(?![0-9A-Z])")),
     ("github-token", re.compile(EDGE + r"(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})")),
@@ -116,8 +118,11 @@ SEPARATOR = re.compile(r"[\"']?\]?\??[ \t]*\??(=>|:=|=|:(?!:))[ \t]*")
 TYPE_NAME = r"[A-Za-z_$][A-Za-z0-9_$.]*(?:\[[^\]\"'=\n]{0,64}\]|<[^<>\"'=\n]{0,64}>)?(?:\[\])?"
 TYPE_ANNOTATION = re.compile(rf"{TYPE_NAME}(?:[ \t]*\|[ \t]*{TYPE_NAME})*[ \t]*=(?![=>])[ \t]*"
                              r"(?=[A-Za-z]{0,2}[\"'])")
-# Go: `Password string = "…"`, `var token *string = "…"` — тип через пробел, затем строка.
-GO_TYPED = re.compile(r"[ \t]+\*?(?:\[\])?[A-Za-z_][A-Za-z0-9_.]*[ \t]*(=)(?![=>])[ \t]*(?=[\"'])")
+# Go: `Password string = "…"`, `var token *string = "…"` — тип через пробел, затем строка. Тип — из
+# строковых Go-типов; другой идентификатор (`password hash = "…"`) — тип только в `var`/`const`.
+GO_TYPED = re.compile(r"[ \t]+(\*?(?:\[\])?[A-Za-z_][A-Za-z0-9_.]*)[ \t]*(=)(?![=>])[ \t]*(?=[\"'])")
+GO_STRING_TYPES = {"string", "*string", "[]byte", "[]string", "*[]byte", "any", "[]rune"}
+GO_DECLARATION = re.compile(r"[ \t]*(?:var|const)[ \t]+$")
 # Префикс строки Python: b"…", r'…', rb"…", f"…" (f-строка с { — выражение, не секрет).
 STRING_PREFIX = re.compile(r"(?:[rR][bBfF]|[bBfF][rR]|[bBrRuUfF])(?=[\"'])")
 DEFINE = re.compile(r"define\(\s*([\"'])([A-Za-z0-9_.-]+)\1\s*,\s*([\"'])([^\"'\n]*)\3")
@@ -131,7 +136,12 @@ SOURCE_SUFFIXES = (".php", ".phtml", ".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs
                    ".cts", ".vue", ".svelte", ".astro", ".java", ".kt", ".kts", ".scala", ".groovy", ".go",
                    ".rb", ".cs", ".fs", ".vb", ".swift", ".m", ".mm", ".rs", ".c", ".cc", ".cpp", ".cxx",
                    ".h", ".hpp", ".dart", ".lua", ".pl", ".pm", ".r", ".ex", ".exs", ".erl", ".clj", ".hs",
-                   ".ml", ".sql", ".coffee", ".zig", ".jl", ".twig", ".erb", ".jsp", ".cshtml", ".razor")
+                   ".ml", ".sql", ".coffee", ".zig", ".jl", ".twig", ".erb", ".jsp", ".cshtml", ".razor",
+                   ".graphql", ".graphqls", ".gql", ".flow", ".proto", ".thrift", ".gradle", ".sol")
+# Примеры кода в документации: `process.env.API_KEY!`, `$user?->token` — выражение, а не значение.
+DOC_SUFFIXES = (".md", ".mdx", ".markdown", ".rst", ".adoc", ".html", ".htm")
+NON_NULL = re.compile(r"!+(?=$|\.|->)")
+OPTIONAL_ACCESS = re.compile(r"\?(?=->|\.)")
 # Значение без кавычек с такими символами — выражение кода, а не секрет из YAML/INI/.env.
 CODE_CHARS = re.compile(r"[()\[\]{}]")
 HEX_VALUE = re.compile(r"[0-9a-fA-F]{32,}")
@@ -141,8 +151,10 @@ PLACEHOLDER = re.compile(r"\$\{|\{\{|%\(|%[A-Za-z0-9_]+%|<[^<>]*>|changeme|examp
                          re.IGNORECASE)
 # Под ключом пароля идентификатор — слова через `.` `:` `/` (auth.password.label, user:password:reset,
 # Can:Manage:LoginOrPassword), ссылка на переменную ($DB_PASS) или пример со словом password; разделители
-# `-`/`_`, склейка без разделителя (TigerBatteryGarden8) и слово с цифрой (garden5) — пароль из слов.
-PASSWORD_ID_SEGMENT = re.compile(r"[A-Za-z]+|[0-9]+|v[0-9]+")
+# `-`/`_`, склейка без разделителя (TigerBatteryGarden8), слово с цифрой (garden5) и сегмент из одних
+# цифр (Company/Admin/2025, Admin.Password.2024) — пароль из слов.
+PASSWORD_ID_SEGMENT = re.compile(r"[A-Za-z]+|v[0-9]+")
+NUMBER_SEGMENT = re.compile(r"(?:^|[._:/-])[0-9]+(?=$|[._:/-])")
 PASSWORD_ID_SEPARATOR = re.compile(r"[.:/]")
 # XPath — по форме, а не по подстроке `//`: без предикатов [...] и скобок путь из шагов-слов
 # (input, following-sibling::div, @name, text, *, ..). Предикат в base64 не бывает, его содержимое
@@ -224,12 +236,16 @@ def gh_json(repo, *args):
         raise Failure(f"{label}: ответ не JSON") from error
 
 
-# Секретные части userinfo встреченных адресов: маскируются и в тексте ошибок git/gh. Свободный текст
-# заменяется по подстроке, поэтому туда — только пароль от 8 символов или userinfo-токен от 20:
-# имя пользователя (dev) испортило бы слова вроде develop, а пустой пароль — весь текст.
+# Секретные части userinfo встреченных адресов маскируются и в тексте ошибок git/gh. В контексте
+# адреса (`:пароль@`, `//токен@`) — при любой длине; голой подстрокой — только пароль от 8 символов
+# или userinfo-токен от 20: имя пользователя (dev) испортило бы слова вроде develop.
 KNOWN_SECRETS = set()
+CONTEXT_SECRETS = set()
 MIN_FREE_TEXT_PASSWORD = 8
 MIN_FREE_TEXT_TOKEN = 20
+# scp-адрес `user:пароль@host:путь` в любом месте текста; пароль — до последнего @ перед хостом.
+SCP_USERINFO_IN_TEXT = re.compile(r"(?<![^\s'\"`(<\[=,;])([A-Za-z0-9._~+-]{1,64}):(?!//)[^\s/]{0,256}@"
+                                  r"(?=[A-Za-z0-9][A-Za-z0-9.-]*:)")
 
 
 def split_userinfo(url):
@@ -252,12 +268,17 @@ def secret_part(scheme, userinfo):
     return userinfo.split(":", 1)[1] if ":" in userinfo else ""
 
 
-def remember_secret(userinfo):
-    """Пароль userinfo (после `:`) от 8 символов или userinfo без `:` от 20 — в список маскировки."""
+def remember_secret(userinfo, token_is_secret):
+    """Пароль userinfo (после `:`) или userinfo-токен без `:` — в списки маскировки.
+
+    По контексту `//токен@` — только у http(s): у ssh userinfo без `:` — имя пользователя.
+    """
     if ":" in userinfo:
-        secret, minimum = userinfo.split(":", 1)[1], MIN_FREE_TEXT_PASSWORD
+        secret, minimum, in_context = userinfo.split(":", 1)[1], MIN_FREE_TEXT_PASSWORD, True
     else:
-        secret, minimum = userinfo, MIN_FREE_TEXT_TOKEN
+        secret, minimum, in_context = userinfo, MIN_FREE_TEXT_TOKEN, token_is_secret
+    if secret and in_context:
+        CONTEXT_SECRETS.add(secret)
     if len(secret) >= minimum:
         KNOWN_SECRETS.add(secret)
 
@@ -266,10 +287,10 @@ def remember_url(url):
     """Запоминает секрет адреса для маскировки текста ошибок; возвращает адрес без изменений."""
     parts = split_userinfo(url or "")
     if parts:
-        remember_secret(parts[1])
+        remember_secret(parts[1], parts[0].lower() in ("http", "https"))
     scp = SCP_USERINFO.match(url or "")
     if scp:
-        remember_secret(scp[0][:-1])
+        remember_secret(scp[0][:-1], False)
     return url
 
 
@@ -296,8 +317,11 @@ def redact_text(text, free_text):
     if parts and secret_part(parts[0], parts[1]):
         text = f"{parts[0]}://***@{parts[2]}"
     if free_text:
+        for secret in sorted(CONTEXT_SECRETS, key=len, reverse=True):
+            text = text.replace(f":{secret}@", ":***@").replace(f"//{secret}@", "//***@")
         for secret in sorted(KNOWN_SECRETS, key=len, reverse=True):
             text = text.replace(secret, "***")
+        text = SCP_USERINFO_IN_TEXT.sub(r"\1:***@", text)
     return USERINFO.sub(hide_userinfo, text)
 
 
@@ -741,8 +765,10 @@ def is_password_key(name):
 
 def is_password_identifier(value):
     """Идентификатор под ключом пароля: слова без цифр через `.` `:` `/`, переменная, пример (…Password1)."""
-    if "password" in value.lower() or ID_PLACEHOLDER.fullmatch(value):
+    if ID_PLACEHOLDER.fullmatch(value):
         return True
+    if "password" in value.lower():
+        return not NUMBER_SEGMENT.search(value)
     value = ID_PLACEHOLDER.sub(placeholder_name, value)
     return (bool(PASSWORD_ID_SEPARATOR.search(value))
             and all(PASSWORD_ID_SEGMENT.fullmatch(segment) for segment in ID_SEPARATORS.split(value)))
@@ -773,29 +799,64 @@ def is_xpath(value):
     return True
 
 
-def has_private_key(line, next_line=None):
-    """Заголовок закрытого ключа с телом ключа или с одним шумом до конца строки (начало PEM-блока).
+def is_key_body(pieces):
+    """Склеенные куски — тело ключа: от 40 символов, строчные, прописные и цифры, высокая энтропия."""
+    body = "".join(pieces)
+    return (len(body) >= MIN_KEY_BODY and any(char.islower() for char in body)
+            and any(char.isupper() for char in body) and any(char.isdigit() for char in body)
+            and entropy(body) >= 4.0)
 
-    Шум до конца строки не находка, только если следующая строка — продолжение выражения кодом
-    (`. wordwrap($key, 64)`) без тела ключа; следующей строки нет или она пустая — находка.
+
+def has_key_body(text):
+    """В тексте есть тело ключа: куски base64 от 16 символов, склеенные только кавычками и шумом."""
+    text, pieces, end = PEM_ESCAPES.sub(" ", text), [], 0
+    for match in KEY_BODY_PIECE.finditer(text):
+        if pieces and not KEY_BODY_GLUE.fullmatch(text, end, match.start()):
+            if is_key_body(pieces):
+                return True
+            pieces = []
+        pieces.append(match[0])
+        end = match.end()
+    return is_key_body(pieces)
+
+
+def header_with_body(lines, index):
+    """После заголовка в строке index — тело ключа в остатке строки или в PEM_WINDOW следующих строках."""
+    match = PRIVATE_KEY_HEADER.search(lines[index])
+    window = [lines[index][match.end():], *lines[index + 1:index + 1 + PEM_WINDOW]]
+    return has_key_body("\n".join(window))
+
+
+def private_key_lines(added, lines):
+    """Номера добавленных строк с закрытым ключом по итоговому содержимому файла.
+
+    added — номера добавленных строк (с 1), lines — post-image. Заголовок с телом в окне — находка
+    на заголовке; строка тела без такого заголовка, но с заголовком выше (окно продлевается через
+    строки тела) — одна находка на заголовок.
     """
-    for match in PRIVATE_KEY_HEADER.finditer(line):
-        start, end = match.span()
-        if (CLOSED_HEADER_TAIL.fullmatch(line, end) and start and line[start - 1] == line[end]
-                and PRIVATE_KEY_NOISE.match(line, 0, start - 1).end() < start - 1):
-            continue
-        rest = PRIVATE_KEY_NOISE.match(line, end).end()
-        if PRIVATE_KEY_BASE64.match(line, rest):
-            return True
-        if rest == len(line) and not continues_with_code(next_line):
-            return True
-    return False
+    found, header_at, gap, flagged = [], None, 0, set()
+    for index, text in enumerate(lines):
+        number, header = index + 1, PRIVATE_KEY_HEADER.search(text)
+        body = None
+        if number in added:
+            if header and header_with_body(lines, index):
+                found.append(number)
+                flagged.add(number)
+            elif header_at is not None and header_at not in flagged and (body := has_key_body(text)):
+                found.append(number)
+                flagged.add(header_at)
+        if header:
+            header_at, gap = number, 0
+        elif header_at is not None and not (has_key_body(text) if body is None else body):
+            gap += 1
+            if gap >= PEM_WINDOW:
+                header_at = None
+    return found
 
 
-def continues_with_code(next_line):
-    """Следующая строка — вызов функции без тела ключа (сборка PEM из переменной)."""
-    return (bool(next_line and next_line.strip()) and not PRIVATE_KEY_BASE64.search(next_line)
-            and bool(CODE_CONTINUATION.match(next_line)))
+def pem_candidate(text):
+    """Строка, ради которой нужно итоговое содержимое файла: заголовок закрытого ключа или тело."""
+    return bool(PRIVATE_KEY_HEADER.search(text)) or has_key_body(text)
 
 
 def is_path(value):
@@ -820,6 +881,14 @@ def looks_like_secret(value, key=""):
                 or (len(value) >= 32 and bits >= 4.0))
 
 
+def go_typed(line, key_match):
+    """`ключ тип = "…"` Go: тип из строковых или любой после `var`/`const` в начале строки; иначе None."""
+    match = GO_TYPED.match(line, key_match.end())
+    if match and (match[1] in GO_STRING_TYPES or GO_DECLARATION.fullmatch(line, 0, key_match.start())):
+        return match
+    return None
+
+
 def assigned_values(line):
     """(ключ, значение, в кавычках ли) у секретных ключей: `key = v`, `key: v`, `'key' => 'v'`, define()."""
     for match in DEFINE.finditer(line):
@@ -829,7 +898,7 @@ def assigned_values(line):
     for run_match in IDENTIFIER.finditer(line):
         if run_match.start() < consumed:
             continue
-        separator = SEPARATOR.match(line, run_match.end()) or GO_TYPED.match(line, run_match.end())
+        separator = SEPARATOR.match(line, run_match.end()) or go_typed(line, run_match)
         if not separator or not is_secret_key(run_match[0]):
             continue
         start = separator.end()
@@ -864,18 +933,29 @@ def has_jwt(line):
 
 
 def is_source_path(path):
-    """Исходник по расширению: в нём `key = value` без кавычек — выражение кода, а не секрет."""
-    return PurePosixPath(path).name.lower().endswith(SOURCE_SUFFIXES)
+    """Исходник по расширению: в нём `key = value` без кавычек — выражение кода, а не секрет.
+
+    `.env*` (`.env.php`, `.env.local.js`) — конфигурация при любом расширении.
+    """
+    name = PurePosixPath(path).name.lower()
+    return name.endswith(SOURCE_SUFFIXES) and not name.startswith(".env")
 
 
-def content_kinds(line, path="", next_line=None):
-    """Виды находок в строке; значения без кавычек — во всех файлах, кроме исходников."""
-    kinds = ["private-key"] if has_private_key(line, next_line) else []
-    kinds += [kind for kind, pattern in CONTENT_PATTERNS if pattern.search(line)]
+def doc_expression(value):
+    """Значение без кавычек из примера кода в документации: без non-null `!`, `?.`/`?->` как `.`/`->`."""
+    return OPTIONAL_ACCESS.sub("", NON_NULL.sub("", value))
+
+
+def content_kinds(line, path=""):
+    """Виды находок в строке, кроме закрытого ключа; значения без кавычек — везде, кроме исходников."""
+    kinds = [kind for kind, pattern in CONTENT_PATTERNS if pattern.search(line)]
     if has_jwt(line):
         kinds.append("jwt")
     unquoted = not is_source_path(path)
-    if any(looks_like_secret(value, key) and (quoted or (unquoted and not CODE_CHARS.search(value)))
+    doc = PurePosixPath(path).name.lower().endswith(DOC_SUFFIXES)
+    if any((quoted and looks_like_secret(value, key))
+           or (unquoted and not quoted and not CODE_CHARS.search(value)
+               and looks_like_secret(doc_expression(value) if doc else value, key))
            for key, value, quoted in assigned_values(line)):
         kinds.append("assigned-secret")
     return kinds
@@ -934,24 +1014,49 @@ def name_finding(path, kind, commit):
             "test_path": test, "blocking": not test or kind == "project-rule"}
 
 
-def content_findings(path, line, text, commit, next_text=None):
-    test = is_test_path(path)
-    return [{"file": path, "line": line, "kind": kind, "commit": commit,
-             "test_path": test, "blocking": not test} for kind in content_kinds(text, path, next_text)]
+def file_findings(path, added, commit, post_image):
+    """Находки добавленных строк одного файла: added — [(номер, текст)], post_image() — его строки.
+
+    Итоговое содержимое читается, только если в добавленных строках есть заголовок или тело ключа;
+    post_image() вернул None — окно собирается из одних добавленных строк.
+    """
+    test, keys = is_test_path(path), set()
+    if any(pem_candidate(text) for _, text in added):
+        lines = post_image()
+        if lines is None:
+            known = dict(added)
+            lines = [known.get(number, "") for number in range(1, max(known) + 1)]
+        keys = set(private_key_lines({number for number, _ in added}, lines))
+    return [{"file": path, "line": number, "kind": kind, "commit": commit, "test_path": test,
+             "blocking": not test}
+            for number, text in added
+            for kind in (["private-key"] if number in keys else []) + content_kinds(text, path)]
 
 
-def with_next_line(lines):
-    """(файл, строка, текст) → + текст следующей строки того же файла, если она тоже добавлена; иначе None."""
-    lines = list(lines)
-    for index, (path, line, text) in enumerate(lines):
-        following = lines[index + 1] if index + 1 < len(lines) else None
-        adjacent = following and following[0] == path and following[1] == line + 1
-        yield path, line, text, following[2] if adjacent else None
+def diff_findings(diff, commit, post_image):
+    """Находки diff по файлам; post_image(путь) — строки итогового содержимого файла или None."""
+    by_path = {}
+    for path, line, text in added_lines(diff):
+        by_path.setdefault(path, []).append((line, text))
+    return [item for path, added in by_path.items()
+            for item in file_findings(path, added, commit, lambda path=path: post_image(path))]
 
 
-def diff_findings(diff, commit):
-    return [item for file, line, text, next_text in with_next_line(added_lines(diff))
-            for item in content_findings(file, line, text, commit, next_text)]
+def split_lines(data):
+    return data.decode("utf-8", "replace").split("\n")
+
+
+def worktree_lines(repo, path):
+    """Строки файла в рабочем дереве; у симлинка — текст ссылки (её цель не читается); нет файла — None."""
+    full = Path(repo) / path
+    if full.is_symlink():
+        return [os.readlink(full)]
+    return split_lines(full.read_bytes()) if full.is_file() else None
+
+
+def commit_lines(repo, commit, path):
+    """Строки файла в коммите (итоговое содержимое для его diff); не прочитан — Failure."""
+    return git(repo, "cat-file", "blob", f"{commit}:{path}").stdout.split("\n")
 
 
 def has_head(repo):
@@ -989,7 +1094,7 @@ def commit_files(repo, items):
 
 def scan_tracked_file(repo, path):
     diff = git(repo, "diff", *DIFF_FLAGS, "HEAD", "--", path).stdout
-    return diff_findings(diff, None)
+    return diff_findings(diff, None, lambda _: worktree_lines(repo, path))
 
 
 def scan_new_file(repo, path, forbid):
@@ -997,12 +1102,9 @@ def scan_new_file(repo, path, forbid):
     findings = [name_finding(path, kind, None)] if kind else []
     if full.is_symlink() or not full.is_file():
         return findings
-    lines = full.read_bytes().decode("utf-8", "replace").split("\n")
-    for number, text in enumerate(lines, 1):
-        if "\0" not in text:
-            next_text = lines[number] if number < len(lines) else None
-            findings += content_findings(path, number, text, None, next_text)
-    return findings
+    lines = split_lines(full.read_bytes())
+    added = [(number, text) for number, text in enumerate(lines, 1) if "\0" not in text]
+    return findings + file_findings(path, added, None, lambda: lines)
 
 
 def scan_files(repo, files, forbid):
@@ -1126,7 +1228,7 @@ def scan_range(repo, target, forbid):
     log = git(repo, "log", *LOG_FLAGS, "-p", *DIFF_FLAGS, *merge_flags, "--format=%x00%H", *revs, "--",
               timeout=LONG_TIMEOUT).stdout
     for commit, diff in commit_diffs(log):
-        findings += diff_findings(diff, commit)
+        findings += diff_findings(diff, commit, lambda path, commit=commit: commit_lines(repo, commit, path))
     return findings, " ".join(revs), limitations, force_block
 
 
