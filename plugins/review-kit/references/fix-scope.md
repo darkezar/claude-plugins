@@ -131,9 +131,11 @@
 Перед коммитом — `publish_check.py scan --repo <worktree> --files <файлы исполнителя>`
 (список — из `git status --porcelain -uall`, каталог раскрывается в файлы; пути нет ни на
 диске, ни в HEAD — отказ), перед push — `scan --repo <worktree> --target-json <файл target>`
-(коммиты ветки без опубликованных и без базы; merge — по разрешению конфликтов, на git старше
-2.36 — ограничение и `block_push`); запреты правил проекта — `--forbid <glob>`. `block_commit` —
-коммита нет, `block_push` — push нет; находки с `blocking: false` (тестовые пути) — в отчёт.
+(коммиты ветки без опубликованных на каждом push-адресе и без базы; merge — по разрешению
+конфликтов, на git старше 2.36 — ограничение и `block_push`); запреты правил проекта —
+`--forbid <glob>`. `block_commit` — коммита нет, `block_push` — push нет; находки с
+`blocking: false` (тестовые пути) — в отчёт.
+В исходниках проверяются только значения в кавычках, без кавычек — в файлах конфигурации.
 Настроен gitleaks или trufflehog — запусти на тот же диапазон; нет — не ставь, а в отчёте
 прямо: «не проверены: XML (`<password>`, `<add key value>`, Android `<string name=…>`),
 многострочный YAML, `Authorization: Bearer`, значения по умолчанию в `getenv`/`os.environ.get`,

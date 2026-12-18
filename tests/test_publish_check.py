@@ -1,5 +1,6 @@
 """Выбор цели push, базовые ветки и поиск секретов перед публикацией правок ревью."""
 
+import base64
 import importlib.util
 import json
 import os
@@ -22,6 +23,9 @@ REAL_GIT = shutil.which("git")
 UPSTREAM = "https://github.com/owner/repo"
 PR_URL = f"{UPSTREAM}/pull/7"
 AWS_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"
+BASE64 = string.ascii_letters + string.digits + "+/"
+PEM_HEADER = "-----BEGIN RSA " + "PRIVATE KEY-----"
+PEM_PLAIN, PEM_END = "-----BEGIN " + "PRIVATE KEY-----", "-----END " + "PRIVATE KEY-----"
 JWT = "eyJ" + "hbGciOiJIUzI1NiJ9" + ".eyJ" + "zdWIiOiIxMjM0NTYifQ" + ".c2lnbmF0dXJlLXRlc3Q"
 
 
@@ -158,16 +162,25 @@ class PublishCheckCase(unittest.TestCase):
         return {"remote": "origin", "dest_branch": branch,
                 "base_fetch": {"source": "origin", "branch": "main"}}
 
-    def assert_assigned(self, catches, ignores):
-        """Строка 2 файла app.py: catches — одна блокирующая assigned-secret, ignores — без находок."""
-        self.commit("app.py", "x = 1\n")
-        for line, expected in [(line, [("app.py", "assigned-secret", True)]) for line in catches] + \
+    def assert_assigned(self, catches, ignores, path="app.conf", kind="assigned-secret"):
+        """Строка 2 файла path: catches — одна блокирующая находка kind, ignores — без находок.
+
+        По умолчанию файл конфигурации: в нём проверяются и значения без кавычек.
+        """
+        self.commit(path, "x = 1\n")
+        for line, expected in [(line, [(path, kind, True)]) for line in catches] + \
                               [(line, []) for line in ignores]:
-            with self.subTest(line=line):
-                self.write("app.py", f"x = 1\n{line}\n")
-                check = self.scan_files("app.py")
+            with self.subTest(path=path, line=line):
+                self.write(path, f"x = 1\n{line}\n")
+                check = self.scan_files(path)
                 self.assertEqual(expected, check.kinds())
                 self.assertTrue(all(f["line"] == 2 for f in check.json["findings"]))
+
+    def set_fake_git(self, body):
+        """bin/git — sh-обёртка: body перед вызовом настоящего git."""
+        (self.bin / "git").unlink()
+        (self.bin / "git").write_text(f'#!/bin/sh\n{body}\nexec "{REAL_GIT}" "$@"\n')
+        (self.bin / "git").chmod(0o755)
 
 
 class TargetWithPullRequestTest(PublishCheckCase):
@@ -238,6 +251,16 @@ class TargetWithPullRequestTest(PublishCheckCase):
         ssh_calls = [call for call in map(json.loads, self.log_file.read_text().splitlines())
                      if call[0] == "ssh"]
         self.assertIn(["ssh", "-G", "-F", str(config), "gh-me"], ssh_calls)
+
+    def test_ssh_config_path_expands_home_and_variables(self):
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.git(self.work, "remote", "add", "fork", "git@gh-me:me/repo.git")
+        for command in ("ssh -F ~/cfg", "ssh -F $HOME/cfg", "ssh -F${HOME}/cfg"):
+            with self.subTest(command=command):
+                self.git(self.work, "config", "core.sshCommand", command)
+                self.gh_spec({"pr": self.pull_request("me", fork=True), "viewer": "me",
+                              "ssh_configs": {str(self.root / "cfg"): {"gh-me": "github.com"}}})
+                self.assertEqual("fork", self.target("--pr", PR_URL, code=0).get("remote"))
 
     def test_empty_head_ref_name_is_not_pushed(self):
         self.git(self.work, "checkout", "--quiet", "-b", "feature")
@@ -407,6 +430,16 @@ class TargetWithoutPullRequestTest(PublishCheckCase):
         self.assertNotIn(tail, output)
         self.assertEqual("https://github.com/owner/repo.git", check.json["url"])
 
+    def test_password_with_quotes_and_spaces_does_not_leak(self):
+        password = "p'q " + '"Zx' + "9tail"
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.git(self.work, "config", "branch.feature.remote", f"https://u:{password}@github.com/o/r.git")
+        self.git(self.work, "config", "branch.feature.merge", "refs/heads/feature")
+        check = self.check("target", "--repo", str(self.work), code=0)
+        for part in ("p'q", '"Zx', "9tail"):
+            self.assertNotIn(part, check.proc.stdout + check.proc.stderr)
+        self.assertEqual("https://github.com/o/r.git", check.json["url"])
+
     def test_unparsable_upstream_url_still_answers_with_json(self):
         self.git(self.work, "checkout", "--quiet", "-b", "feature")
         self.git(self.work, "config", "branch.feature.remote", "https://[::1/x")
@@ -437,8 +470,8 @@ class TargetWithoutPullRequestTest(PublishCheckCase):
 class ScanTest(PublishCheckCase):
     def test_templates_and_test_fixtures_do_not_block_the_commit(self):
         self.write(".env.example", "API_KEY=changeme\n")
-        self.write("tests/fixtures/session.txt", f"token: {JWT}\n")
-        check = self.scan_files(".env.example", "tests/fixtures/session.txt", code=0)
+        self.write("tests/fixtures/session.yml", f"token: {JWT}\n")
+        check = self.scan_files(".env.example", "tests/fixtures/session.yml", code=0)
         self.assertFalse(check.json["block_commit"])
         # JWT у ключа token — ещё и assigned-secret; в тестовом пути обе находки не блокируют.
         self.assertEqual([("jwt", True, False), ("assigned-secret", True, False)],
@@ -490,7 +523,7 @@ class ScanTest(PublishCheckCase):
             ("github-token", "github_" + "pat_" + random_value(30, 3, string.ascii_letters + "_")),
             ("npm-token", "npm_" + random_value(36, 4)),
             ("google-api-key", "AIza" + random_value(35, 5, string.ascii_letters + "_-")),
-            ("private-key", "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----"),
+            ("private-key", "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----\\n" + random_value(64, 6, BASE64)),
         )
         self.commit("app.py", "x = 1\n")
         for kind, token in cases:
@@ -543,11 +576,24 @@ class ScanTest(PublishCheckCase):
         ignores = (f"DB_PASSWORD= #{value}", f"password: #{value}")
         self.assert_assigned(catches, ignores)
 
+    def test_hash_right_after_the_separator_starts_a_value(self):
+        value = random_value(20, 23)
+        self.assert_assigned((f"DB_PASSWORD=#{value}", f"password:#{value}"),
+                             (f"DB_PASSWORD=\t#{value}", f"password:  #{value}"))
+
     def test_hex_values_block_only_under_unambiguous_secret_keys(self):
         catches = (
             f"WEBHOOK_SECRET={random_hex(64, 31)}",
             f"SECRET_KEY_BASE={random_hex(128, 32)}",
             f"api_key: {random_hex(32, 33)}",
+            f"DB_PASS={random_hex(32, 37)}",
+            f"REDIS_PASS={random_hex(32, 38)}",
+            f"MYSQL_PWD={random_hex(32, 39)}",
+            f"N8N_ENCRYPTION_KEY={random_hex(64, 40)}",
+            f"JWT_SIGNING_KEY={random_hex(64, 41)}",
+            f"HMAC_KEY={random_hex(64, 42)}",
+            f"MASTER_KEY={random_hex(32, 43)}",
+            f"masterkey: {random_hex(32, 44)}",
         )
         ignores = (
             f'cache_key = "{random_hex(32, 34)}"',
@@ -583,8 +629,87 @@ class ScanTest(PublishCheckCase):
             'SECRET_KEY = os.environ["SECRET_KEY"]',
             'api_key = settings.get("api_key", default)',
             'if config["token"] == expected_token:',
+            "user()->setPreference(UserPreferenceKey::NotificationsEnabled, X::ON->value);",
         )
         self.assert_assigned(catches, ignores)
+
+    def test_identifiers_and_xpath_are_not_secrets(self):
+        lines = (
+            "    private const CACHE_KEY = 'admin_bot.event_notifier.last';",
+            'const STORAGE_KEY = "work-shift-schedule-v2:scroll";',
+            "const TAG_GROUPS_KEY = 'indicator_report_v2.tag_groups';",
+            'export const COMPANY_PREFERENCE_KEY = "schedule_v2.company";',
+            "    $cacheKey = 'cache.key.user:%d:prefs';",
+            'const EXPORT_KEY = "reports/v2/{id}/export";',
+            "    private $passwordLocator = '(//input[@name=\"password\"])[2]';",
+            "    'permission' => 'Can:Manage:LoginOrPassword:AccessToSites',",
+            '    $lockKey = "vpn_service:lock-user:{$accountId}:{$companyId}";',
+        )
+        for path in ("app/Cache.php", "src/storage.js", "src/TagGroups.jsx"):
+            self.assert_assigned((), lines, path)
+
+    def test_random_tokens_and_passwords_are_never_identifiers(self):
+        module, rng = load_script(), random.Random(20261218)
+        tokens = [base64.urlsafe_b64encode(rng.randbytes(48)).decode().rstrip("=")[:rng.randint(16, 48)]
+                  for _ in range(5000)]
+        alphabet = string.ascii_letters + string.digits + string.punctuation
+        passwords = ["".join(rng.choice(alphabet) for _ in range(rng.randint(12, 32))) for _ in range(5000)]
+        self.assertEqual([], [value for value in tokens + passwords if module.is_identifier(value)])
+        for value in ("admin_bot.event_notifier.last", "work-shift-schedule-v2:scroll", "accessToken",
+                      "cache.key.user:%d:prefs", "reports/v2/{id}/export", "e2e-ws-token-valid-crm"):
+            with self.subTest(value=value):
+                self.assertTrue(module.is_identifier(value))
+
+    def test_private_key_header_blocks_only_with_a_key_body_or_on_its_own_line(self):
+        body = random_value(64, 71, BASE64)
+        self.write("keys/server.pem", f"{PEM_HEADER}\n{body}\n{body}\n")
+        self.assertEqual([("keys/server.pem", "private-key-file", True),
+                          ("keys/server.pem", "private-key", True)],
+                         self.scan_files("keys/server.pem", code=4).kinds())
+        self.assert_assigned(
+            (f'    $key = "{PEM_HEADER}\\n{body}";', f"    {PEM_HEADER}", f'  "{PEM_HEADER}",',
+             f'  "key": "{PEM_HEADER}\\\\n{body}",'),
+            (f'        $private_key = "{PEM_PLAIN}\\n" . wordwrap($private_key, 64, "\\n") . "\\n{PEM_END}";',
+             '        return "-----BEGIN PUBLIC KEY-----\\n" . chunk_split($body, 64, "\\n")'
+             ' . "-----END PUBLIC KEY-----";'),
+            "app/Signer.php", kind="private-key")
+
+    def test_unquoted_values_count_only_in_configuration_files(self):
+        value = random_value(24, 51)
+        source_lines = (
+            "'validate_csrf_token' => ValidateCsrfToken::class,",
+            "'token' => $this->accessToken,",
+            "$password = $this->hashedPassword;",
+            "'token' => TokenStatus::Active->value,",
+            "const [token, setToken] = useState<AuthTokenResponse | undefined>();",
+            "$this->apiToken = $config->apiToken;",
+            f"$password = {value};",
+        )
+        for path in ("app/Http/Kernel.php", "src/auth/useToken.tsx"):
+            self.assert_assigned((), source_lines, path)
+        for path, line in ((".env", f"DB_PASSWORD={value}"),
+                           (".env.production", f"API_TOKEN={value}"),
+                           ("docker-compose.yml", f"      - DB_PASSWORD={value}"),
+                           ("config.yaml", f"  password: {value}"),
+                           ("app.ini", f"secret_key = {value}"),
+                           ("deploy.sh", f"export API_TOKEN={value}"),
+                           ("Dockerfile", f"ENV API_TOKEN={value}")):
+            self.assert_assigned((line,), (), path)
+        self.assert_assigned((f"    'password' => '{value}',",), (), "config/db.php")
+        self.assert_assigned((f'API_TOKEN = "{value}"', f"define('API_TOKEN', '{value}');"), (), "app.py")
+
+    def test_passphrases_python_string_prefixes_and_typed_fields(self):
+        value = random_value(24, 61)
+        self.assert_assigned((f"GPG_PASSPHRASE={value}", f"ANSIBLE_VAULT_PASSPHRASE: {value}"), ())
+        self.assert_assigned((f'SECRET_KEY = b"{value}"', f"api_token = r'{value}'",
+                              f'password = rb"{value}"', f'token = f"{value}"', f"PASSPHRASE = u'{value}'"),
+                             (f'token = f"{{PREFIX}}{value}"', f'password = f"{{self.salt}}{{raw}}"'),
+                             "settings.py")
+        self.assert_assigned((f'  clientSecret: string = "{value}";',
+                              f"  private readonly apiToken: string = '{value}';"),
+                             ('  clientSecret: string = process.env.CLIENT_SECRET ?? "";',
+                              "  token: string;"),
+                             "src/client.ts")
 
     def test_symlinks_are_checked_as_links_not_as_their_targets(self):
         outside = self.root / "outside.txt"
@@ -597,6 +722,15 @@ class ScanTest(PublishCheckCase):
         self.assertEqual([], self.scan_files("docs/outside-link", code=0).json["findings"])
         self.assertEqual([(".env", "env-file", True)], self.scan_files(".env", code=4).kinds())
         self.scan_files("docs/../../outside.txt", code=1)
+
+    def test_path_through_a_directory_symlink_is_refused(self):
+        self.write("real/leak.py", f'KEY = "{AWS_KEY}"\n')
+        (self.work / "link_dir").symlink_to("real")
+        check = self.scan_files("link_dir/leak.py", code=1)
+        self.assertTrue(check.json["block_commit"])
+        self.assertIn("путь через символическую ссылку на каталог", check.json["reason"])
+        self.assertEqual([("real/leak.py", "aws-access-key", True)],
+                         self.scan_files("real/leak.py", code=4).kinds())
 
     def test_own_source_and_tests_do_not_block_a_commit(self):
         sources = ((SCRIPT, "scripts/publish_check.py"), (Path(__file__), "tests/test_publish_check.py"))
@@ -613,7 +747,8 @@ class ScanTest(PublishCheckCase):
                            ("jwt", "eyJ" * (size // 3))):
             with self.subTest(line=name):
                 started = time.monotonic()
-                module.content_kinds(line)
+                module.content_kinds(line, "app.conf")
+                module.content_kinds(line, "app.py")
                 self.assertLess(time.monotonic() - started, 1.0)
 
     def test_directories_expand_and_unknown_paths_fail_closed(self):
@@ -821,6 +956,51 @@ class ScanRangeTest(PublishCheckCase):
         check = self.scan_range(code=0, target=self.branch_target("feature"))
         self.assertIn(f"^{published}", check.json["range"].split())
         self.assertEqual([], check.json["findings"])
+
+    def test_every_push_url_must_already_have_the_excluded_commits(self):
+        mirror = self.root / "mirror.git"
+        self.git(self.root, "clone", "--quiet", "--bare", str(self.bare), str(mirror))
+        self.git(self.work, "remote", "set-url", "--add", "--push", "origin", str(self.bare))
+        self.git(self.work, "remote", "set-url", "--add", "--push", "origin", str(mirror))
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        both = self.commit("notes.txt", "clean\n")
+        for url in (self.bare, mirror):
+            self.git(self.work, "push", "--quiet", str(url), "feature")
+        leaked = self.commit("config.py", f'KEY = "{AWS_KEY}"\n')
+        self.git(self.work, "push", "--quiet", str(self.bare), "feature")
+        self.commit("later.txt", "clean\n")
+        check = self.scan_range(code=3, target=self.branch_target("feature"))
+        self.assertIn(f"^{both}", check.json["range"].split())
+        self.assertEqual([(leaked, "aws-access-key")],
+                         [(f["commit"], f["kind"]) for f in check.json["findings"]])
+        self.git(self.work, "push", "--quiet", str(mirror), "feature")
+        self.assertEqual([], self.scan_range(code=0, target=self.branch_target("feature")).json["findings"])
+
+    def test_base_without_pr_is_read_from_the_push_url(self):
+        push_repo = self.root / "push.git"
+        self.git(self.root, "clone", "--quiet", "--bare", str(self.bare), str(push_repo))
+        self.git(self.work, "remote", "set-url", "--push", "origin", str(push_repo))
+        leaked = self.commit("legacy.py", f'KEY = "{AWS_KEY}"\n')
+        self.git(self.work, "push", "--quiet", str(self.bare), "main")
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.commit("notes.txt", "clean\n")
+        check = self.scan_range(code=3, target=self.branch_target("feature"))
+        self.assertEqual([(leaked, "aws-access-key")],
+                         [(f["commit"], f["kind"]) for f in check.json["findings"]])
+
+    def test_git_errors_do_not_print_the_password_of_the_push_url(self):
+        secret_head, secret_tail = "Pq'" + "w \"Zy", "Tail" + "9x"
+        url = f"https://dev:{secret_head}@{secret_tail}@github.com/owner/repo.git"
+        self.git(self.work, "remote", "set-url", "--push", "origin", url)
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.set_fake_git('case "$*" in *ls-remote*) eval "src=\\${$(($# - 1))}"; '
+                          'echo "fatal: unable to access \'$src/\': Could not resolve host" >&2; '
+                          'exit 128;; esac')
+        check = self.scan_range(code=1, target=self.branch_target("feature"))
+        self.assertTrue(check.json["block_push"])
+        self.assertIn("unable to access", check.json["reason"])
+        for part in ("Pq'w", 'w "Zy', secret_tail):
+            self.assertNotIn(part, check.proc.stdout + check.proc.stderr)
 
     def test_unreachable_destination_fails_closed(self):
         target = {"remote": str(self.root / "missing.git"), "dest_branch": "x"}

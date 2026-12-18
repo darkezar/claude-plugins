@@ -50,6 +50,7 @@ BRANCH_NAME = re.compile(r"^[A-Za-z0-9._/-]+$")
 OBJECT_ID = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 # userinfo — до последнего @ перед первым /: пароль с неэкранированным @ целиком внутри.
 USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*)://([^/\s'\"]+)@")
+URL_SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
 SCP_USERINFO = re.compile(r"^([^@/:]+):[^/]*@(?=[^@/:]+:)")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
@@ -70,8 +71,12 @@ TEST_DIRS = {"tests", "test", "__tests__", "fixtures"}
 TEST_FILE = re.compile(r"(?:_test\.|\.test\.|\.spec\.)[^/]*$")
 
 EDGE = r"(?<![A-Za-z0-9_-])"
+# Заголовок закрытого ключа — находка, только если за ним тело ключа (≥40 символов base64 после
+# необязательных \n/пробелов) или он один на строке; сборка PEM в коде ("…-----\n" . wordwrap(…)) — нет.
+PRIVATE_KEY_HEADER = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")
+PRIVATE_KEY_BODY = re.compile(r"(?:\s|\\{1,2}n)*[A-Za-z0-9+/]{40}")
+PRIVATE_KEY_LINE_NOISE = re.compile(r"[\"',\s]|\\{1,2}n")
 CONTENT_PATTERNS = (
-    ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")),
     ("aws-access-key", re.compile(r"(?<![0-9A-Z])AKIA[0-9A-Z]{16}(?![0-9A-Z])")),
     ("github-token", re.compile(EDGE + r"(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})")),
     ("stripe-key", re.compile(EDGE + r"[rs]k_live_[A-Za-z0-9]{20,}")),
@@ -87,23 +92,48 @@ TOKEN_PART = re.compile(r"[A-Za-z0-9_-]+")
 # последнее слово key; находка блокирует, только если значение похоже на секрет.
 # Разбор линейный: без вложенных повторов.
 SECRET_KEY_WORDS = {"pass", "pwd"}
-SECRET_WORD_ENDINGS = ("password", "passwd", "secret", "token")
-GLUED_SECRET_KEYS = {"secretkey", "apikey", "privatekey", "accesskey"}
-SECRET_KEY_PAIRS = {("secret", "key"), ("private", "key"), ("api", "key"), ("access", "key")}
+SECRET_WORD_ENDINGS = ("password", "passwd", "passphrase", "secret", "token")
+SECRET_KEY_PREFIXES = ("secret", "private", "api", "access", "encryption", "signing", "hmac", "master",
+                       "jwt", "aes", "cipher", "signature", "session")
+GLUED_SECRET_KEYS = {prefix + "key" for prefix in SECRET_KEY_PREFIXES}
+SECRET_KEY_PAIRS = {(prefix, "key") for prefix in SECRET_KEY_PREFIXES}
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.-]+")
 KEY_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
 # Перед разделителем — закрывающие кавычка и скобка доступа по ключу: config['SECRET_KEY'] = ….
-SEPARATOR = re.compile(r"[\"']?\]?[ \t]*(?:=>|:=|[:=])[ \t]*")
+# `::` — доступ к члену класса (Key::Value), не разделитель.
+SEPARATOR = re.compile(r"[\"']?\]?[ \t]*(=>|:=|=|:(?!:))[ \t]*")
+# Тип между ключом и `=` (clientSecret: string = "…", password: str = '…') перед строкой.
+TYPE_ANNOTATION = re.compile(r"[A-Za-z_$][A-Za-z0-9_$.]*(?:\[\])?[ \t]*=(?![=>])[ \t]*(?=[A-Za-z]{0,2}[\"'])")
+# Префикс строки Python: b"…", r'…', rb"…", f"…" (f-строка с { — выражение, не секрет).
+STRING_PREFIX = re.compile(r"(?:[rR][bBfF]|[bBfF][rR]|[bBrRuUfF])(?=[\"'])")
 DEFINE = re.compile(r"define\(\s*([\"'])([A-Za-z0-9_.-]+)\1\s*,\s*([\"'])([^\"'\n]*)\3")
-# Без кавычек значение кончается на пробеле и разделителях строки подключения; # — комментарий
-# только в начале значения (после пробела значение и так кончилось).
-UNQUOTED_VALUE = re.compile(r"(?!#)[^\s;,\"']+")
+# Без кавычек значение кончается на пробеле и разделителях строки подключения; # в начале
+# значения — комментарий, только если перед ним пробел (KEY= #коммент, но KEY=#значение).
+UNQUOTED_VALUE = re.compile(r"[^\s;,\"']+")
+# Значения без кавычек проверяются только в конфигурации; в исходниках `key = value` без кавычек —
+# выражение кода. Dockerfile: `ENV KEY=value` и `ARG KEY=value`; `ENV KEY value` через пробел — нет.
+CONFIG_SUFFIXES = (".env", ".yml", ".yaml", ".ini", ".cfg", ".conf", ".toml", ".properties",
+                   ".sh", ".bash", ".zsh", ".dockerfile")
+CONFIG_NAMES = {".npmrc", ".pypirc", ".netrc", ".pgpass"}
 # Значение без кавычек с такими символами — выражение кода, а не секрет из YAML/INI/.env.
 CODE_CHARS = re.compile(r"[()\[\]{}]")
 HEX_VALUE = re.compile(r"[0-9a-fA-F]{32,}")
 PLACEHOLDER = re.compile(r"\$\{|\{\{|%\(|%[A-Za-z0-9_]+%|<[^<>]*>|changeme|example|x{3,}|\*{3,}",
                          re.IGNORECASE)
-DOTTED_WORDS = re.compile(r"[A-Za-z]+(?:[._-][A-Za-z]+)+")
+# Идентификатор (ключ кэша, путь, имя прав): слова через . _ - : /, хотя бы один разделитель или
+# camelCase. Слово — lower (v2, e2e, m261115), число, UPPER (V2), camelCase из частей от двух строчных
+# или коротких слов (accessToken, LoginOrPassword) с хвостом-аббревиатурой (GeneralLG);
+# плейсхолдеры %s/%d, {id}, {$var}, $var->prop заменяются своим именем и тоже должны быть словами.
+ID_PLACEHOLDER = re.compile(r"%[sdif]|\{\$?[A-Za-z_]\w*\}|\$[A-Za-z_]\w*(?:->[A-Za-z_]\w*)*")
+ID_SEPARATORS = re.compile(r"[._:/-]+")
+CAMEL_PART = r"(?:[A-Z][a-z]{2,}|(?:Or|To|At|In|On|By|Of|Is|As|Id|Up|No|If|An|Do|Go|Me|My|Us)(?![a-z]))"
+CAMEL_WORD = re.compile(rf"(?:[A-Z]?[a-z]{{2,}}|[a-z])(?:{CAMEL_PART})+(?:[A-Z]{{2,4}})?[0-9]*")
+ID_SEGMENT = re.compile(rf"[a-z]+(?:[0-9]+[a-z]*)?|[0-9]+|[A-Z]+[0-9]*|{CAMEL_WORD.pattern}"
+                        r"|[A-Z][a-z]{2,}(?:[A-Z]{2,4})?[0-9]*|[a-z]{2,}[0-9]*")
+# Случайные буквы, а не слово: 5 согласных подряд (gjcrb…) или горб camelCase без гласной (spuVsg).
+WORD_PART = re.compile(r"[A-Z]?[a-z]+")
+NOT_A_WORD = re.compile(r"[^aeiouy]{5}", re.IGNORECASE)
+VOWELLESS_HUMP = re.compile(r"(?<=[a-z])[B-DF-HJ-NP-TV-XZ][b-df-hj-np-tv-xz]{2,}(?![a-z])")
 LITERALS = {"null", "none", "true", "false"}
 CHAR_CLASSES = (str.islower, str.isupper, str.isdigit, lambda char: not char.isalnum())
 
@@ -165,37 +195,78 @@ def gh_json(repo, *args):
         raise Failure(f"{label}: ответ не JSON") from error
 
 
-def secret_userinfo(match):
-    """Учётные данные в адресе: любые для http(s), с паролем — для прочих схем (не ssh-пользователь)."""
-    return match[1].lower() in ("http", "https") or ":" in match[2]
+# Секретные части userinfo встреченных адресов: маскируются и в тексте ошибок git/gh.
+KNOWN_SECRETS = set()
 
 
-def hide_userinfo(match):
-    return f"{match[1]}://***@" if secret_userinfo(match) else match[0]
+def split_userinfo(url):
+    """Адрес со схемой → (схема, userinfo, остаток с хостом) по последнему @ до первого /; иначе None.
+
+    Пароль может содержать кавычки, пробел и @: границы берутся по структуре адреса, а не по символам.
+    """
+    match = URL_SCHEME.match(url)
+    if not match:
+        return None
+    authority, slash, path = url[match.end():].partition("/")
+    userinfo, at, host = authority.rpartition("@")
+    return (match[1], userinfo, host + slash + path) if at else None
 
 
-def without_password(match):
-    """http(s) — без userinfo; ssh и прочие — только имя пользователя, пароль снят."""
-    if match[1].lower() in ("http", "https"):
-        return f"{match[1]}://"
-    user = match[2].split(":", 1)[0]
-    return f"{match[1]}://{user}@" if ":" in match[2] else match[0]
+def secret_part(scheme, userinfo):
+    """Секретная часть userinfo: вся у http(s), пароль у прочих схем; ssh-пользователь — не секрет."""
+    if scheme.lower() in ("http", "https"):
+        return userinfo
+    return userinfo.split(":", 1)[1] if ":" in userinfo else ""
+
+
+def remember_url(url):
+    """Запоминает секрет адреса для маскировки текста ошибок; возвращает адрес без изменений."""
+    parts = split_userinfo(url or "")
+    if parts and secret_part(parts[0], parts[1]):
+        KNOWN_SECRETS.add(secret_part(parts[0], parts[1]))
+    scp = SCP_USERINFO.match(url or "")
+    if scp:
+        KNOWN_SECRETS.add(scp[0][len(scp[1]) + 1:-1])
+    return url
 
 
 def without_userinfo(url):
-    if "://" not in url:
-        return SCP_USERINFO.sub(r"\1@", url)
-    return USERINFO.sub(without_password, url)
+    """http(s) — без userinfo; ssh и прочие — только имя пользователя, пароль снят."""
+    remember_url(url)
+    parts = split_userinfo(url)
+    if not parts:
+        return url if "://" in url else SCP_USERINFO.sub(r"\1@", url)
+    scheme, userinfo, rest = parts
+    if scheme.lower() in ("http", "https"):
+        return f"{scheme}://{rest}"
+    return f"{scheme}://{userinfo.split(':', 1)[0]}@{rest}" if ":" in userinfo else url
 
 
-def redact(value):
-    """Учётные данные адресов (https://user:token@…) → ***; имя пользователя ssh остаётся."""
+def hide_userinfo(match):
+    secret = match[1].lower() in ("http", "https") or ":" in match[2]
+    return f"{match[1]}://***@" if secret else match[0]
+
+
+def redact_text(text, free_text):
+    """Адрес целиком — по структуре; в свободном тексте ещё и известные секреты встреченных адресов."""
+    parts = split_userinfo(text)
+    if parts and secret_part(parts[0], parts[1]):
+        text = f"{parts[0]}://***@{parts[2]}"
+    if free_text:
+        for secret in sorted(KNOWN_SECRETS, key=len, reverse=True):
+            text = text.replace(secret, "***")
+    return USERINFO.sub(hide_userinfo, text)
+
+
+def redact(value, free_text=False):
+    """Учётные данные адресов (https://user:token@…) → ***; в reason/limitations — и известные секреты."""
     if isinstance(value, str):
-        return USERINFO.sub(hide_userinfo, value)
+        return redact_text(value, free_text)
     if isinstance(value, list):
-        return [redact(item) for item in value]
+        return [redact(item, free_text) for item in value]
     if isinstance(value, dict):
-        return {key: redact(item) for key, item in value.items()}
+        return {key: redact(item, free_text or key in ("reason", "limitations"))
+                for key, item in value.items()}
     return value
 
 
@@ -240,10 +311,15 @@ def ssh_config_args(repo):
         return ()
     for index, word in enumerate(words[1:], 1):
         if word == "-F" and index + 1 < len(words):
-            return "-F", words[index + 1]
+            return "-F", expand_path(words[index + 1])
         if word.startswith("-F") and len(word) > 2:
-            return "-F", word[2:]
+            return "-F", expand_path(word[2:])
     return ()
+
+
+def expand_path(path):
+    """~ и $VAR, как их раскрыл бы shell, через который git запускает команду ssh."""
+    return os.path.expandvars(os.path.expanduser(path))
 
 
 @lru_cache(maxsize=None)
@@ -273,7 +349,7 @@ def points_to(repo, urls, target):
 def remote_urls(repo, remote, push):
     push_flag = ("--push",) if push else ()
     result = git(repo, "remote", "get-url", *push_flag, "--all", "--", remote, ok=(0, 2, 128))
-    return result.stdout.splitlines() if result.returncode == 0 else []
+    return [remember_url(url) for url in result.stdout.splitlines()] if result.returncode == 0 else []
 
 
 def remotes(repo):
@@ -407,7 +483,7 @@ def resolve_push_remote(repo, head, local, names):
         if points_to(repo, remote_urls(repo, name, True), head):
             return name, None
     for key in ("pushRemote", "remote"):
-        value = git_config(repo, f"branch.{local}.{key}") if local else None
+        value = remember_url(git_config(repo, f"branch.{local}.{key}")) if local else None
         if value and value not in names and points_to(repo, [value], head):
             return None, value
     return None, f"https://{head[0]}/{head[1]}.git"
@@ -463,7 +539,7 @@ def upstream_remote(repo, decision, local, known, chosen):
     if chosen is not None and chosen not in known:
         decision.no_push(f"remote {chosen} не найден")
         return None, None, False
-    upstream = git_config(repo, f"branch.{local}.remote")
+    upstream = remember_url(git_config(repo, f"branch.{local}.remote"))
     if not upstream:
         remote = chosen or git_config(repo, "remote.pushDefault") or (known[0] if len(known) == 1 else None)
         if not remote:
@@ -588,22 +664,46 @@ def key_words(name):
 
 
 def is_strong_secret_key(name):
-    """Ключ однозначно секретный: password/secret/token (и склейки на них), secret_key, api_key…"""
+    """Ключ однозначно секретный: password/pass/pwd/secret/token (и склейки), secret_key, hmac_key…"""
     words = key_words(name)
-    return (any(word.endswith(SECRET_WORD_ENDINGS) or word in GLUED_SECRET_KEYS for word in words)
+    return (any(word.endswith(SECRET_WORD_ENDINGS) or word in GLUED_SECRET_KEYS or word in SECRET_KEY_WORDS
+                for word in words)
             or any(pair in SECRET_KEY_PAIRS for pair in zip(words, words[1:])))
 
 
 def is_secret_key(name):
     words = key_words(name)
-    return bool(words) and (words[-1] == "key" or any(word in SECRET_KEY_WORDS for word in words)
-                            or is_strong_secret_key(name))
+    return bool(words) and (words[-1] == "key" or is_strong_secret_key(name))
+
+
+def placeholder_name(match):
+    """%s/%d → x; {id}, {$var}, $var->prop → id, var, var.prop."""
+    return "x" if match[0].startswith("%") else match[0].strip("{}$").replace("->", ".")
+
+
+def is_identifier(value):
+    """Значение — имя из слов через разделители (cache.key.user:%d, reports/v2/{id}) или camelCase."""
+    value = ID_PLACEHOLDER.sub(placeholder_name, value)
+    segments = ID_SEPARATORS.split(value)
+    return (any(segments) and all(not segment or ID_SEGMENT.fullmatch(segment) for segment in segments)
+            and not any(NOT_A_WORD.search(part) for part in WORD_PART.findall(value))
+            and not VOWELLESS_HUMP.search(value)
+            and (len(segments) > 1 or bool(CAMEL_WORD.fullmatch(value))))
+
+
+def has_private_key(line):
+    """Заголовок закрытого ключа с телом ключа после него или отдельной строкой (начало PEM-блока)."""
+    for match in PRIVATE_KEY_HEADER.finditer(line):
+        if PRIVATE_KEY_BODY.match(line, match.end()):
+            return True
+    header = PRIVATE_KEY_HEADER.search(line)
+    return bool(header) and PRIVATE_KEY_LINE_NOISE.sub("", line) == PRIVATE_KEY_LINE_NOISE.sub("", header[0])
 
 
 def looks_like_secret(value, key=""):
     if (not value or any(char.isspace() for char in value) or "://" in value or "|" in value
             or value.startswith(("/", "./", "../")) or value.lower() in LITERALS
-            or DOTTED_WORDS.fullmatch(value) or PLACEHOLDER.search(value)):
+            or "//" in value or "[@" in value or is_identifier(value) or PLACEHOLDER.search(value)):
         return False
     bits = entropy(value)
     classes = sum(any(test(char) for char in value) for test in CHAR_CLASSES)
@@ -626,14 +726,21 @@ def assigned_values(line):
         if not separator or not is_secret_key(run_match[0]):
             continue
         start = separator.end()
-        quote_char = line[start] if start < len(line) else ""
-        if quote_char in ("\"", "'") and start < last_quote[quote_char]:
-            end = line.find(quote_char, start + 1)
-            yield run_match[0], line[start + 1:end], True
-            consumed = end + 1
+        annotation = TYPE_ANNOTATION.match(line, start) if separator[1] == ":" else None
+        start = annotation.end() if annotation else start
+        prefix = STRING_PREFIX.match(line, start)
+        quote_at = prefix.end() if prefix else start
+        quote_char = line[quote_at] if quote_at < len(line) else ""
+        if quote_char in ("\"", "'") and quote_at < last_quote[quote_char]:
+            end = line.find(quote_char, quote_at + 1)
+            value, consumed = line[quote_at + 1:end], end + 1
+            if not (prefix and "f" in prefix[0].lower() and "{" in value):
+                yield run_match[0], value, True
         else:
             value_match = UNQUOTED_VALUE.match(line, start)
             value, consumed = (value_match[0], value_match.end()) if value_match else ("", start)
+            if value.startswith("#") and line[start - 1] in " \t":
+                value = ""
             yield run_match[0], value, False
 
 
@@ -649,11 +756,21 @@ def has_jwt(line):
     return False
 
 
-def content_kinds(line):
-    kinds = [kind for kind, pattern in CONTENT_PATTERNS if pattern.search(line)]
+def is_config_path(path):
+    """Файл конфигурации (.env, YAML, INI, shell…): в нём «ключ = значение» бывает без кавычек."""
+    name = PurePosixPath(path).name.lower()
+    return (name.startswith(".env") or name.endswith(CONFIG_SUFFIXES) or name in CONFIG_NAMES
+            or name.startswith("dockerfile"))
+
+
+def content_kinds(line, path=""):
+    """Виды находок в строке; значения без кавычек — только в файлах конфигурации, не в исходниках."""
+    kinds = ["private-key"] if has_private_key(line) else []
+    kinds += [kind for kind, pattern in CONTENT_PATTERNS if pattern.search(line)]
     if has_jwt(line):
         kinds.append("jwt")
-    if any(looks_like_secret(value, key) and (quoted or not CODE_CHARS.search(value))
+    unquoted = is_config_path(path)
+    if any(looks_like_secret(value, key) and (quoted or (unquoted and not CODE_CHARS.search(value)))
            for key, value, quoted in assigned_values(line)):
         kinds.append("assigned-secret")
     return kinds
@@ -715,7 +832,7 @@ def name_finding(path, kind, commit):
 def content_findings(path, line, text, commit):
     test = is_test_path(path)
     return [{"file": path, "line": line, "kind": kind, "commit": commit,
-             "test_path": test, "blocking": not test} for kind in content_kinds(text)]
+             "test_path": test, "blocking": not test} for kind in content_kinds(text, path)]
 
 
 def has_head(repo):
@@ -732,9 +849,13 @@ def commit_files(repo, items):
     for item in items:
         given = root / item
         # Сам симлинк — путь коммита: разыменовывается только каталог, содержимое ссылки не читается.
-        path = given.resolve() if given.name in ("", ".", "..") else given.parent.resolve() / given.name
+        parent = given.parent.resolve()
+        path = given.resolve() if given.name in ("", ".", "..") else parent / given.name
         if not path.is_relative_to(root):
             raise Failure(f"файл вне репозитория: {item}")
+        # git не добавляет путь за ссылкой; разыменованный путь проверил бы не тот файл.
+        if parent != Path(os.path.normpath(given.parent)):
+            raise Failure(f"путь через символическую ссылку на каталог: {item}")
         relative = path.relative_to(root).as_posix()
         if path.is_dir() and not path.is_symlink():
             listed = git(repo, "ls-files", "-z", "--", relative).stdout
@@ -772,10 +893,10 @@ def scan_files(repo, files, forbid):
     return findings
 
 
-def push_source(repo, source):
-    """Адрес, куда уходит push: у remote — первый push-адрес (треугольная схема), иначе сам адрес."""
+def push_sources(repo, source):
+    """Адреса, куда уходит push: у remote — каждый push-адрес (треугольная схема), иначе сам адрес."""
     urls = remote_urls(repo, source, True) if source in remotes(repo) else []
-    return urls[0] if urls else source
+    return urls or [remember_url(source)]
 
 
 def fetch_tip(repo, source, branch):
@@ -788,22 +909,43 @@ def fetch_tip(repo, source, branch):
     return git_out(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}")
 
 
+def common_tips(repo, sources, branch):
+    """(исключаемые вершины, вершины на каждом адресе): исключается только то, что есть на всех.
+
+    Вершины совпали — она сама; разошлись — общие предки всех (merge-base --octopus --all);
+    ветки нет хотя бы на одном адресе — исключать нечего. Ошибка чтения любого адреса — Failure.
+    """
+    tips = [fetch_tip(repo, source, branch) for source in sources]
+    if not tips or None in tips:
+        return [], []
+    unique = list(dict.fromkeys(tips))
+    if len(unique) == 1:
+        return unique, unique
+    bases = git(repo, "merge-base", "--octopus", "--all", *unique, ok=(0, 1)).stdout.split()
+    return bases, unique
+
+
 def range_start(repo, target):
-    """(исключаемые вершины: ветка назначения и база, вершина базы, ограничения)."""
+    """(исключаемые вершины: ветка назначения и база, вершины базы, ограничения)."""
     source, dest_branch = target.get("remote") or target.get("url"), target.get("dest_branch")
     base = target.get("base_fetch") or {}
     if not source or not dest_branch:
         raise Failure("в target нет цели push или ветки назначения")
-    limitations, base_tip = [], None
-    start = fetch_tip(repo, push_source(repo, source), dest_branch)
+    for name in remotes(repo):
+        remote_urls(repo, name, False)
+        remote_urls(repo, name, True)
+    limitations, base_start, base_tips = [], [], []
+    start, _ = common_tips(repo, push_sources(repo, source), dest_branch)
     if base.get("source") and base.get("branch"):
+        # Без PR база — ветка того же remote: читается там, куда уйдёт push, а не по адресу fetch.
+        sources = [remember_url(base["source"])] if target.get("pr") else push_sources(repo, base["source"])
         try:
-            base_tip = fetch_tip(repo, base["source"], base["branch"])
+            base_start, base_tips = common_tips(repo, sources, base["branch"])
         except Failure as error:
             limitations.append(f"база не прочитана: {error}")
-    if start is None and base_tip is None:
+    if not start and not base_tips:
         raise Failure("ветки назначения на сервере нет, а базовая ветка не прочитана")
-    return list(dict.fromkeys(sha for sha in (start, base_tip) if sha)), base_tip, limitations
+    return list(dict.fromkeys([*start, *base_start])), base_tips, limitations
 
 
 def added_paths(log):
@@ -824,7 +966,7 @@ def added_paths(log):
             first = False
 
 
-def new_file_findings(repo, revs, base_tip, forbid, merge_flags):
+def new_file_findings(repo, revs, base_tips, forbid, merge_flags):
     log = git(repo, "log", *LOG_FLAGS, "-z", "--no-renames", *merge_flags, "--diff-filter=A",
               "--name-only", "--format=%x00%H", *revs, "--", timeout=LONG_TIMEOUT).stdout
     oldest = {}
@@ -833,7 +975,7 @@ def new_file_findings(repo, revs, base_tip, forbid, merge_flags):
     findings = []
     for path, commit in oldest.items():
         kind = name_kind(path, forbid)
-        if kind and not (base_tip and in_tree(repo, base_tip, path)):
+        if kind and not (base_tips and all(in_tree(repo, tip, path) for tip in base_tips)):
             findings.append(name_finding(path, kind, commit))
     return findings
 
@@ -853,14 +995,14 @@ def commit_diffs(log):
 
 
 def scan_range(repo, target, forbid):
-    exclude, base_tip, limitations = range_start(repo, target)
+    exclude, base_tips, limitations = range_start(repo, target)
     revs, force_block = ["HEAD", *(f"^{sha}" for sha in exclude)], False
     merge_flags = ("--diff-merges=remerge",) if git_version(repo) >= REMERGE_GIT else ()
     if not merge_flags and git(repo, "rev-list", "--merges", "--count", *revs, "--",
                                timeout=LONG_TIMEOUT).stdout.strip() != "0":
         limitations.append("git старше 2.36: разрешение конфликтов в merge-коммитах не проверено")
         force_block = True
-    findings = new_file_findings(repo, revs, base_tip, forbid, merge_flags)
+    findings = new_file_findings(repo, revs, base_tips, forbid, merge_flags)
     log = git(repo, "log", *LOG_FLAGS, "-p", *DIFF_FLAGS, *merge_flags, "--format=%x00%H", *revs, "--",
               timeout=LONG_TIMEOUT).stdout
     for commit, diff in commit_diffs(log):
