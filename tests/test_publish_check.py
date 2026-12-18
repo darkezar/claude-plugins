@@ -1168,6 +1168,41 @@ class ScanRangeTest(PublishCheckCase):
         check = self.scan_range(code=3)
         self.assertEqual([("dump.sql", "aws-access-key", True)], check.kinds())
 
+    def test_binary_bytes_with_carriage_returns_are_not_a_commit_header(self):
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        (self.work / "font.ttf").write_bytes(b"\x00\x01\r\x00glyf\r\x00\x10head\r\x00\x02")
+        integrity = "sha512-" + random_value(86, "integrity", BASE64) + "=="
+        self.write("package-lock.json", f'{{\n  "integrity": "{integrity}"\n}}\n')
+        self.git(self.work, "add", "--", "font.ttf", "package-lock.json")
+        self.git(self.work, "commit", "--quiet", "-m", "font")
+        check = self.scan_range(code=0)
+        self.assertEqual([], check.json["findings"])
+
+    def test_lone_carriage_returns_in_the_base_keep_key_line_numbers(self):
+        rows = "".join(f"row {index}\rtail\n" for index in range(8))
+        self.commit("notes.txt", rows)
+        self.git(self.work, "push", "--quiet", "origin", "main")
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        body = random_value(64, "cr-body", BASE64)
+        self.commit("notes.txt", rows + f"{PEM_HEADER}\n{body}\n{body}\n-----END RSA PRIVATE KEY-----\n")
+        check = self.scan_range(code=3)
+        self.assertEqual([("notes.txt", 9, "private-key")],
+                         [(f["file"], f["line"], f["kind"]) for f in check.json["findings"]])
+
+    def test_lone_carriage_returns_in_added_lines_keep_line_numbers(self):
+        self.commit("app.py", "x = 1\n")
+        self.git(self.work, "push", "--quiet", "origin", "main")
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        text = f'x = 1\na\r+b\nc\r+d\nKEY = "{AWS_KEY}"\n'
+        self.write("app.py", text)
+        with self.subTest(mode="files"):
+            check = self.scan_files("app.py", code=4)
+            self.assertEqual([("app.py", 4)], [(f["file"], f["line"]) for f in check.json["findings"]])
+        self.commit("app.py", text)
+        with self.subTest(mode="range"):
+            check = self.scan_range(code=3)
+            self.assertEqual([("app.py", 4)], [(f["file"], f["line"]) for f in check.json["findings"]])
+
     def test_paths_with_spaces_quotes_and_plus_lines(self):
         self.git(self.work, "checkout", "--quiet", "-b", "feature")
         for path, text in (("my dir/my file.py", f'KEY = "{AWS_KEY}"\n'),

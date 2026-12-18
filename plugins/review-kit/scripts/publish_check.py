@@ -193,14 +193,18 @@ class ArgumentParser(argparse.ArgumentParser):
         self.exit(EXIT_USAGE, f"{self.prog}: {message}\n")
 
 
-def run(args, cwd, timeout=TIMEOUT, label=None):
+def run(args, cwd, timeout=TIMEOUT, label=None, binary=False):
+    """binary — stdout байтами: текстовый режим Python превратил бы одиночный CR в перевод строки."""
     env = {key: value for key, value in os.environ.items() if key not in GIT_LOCATION_ENV}
     env.update(GIT_TERMINAL_PROMPT="0", GH_PROMPT_DISABLED="1", LC_ALL="C")
+    mode = {} if binary else {"text": True, "errors": "replace"}
     try:
-        return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout,
-                              env=env, errors="replace")
+        result = subprocess.run(args, cwd=cwd, capture_output=True, timeout=timeout, env=env, **mode)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise Failure(f"{label or ' '.join(args[:2])}: {error}") from error
+    if binary:
+        result.stderr = result.stderr.decode("utf-8", "replace")
+    return result
 
 
 def checked(result, label, ok=(0,)):
@@ -209,9 +213,10 @@ def checked(result, label, ok=(0,)):
     return result
 
 
-def git(repo, *args, ok=(0,), timeout=TIMEOUT):
+def git(repo, *args, ok=(0,), timeout=TIMEOUT, binary=False):
     label = f"git {args[0]}"
-    return checked(run(["git", "-c", "core.quotePath=false", *args], repo, timeout, label), label, ok)
+    return checked(run(["git", "-c", "core.quotePath=false", *args], repo, timeout, label, binary),
+                   label, ok)
 
 
 def git_out(repo, *args):
@@ -1056,7 +1061,7 @@ def worktree_lines(repo, path):
 
 def commit_lines(repo, commit, path):
     """Строки файла в коммите (итоговое содержимое для его diff); не прочитан — Failure."""
-    return git(repo, "cat-file", "blob", f"{commit}:{path}").stdout.split("\n")
+    return split_lines(git(repo, "cat-file", "blob", f"{commit}:{path}", binary=True).stdout)
 
 
 def has_head(repo):
@@ -1093,7 +1098,7 @@ def commit_files(repo, items):
 
 
 def scan_tracked_file(repo, path):
-    diff = git(repo, "diff", *DIFF_FLAGS, "HEAD", "--", path).stdout
+    diff = git(repo, "diff", *DIFF_FLAGS, "HEAD", "--", path, binary=True).stdout.decode("utf-8", "replace")
     return diff_findings(diff, None, lambda _: worktree_lines(repo, path))
 
 
@@ -1203,13 +1208,16 @@ def new_file_findings(repo, revs, base_tips, forbid, merge_flags):
 
 
 def commit_diffs(log):
-    """Разбор `git log -p --format=%x00%H`: (коммит, diff); строка коммита начинается с NUL."""
+    """Разбор `git log -p --format=%x00%H`: (коммит, diff); строка коммита — NUL и SHA целиком.
+
+    log — строки вывода git, разделённые только по LF (split_lines).
+    """
     commit, lines = None, []
-    for raw in log.split("\n"):
-        if raw.startswith("\0"):
+    for raw in log:
+        if raw.startswith("\0") and OBJECT_ID.fullmatch(raw[1:]):
             if commit:
                 yield commit, "\n".join(lines)
-            commit, lines = raw[1:].strip(), []
+            commit, lines = raw[1:], []
         else:
             lines.append(raw)
     if commit:
@@ -1225,8 +1233,8 @@ def scan_range(repo, target, forbid):
         limitations.append("git старше 2.36: разрешение конфликтов в merge-коммитах не проверено")
         force_block = True
     findings = new_file_findings(repo, revs, base_tips, forbid, merge_flags)
-    log = git(repo, "log", *LOG_FLAGS, "-p", *DIFF_FLAGS, *merge_flags, "--format=%x00%H", *revs, "--",
-              timeout=LONG_TIMEOUT).stdout
+    log = split_lines(git(repo, "log", *LOG_FLAGS, "-p", *DIFF_FLAGS, *merge_flags, "--format=%x00%H",
+                          *revs, "--", timeout=LONG_TIMEOUT, binary=True).stdout)
     for commit, diff in commit_diffs(log):
         findings += diff_findings(diff, commit, lambda path, commit=commit: commit_lines(repo, commit, path))
     return findings, " ".join(revs), limitations, force_block
