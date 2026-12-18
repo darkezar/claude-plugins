@@ -711,6 +711,159 @@ class ScanTest(PublishCheckCase):
                               "  token: string;"),
                              "src/client.ts")
 
+    def test_private_key_header_before_a_multiline_or_concatenated_body_blocks(self):
+        body = random_value(64, 72, BASE64)
+        ec_header = "-----BEGIN EC " + "PRIVATE KEY-----"
+        for path, lines in (("app/keys.py", (f'KEY = """{PEM_HEADER}', f'key = ("{PEM_HEADER}\\n"')),
+                            ("src/keys.js", (f"const key = `{PEM_HEADER}", f"const k = '{PEM_HEADER}\\n' +",
+                                             f"const k = '{PEM_PLAIN}\\r\\n{body}'")),
+                            ("main/keys.go", (f"const key = `{PEM_HEADER}",)),
+                            ("src/Keys.java", (f'String k = "{PEM_PLAIN}\\n" +',)),
+                            ("app/Keys.php", (f'$key = "{PEM_HEADER}',)),
+                            ("deploy/values.yaml", (f'tls_key: "{PEM_HEADER}\\', f'key: "{ec_header}'))):
+            self.assert_assigned(lines, (), path, kind="private-key")
+        self.assert_assigned(
+            (),
+            (f'        $private_key = "{PEM_PLAIN}\\n" . wordwrap($private_key, 64, "\\n") . "\\n{PEM_END}";',
+             '        return "-----BEGIN PUBLIC KEY-----\\n" . chunk_split($body, 64, "\\n");',
+             f'    private const PEM_START = "{PEM_PLAIN}";',
+             f'        if (str_starts_with($pem, "{PEM_PLAIN}")) {{'),
+            "app/Signer.php", kind="private-key")
+
+    def test_pem_header_continued_by_code_on_the_next_line_is_not_a_key(self):
+        assembly = (f'        return "{PEM_PLAIN}\\n"\n'
+                    '            . wordwrap($private_key, 64, "\\n", true)\n'
+                    f'            . "\\n{PEM_END}\\n";\n')
+        body = random_value(64, 73, BASE64)
+        leak = f'        $key = "{PEM_PLAIN}\\n"\n            . "{body}";\n'
+        self.write("app/Pem.php", assembly)
+        self.write("app/Leak.php", leak)
+        self.assertEqual([], self.scan_files("app/Pem.php", code=0).json["findings"])
+        self.assertEqual([("app/Leak.php", "private-key", True)],
+                         self.scan_files("app/Leak.php", code=4).kinds())
+        self.commit("app/Bot.php", "<?php\n")
+        self.write("app/Bot.php", "<?php\n" + assembly)
+        self.assertEqual([], self.scan_files("app/Bot.php", code=0).json["findings"])
+        self.write("app/Bot.php", "<?php\n" + leak)
+        self.assertEqual([("app/Bot.php", "private-key", True)],
+                         self.scan_files("app/Bot.php", code=4).kinds())
+
+    def test_unquoted_values_are_checked_everywhere_except_source_files(self):
+        value = random_value(24, 52)
+        for path, line in (("my.cnf", f"password={value}"),
+                           (".my.cnf", f"password = {value}"),
+                           ("deploy/app.service", f"Environment=API_TOKEN={value}"),
+                           ("deploy/worker.service", f'Environment="API_TOKEN={value}"'),
+                           ("Makefile", f"TOKEN := {value}"),
+                           ("build/rules.mk", f"API_TOKEN ?= {value}"),
+                           ("inventory/hosts", f"web1 ansible_host=10.0.0.5 ansible_password={value}"),
+                           ("group_vars/all", f"db_password: {value}"),
+                           ("deploy.ps1", f"$env:API_TOKEN={value}"),
+                           ("deploy.bat", f"set API_TOKEN={value}"),
+                           ("README.md", f"API_TOKEN={value}"),
+                           ("Jenkinsfile", f"    API_TOKEN = {value}"),
+                           ("Procfile", f"web: API_TOKEN={value} node server.js"),
+                           ("Containerfile", f"ENV API_TOKEN={value}"),
+                           ("Dockerfile.prod", f"ARG API_TOKEN={value}"),
+                           ("docker/app.dockerfile", f"ENV API_TOKEN={value}"),
+                           ("templates/app.env.j2", f"API_TOKEN={value}"),
+                           (".bashrc", f"export GITHUB_TOKEN={value}")):
+            self.assert_assigned((line,), (), path)
+        placeholders = ("API_TOKEN=your-token-here", "API_TOKEN=<token>", "API_TOKEN=${API_TOKEN}",
+                        "password = changeme", "API_TOKEN=xxxxxxxxxxxxxxxxxxxxxxxx")
+        self.assert_assigned((), placeholders, "docs/INSTALL.md")
+        for path in ("app/Kernel.php", "src/useToken.tsx", "tools/dockerfile_helper.py", "lib/client.rb",
+                     "views/login.twig"):
+            self.assert_assigned((), (f"$password = {value};", f"api_token = {value}"), path)
+
+    def test_password_words_are_secrets_and_only_dotted_lowercase_names_are_identifiers(self):
+        module, rng = load_script(), random.Random(20261218)
+        consonants, vowels = "bcdfghjkmnpqrstvwxz", "aeiouy"
+
+        def safari_password():
+            groups = [[rng.choice(consonants), rng.choice(vowels), rng.choice(consonants),
+                       rng.choice(consonants), rng.choice(vowels), rng.choice(consonants)] for _ in range(3)]
+            (upper_group, upper_at), (digit_group, digit_at) = rng.sample(
+                [(group, at) for group in range(3) for at in (0, 5)], 2)
+            groups[upper_group][upper_at] = groups[upper_group][upper_at].upper()
+            groups[digit_group][digit_at] = str(rng.randrange(10))
+            return "-".join("".join(group) for group in groups)
+
+        passwords = ["bagpup-" + "Cuqhe6-zakhub", *(safari_password() for _ in range(200)),
+                     "Pebble-Shrimp-" + "Anchor9", "River-Orange-" + "Rocket0-Garden",
+                     "silver.rocket." + "garden5.window", "Secret-Prod-" + "2024", "Company_Admin_" + "2025",
+                     "TigerBatteryGarden" + "Silver8"]
+        for key in ("password", "DB_PASSWORD"):
+            self.assertEqual([], [value for value in passwords if not module.looks_like_secret(value, key)])
+        self.assertEqual([], [value for value in passwords
+                              if module.is_identifier(value) and module.is_password_identifier(value)])
+        self.assertFalse(module.looks_like_secret("Pebble-Shrimp-" + "Anchor9", "CACHE_KEY"))
+        self.assert_assigned(
+            (f"    'password' => '{passwords[0]}',", f'DB_PASSWORD = "{passwords[1]}"'),
+            ("    'password' => 'auth.password.label',",
+             "    const PASSWORD_CACHE_KEY = 'user:password:reset';",
+             "    'password' => 'Can:Manage:LoginOrPassword:AccessToSites',",
+             '    const CACHE_KEY = "Pebble-Shrimp-Anchor9";'),
+            "app/Auth.php")
+        self.assert_assigned((f"DB_PASSWORD={passwords[2]}",),
+                             ("      - KAFKA_PASSWORD=$KAFKA_SASL_PASSWORD",
+                              '  "password": "StrongPassword123"'),
+                             "docker-compose.yml")
+
+    def test_xpath_is_recognised_by_form_and_base64_with_double_slash_is_a_secret(self):
+        module, rng = load_script(), random.Random(20261219)
+        tokens = []
+        for _ in range(2000):
+            token = base64.b64encode(rng.randbytes(40)).decode().rstrip("=")[:rng.randint(32, 44)]
+            at = rng.randint(1, len(token) - 1)
+            tokens.append(token[:at] + "//" + token[at:])
+        self.assertEqual([], [token for token in tokens if not module.looks_like_secret(token, "token")])
+        xpaths = ("(//input[@type='password'])[1]", '(//input[@name="password"])[2]', "(//div/button)[4]",
+                  "(//div/div[2]/div/button)[1]", '(//input[starts-with(@id,"request_custom_fields_")])[2]',
+                  "(//table[1]/tbody/tr/td[1]/input)[3]", "(//textarea)[1]", "//nav/li[",
+                  '//tr[.//span[normalize-space(text())="Active"]]', '//li[contains(text(),"',
+                  "//table//tr[.//td[{$lowerCaseText}={$literal}]]//td[2]", "//form//input",
+                  ".//following-sibling::div/span", "//*[@data-testid]")
+        for value in xpaths:
+            with self.subTest(value=value):
+                self.assertTrue(module.is_xpath(value))
+                self.assertFalse(module.looks_like_secret(value, "passwordLocator"))
+
+    def test_optional_union_generic_and_go_typed_fields_are_parsed(self):
+        value = random_value(24, 62)
+        self.assert_assigned((f'  token?: string = "{value}";', f'  token: string | null = "{value}";',
+                              f"  apiToken?: Array<string> = '{value}';"),
+                             ("  token?: string;",), "src/client.ts")
+        self.assert_assigned((f'    password: Optional[str] = "{value}"', f'SECRET: Final[str] = "{value}"'),
+                             ("    password: Optional[str] = None",), "app/settings.py")
+        self.assert_assigned((f'var Password string = "{value}"', f'\tapiToken string = "{value}"'),
+                             ('\tPassword string `json:"password"`', 'if password == "x" {'),
+                             "main/config.go")
+
+    def test_new_unambiguous_key_prefixes_take_hex_values(self):
+        lines = tuple(f"{key}={random_hex(32, seed)}" for seed, key in enumerate(
+            ("WEBHOOK_KEY", "CRYPT_KEY", "AUTH_KEY", "COOKIE_KEY", "APP_KEY", "appkey", "authkey"), 81))
+        self.assert_assigned(lines, (f"cache_key = {random_hex(32, 90)}",))
+        self.assert_assigned((), ("        'auth_key' => $this->auth_key,",
+                                  "        $user->auth_key = Yii::$app->security->generateRandomString();"),
+                             "common/models/User.php")
+
+    def test_free_text_masks_passwords_and_tokens_but_not_user_names(self):
+        module = load_script()
+        token, password = random_value(32, 91), random_value(12, 92)
+        module.remember_url("https://dev@bitbucket.org/team/repo.git")
+        module.remember_url("dev:@git.example.org:team/repo.git")
+        module.remember_url(f"https://{token}@github.com/owner/repo.git")
+        module.remember_url(f"ssh://git:{password}@example.org/owner/repo.git")
+        module.remember_url("https://ci:short@example.org/owner/repo.git")
+        self.assertNotIn("", module.KNOWN_SECRETS)
+        result = module.redact({"reason": f"error: develop rejected; token {token}; password {password}",
+                                "limitations": ["branch develop is protected", "auth failed for short"]})
+        self.assertEqual({"reason": "error: develop rejected; token ***; password ***",
+                          "limitations": ["branch develop is protected", "auth failed for short"]}, result)
+        self.assertEqual("fatal: https://***@example.org/owner/repo.git",
+                         module.redact("fatal: https://ci:short@example.org/owner/repo.git", True))
+
     def test_symlinks_are_checked_as_links_not_as_their_targets(self):
         outside = self.root / "outside.txt"
         outside.write_text(f'KEY = "{AWS_KEY}"\n')
@@ -744,7 +897,9 @@ class ScanTest(PublishCheckCase):
         module, size = load_script(), 100_000
         for name, line in (("a", "a" * size), ("token", "token" * (size // 5)),
                            ("token=", "token=" * (size // 6)), ("quote", 'token="' + "a'" * (size // 2)),
-                           ("jwt", "eyJ" * (size // 3))):
+                           ("jwt", "eyJ" * (size // 3)), ("pem", PEM_PLAIN + "\\n\\" * (size // 3)),
+                           ("xpath", 'token="//' + "[" * size + '"'), ("type", "token: A | " * (size // 11)),
+                           ("go", "token string " * (size // 13))):
             with self.subTest(line=name):
                 started = time.monotonic()
                 module.content_kinds(line, "app.conf")
