@@ -38,6 +38,11 @@ class ModelChoiceTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             codex_executor.resolve_model('nova', MODELS)
 
+    def test_python_without_tomllib_skips_default_model_check(self):
+        # tomllib есть только с Python 3.11: на старом проверка свежести молча пропускается.
+        with mock.patch.dict(sys.modules, {'tomllib': None}):
+            self.assertEqual('', codex_executor.configured_model())
+
     def test_stale_default_names_fresh_model_of_same_family(self):
         self.assertEqual('gpt-6.2-sol', codex_executor.stale_default('gpt-6.1-sol', MODELS))
         self.assertIsNone(codex_executor.stale_default('gpt-6.2-sol', MODELS))

@@ -17,7 +17,6 @@ import selectors
 import subprocess
 import sys
 import time
-import tomllib
 
 from review_storage import private_directory
 
@@ -169,8 +168,9 @@ def build_command(role, model, effort, cwd, last_message):
 
 def configured_model():
     try:
+        import tomllib  # Python 3.11+; на старом Python предупреждение о модели просто не выводится
         return tomllib.loads(CODEX_CONFIG.read_text()).get('model', '')
-    except (OSError, tomllib.TOMLDecodeError):
+    except (ImportError, OSError, ValueError):
         return ''
 
 
