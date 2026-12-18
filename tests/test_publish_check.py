@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import string
 import subprocess
@@ -28,6 +29,18 @@ def random_value(length, seed, alphabet=string.ascii_letters + string.digits):
     """Случайная строка без литерала в репозитории; префикс гарантирует три класса символов."""
     rng = random.Random(seed)
     return "Qm7" + "".join(rng.choice(alphabet) for _ in range(length - 3))
+
+
+def random_hex(length, seed):
+    rng = random.Random(seed)
+    return "".join(rng.choice(string.digits + "abcdef") for _ in range(length))
+
+
+def real_git_version():
+    """Версия git так же, как в publish_check.py: первые два числа `git version`."""
+    output = subprocess.run([REAL_GIT, "version"], capture_output=True, text=True).stdout
+    match = re.search(r"(\d+)\.(\d+)", output)
+    return (int(match[1]), int(match[2])) if match else (0, 0)
 
 
 def load_script():
@@ -141,6 +154,21 @@ class PublishCheckCase(unittest.TestCase):
         path.write_text(json.dumps(target or self.target()))
         return self.check("scan", "--repo", str(self.work), "--target-json", str(path), code=code)
 
+    def branch_target(self, branch):
+        return {"remote": "origin", "dest_branch": branch,
+                "base_fetch": {"source": "origin", "branch": "main"}}
+
+    def assert_assigned(self, catches, ignores):
+        """Строка 2 файла app.py: catches — одна блокирующая assigned-secret, ignores — без находок."""
+        self.commit("app.py", "x = 1\n")
+        for line, expected in [(line, [("app.py", "assigned-secret", True)]) for line in catches] + \
+                              [(line, []) for line in ignores]:
+            with self.subTest(line=line):
+                self.write("app.py", f"x = 1\n{line}\n")
+                check = self.scan_files("app.py")
+                self.assertEqual(expected, check.kinds())
+                self.assertTrue(all(f["line"] == 2 for f in check.json["findings"]))
+
 
 class TargetWithPullRequestTest(PublishCheckCase):
     def test_fork_checkout_pushes_its_main_to_the_fork_url_from_branch_config(self):
@@ -197,6 +225,27 @@ class TargetWithPullRequestTest(PublishCheckCase):
                      if call[0] == "ssh"]
         self.assertTrue(ssh_calls)
         self.assertTrue(all(call[1] == "-G" for call in ssh_calls))
+
+    def test_ssh_alias_uses_the_config_from_core_ssh_command(self):
+        config = self.root / "ssh config"
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.git(self.work, "remote", "add", "fork", "git@gh-me:me/repo.git")
+        self.git(self.work, "config", "core.sshCommand", f"ssh -o BatchMode=yes -F '{config}'")
+        self.gh_spec({"pr": self.pull_request("me", fork=True), "viewer": "me",
+                      "ssh_configs": {str(config): {"gh-me": "github.com"}}})
+        result = self.target("--pr", PR_URL, code=0)
+        self.assertEqual("fork", result.get("remote"))
+        ssh_calls = [call for call in map(json.loads, self.log_file.read_text().splitlines())
+                     if call[0] == "ssh"]
+        self.assertIn(["ssh", "-G", "-F", str(config), "gh-me"], ssh_calls)
+
+    def test_empty_head_ref_name_is_not_pushed(self):
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.gh_spec({"pr": self.pull_request(head_ref="")})
+        result = self.target("--pr", PR_URL, code=3)
+        self.assertFalse(result["push"])
+        self.assertTrue(result["commit"])
+        self.assertIsNone(result["refspec"])
 
     def test_deleted_fork_gives_no_target(self):
         pr = {**self.pull_request("me", fork=True), "headRepository": None}
@@ -331,6 +380,33 @@ class TargetWithoutPullRequestTest(PublishCheckCase):
         self.assertIn("учётные данные из адреса не используются, push через credential helper",
                       check.json["limitations"])
 
+    def test_ssh_url_keeps_the_user_and_drops_only_the_password(self):
+        password = "s3cr3t" + "Pass"
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.git(self.work, "config", "branch.feature.merge", "refs/heads/feature")
+        for url, expected in ((f"ssh://dev:{password}@github.com/owner/repo.git",
+                               "ssh://dev@github.com/owner/repo.git"),
+                              (f"dev:{password}@github.com:owner/repo.git",
+                               "dev@github.com:owner/repo.git")):
+            with self.subTest(url=expected):
+                self.git(self.work, "config", "branch.feature.remote", url)
+                check = self.check("target", "--repo", str(self.work), code=0)
+                self.assertNotIn(password, check.proc.stdout + check.proc.stderr)
+                self.assertEqual(expected, check.json["url"])
+                self.assertEqual(expected, check.json["base_fetch"]["source"])
+
+    def test_password_with_an_unescaped_at_sign_does_not_leak(self):
+        head, tail = "s3c" + "r3t", "T0k" + "enTail"
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.git(self.work, "config", "branch.feature.remote",
+                 f"https://dev:{head}@{tail}@github.com/owner/repo.git")
+        self.git(self.work, "config", "branch.feature.merge", "refs/heads/feature")
+        check = self.check("target", "--repo", str(self.work), code=0)
+        output = check.proc.stdout + check.proc.stderr
+        self.assertNotIn(head, output)
+        self.assertNotIn(tail, output)
+        self.assertEqual("https://github.com/owner/repo.git", check.json["url"])
+
     def test_unparsable_upstream_url_still_answers_with_json(self):
         self.git(self.work, "checkout", "--quiet", "-b", "feature")
         self.git(self.work, "config", "branch.feature.remote", "https://[::1/x")
@@ -455,14 +531,72 @@ class ScanTest(PublishCheckCase):
             'SECRET_KEY = os.environ["SECRET_KEY"]',
             'api_key = settings.get("api_key", default)',
         )
-        self.commit("app.py", "x = 1\n")
-        for line, expected in [(line, [("app.py", "assigned-secret", True)]) for line in catches] + \
-                              [(line, []) for line in ignores]:
-            with self.subTest(line=line):
-                self.write("app.py", f"x = 1\n{line}\n")
-                check = self.scan_files("app.py")
-                self.assertEqual(expected, check.kinds())
-                self.assertTrue(all(f["line"] == 2 for f in check.json["findings"]))
+        self.assert_assigned(catches, ignores)
+
+    def test_hash_inside_an_unquoted_value_is_not_a_comment(self):
+        value = random_value(10, 21) + "#" + random_value(10, 22)
+        catches = (
+            f"DB_PASSWORD={value}",
+            f"  password: {value}",
+            f"      - DB_PASSWORD={value}",
+        )
+        ignores = (f"DB_PASSWORD= #{value}", f"password: #{value}")
+        self.assert_assigned(catches, ignores)
+
+    def test_hex_values_block_only_under_unambiguous_secret_keys(self):
+        catches = (
+            f"WEBHOOK_SECRET={random_hex(64, 31)}",
+            f"SECRET_KEY_BASE={random_hex(128, 32)}",
+            f"api_key: {random_hex(32, 33)}",
+        )
+        ignores = (
+            f'cache_key = "{random_hex(32, 34)}"',
+            f"primary_key: {random_hex(40, 35)}",
+            f"etag_key = {random_hex(32, 36)}",
+        )
+        self.assert_assigned(catches, ignores)
+
+    def test_bracketed_keys_glued_names_and_connection_strings(self):
+        value = random_value(24, 41)
+        catches = (
+            f"app.config['SECRET_KEY'] = '{value}'",
+            f"$db['default']['password'] = '{value}';",
+            f'os.environ["API_TOKEN"] = "{value}"',
+            f'token := "{value}"',
+            f"PGPASSWORD={value}",
+            f"dbpassword: {value}",
+            f'apitoken = "{value}"',
+            f"accesstoken={value}",
+            f"secretkey={value}",
+            f"privatekey: {value}",
+            f"accesskey = {value}",
+            f'"Default": "Host=db;Username=app;Password={value};"',
+            f'connectionString="Server=db;Password={value};"',
+            f"DB_PASSWORD={value},next=1",
+        )
+        ignores = (
+            f'tokenizer = "{value}"',
+            f'passport = "{value}"',
+            f'keyboard = "{value}"',
+            f'secretary = "{value}"',
+            'TOKEN_PART = re.compile(r"[A-Za-z0-9_-]+")',
+            'SECRET_KEY = os.environ["SECRET_KEY"]',
+            'api_key = settings.get("api_key", default)',
+            'if config["token"] == expected_token:',
+        )
+        self.assert_assigned(catches, ignores)
+
+    def test_symlinks_are_checked_as_links_not_as_their_targets(self):
+        outside = self.root / "outside.txt"
+        outside.write_text(f'KEY = "{AWS_KEY}"\n')
+        self.write("settings/values.txt", "DEBUG=1\n")
+        (self.work / "docs").mkdir()
+        (self.work / "docs/outside-link").symlink_to(outside)
+        (self.work / ".env").symlink_to("settings/values.txt")
+        # Ссылка наружу — путь коммита, её цель не читается: отказа «вне репозитория» нет.
+        self.assertEqual([], self.scan_files("docs/outside-link", code=0).json["findings"])
+        self.assertEqual([(".env", "env-file", True)], self.scan_files(".env", code=4).kinds())
+        self.scan_files("docs/../../outside.txt", code=1)
 
     def test_own_source_and_tests_do_not_block_a_commit(self):
         sources = ((SCRIPT, "scripts/publish_check.py"), (Path(__file__), "tests/test_publish_check.py"))
@@ -541,6 +675,7 @@ class ScanRangeTest(PublishCheckCase):
         check = self.scan_range(code=0)
         self.assertEqual([], check.json["findings"])
 
+    @unittest.skipUnless(real_git_version() >= (2, 36), "remerge-diff появился в git 2.36")
     def test_key_added_while_resolving_a_merge_blocks_push(self):
         self.git(self.work, "checkout", "--quiet", "-b", "feature")
         self.commit("feature.txt", "work\n")
@@ -622,6 +757,70 @@ class ScanRangeTest(PublishCheckCase):
         self.commit("other.local.json", "{}\n")
         check = self.scan_range(code=3)
         self.assertEqual([("other.local.json", "local-settings", True)], check.kinds())
+
+    def test_new_files_are_attributed_to_the_commit_that_added_them(self):
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        env_commit = self.commit(".env", "DEBUG=1\n")
+        spaced = self.commit("my notes/new file.local.json", "{}\n")
+        self.commit("later.txt", "clean\n")
+        check = self.scan_range(code=3)
+        self.assertEqual({(".env", "env-file", env_commit),
+                          ("my notes/new file.local.json", "local-settings", spaced)},
+                         {(f["file"], f["kind"], f["commit"]) for f in check.json["findings"]})
+
+    def signed_commit(self, path, text):
+        """Коммит с заголовком gpgsig (подпись поддельная: проверяет её поддельный gpg)."""
+        self.write(path, text)
+        self.git(self.work, "add", "--", path)
+        tree, parent = self.git(self.work, "write-tree"), self.head()
+        body = (f"tree {tree}\nparent {parent}\n"
+                "author Dev <dev@example.com> 1700000000 +0000\n"
+                "committer Dev <dev@example.com> 1700000000 +0000\n"
+                "gpgsig -----BEGIN PGP SIGNATURE-----\n \n c2ln\n -----END PGP SIGNATURE-----\n\nsigned\n")
+        result = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin"], cwd=self.work,
+                                env=self.env, input=body, capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.git(self.work, "update-ref", "HEAD", result.stdout.strip())
+        return result.stdout.strip()
+
+    def test_signatures_in_log_do_not_break_the_new_file_list(self):
+        gpg = self.root / "fake-gpg"
+        gpg.write_text('#!/bin/sh\necho "gpg: Good signature from Dev" >&2\n'
+                       'echo "[GNUPG:] GOODSIG 0000 Dev"\nexit 0\n')
+        gpg.chmod(0o755)
+        (self.root / "gitconfig").write_text(f"[log]\n\tshowSignature = true\n[gpg]\n\tprogram = {gpg}\n")
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        signed = self.signed_commit(".env", "DEBUG=1\n")
+        self.commit("later.txt", "clean\n")
+        self.assertIn("gpg: Good signature", self.git(self.work, "log", "-1", f"{signed}"))
+        check = self.scan_range(code=3)
+        self.assertEqual([(".env", "env-file", signed)],
+                         [(f["file"], f["kind"], f["commit"]) for f in check.json["findings"]])
+
+    def test_root_commit_of_an_orphan_branch_is_scanned_with_show_root_off(self):
+        (self.root / "gitconfig").write_text("[log]\n\tshowRoot = false\n")
+        self.git(self.work, "checkout", "--quiet", "--orphan", "solo")
+        self.write(".env", "DEBUG=1\n")
+        self.write("config.py", f'KEY = "{AWS_KEY}"\n')
+        self.git(self.work, "add", ".env", "config.py")
+        self.git(self.work, "commit", "--quiet", "-m", "root")
+        root = self.head()
+        check = self.scan_range(code=3, target=self.branch_target("solo"))
+        self.assertEqual({(".env", "env-file", root), ("config.py", "aws-access-key", root)},
+                         {(f["file"], f["kind"], f["commit"]) for f in check.json["findings"]})
+
+    def test_destination_branch_is_read_from_the_push_url(self):
+        push_repo = self.root / "push.git"
+        self.git(self.root, "clone", "--quiet", "--bare", str(self.bare), str(push_repo))
+        self.git(self.work, "remote", "set-url", "--push", "origin", str(push_repo))
+        self.git(self.work, "checkout", "--quiet", "-b", "feature")
+        self.commit("config.py", f'KEY = "{AWS_KEY}"\n')
+        self.git(self.work, "push", "--quiet", "origin", "feature")
+        published = self.head()
+        self.commit("notes.txt", "clean\n")
+        check = self.scan_range(code=0, target=self.branch_target("feature"))
+        self.assertIn(f"^{published}", check.json["range"].split())
+        self.assertEqual([], check.json["findings"])
 
     def test_unreachable_destination_fails_closed(self):
         target = {"remote": str(self.root / "missing.git"), "dest_branch": "x"}

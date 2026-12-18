@@ -134,7 +134,10 @@
 (коммиты ветки без опубликованных и без базы; merge — по разрешению конфликтов, на git старше
 2.36 — ограничение и `block_push`); запреты правил проекта — `--forbid <glob>`. `block_commit` —
 коммита нет, `block_push` — push нет; находки с `blocking: false` (тестовые пути) — в отчёт.
-Настроен gitleaks или trufflehog — запусти на тот же диапазон; нет — ограничение, не ставь.
+Настроен gitleaks или trufflehog — запусти на тот же диапазон; нет — не ставь, а в отчёте
+прямо: «не проверены: XML (`<password>`, `<add key value>`, Android `<string name=…>`),
+многострочный YAML, `Authorization: Bearer`, значения по умолчанию в `getenv`/`os.environ.get`,
+короткие словарные пароли».
 
 ### Push
 

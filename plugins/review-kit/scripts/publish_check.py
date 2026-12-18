@@ -20,6 +20,7 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shlex
 import subprocess
 from urllib.parse import quote, urlsplit
 
@@ -47,7 +48,9 @@ SSH_SCHEMES = ("ssh", "git+ssh", "ssh+git")
 HOST_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 BRANCH_NAME = re.compile(r"^[A-Za-z0-9._/-]+$")
 OBJECT_ID = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
-USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*)://([^/@\s'\"]+)@")
+# userinfo — до последнего @ перед первым /: пароль с неэкранированным @ целиком внутри.
+USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*)://([^/\s'\"]+)@")
+SCP_USERINFO = re.compile(r"^([^@/:]+):[^/]*@(?=[^@/:]+:)")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
 
@@ -80,22 +83,32 @@ CONTENT_PATTERNS = (
 # Части JWT `eyJ…{10,}.eyJ…{10,}.…{10,}` ищутся по участкам, а не регуляркой: та квадратична на eyJeyJ….
 TOKEN_PART = re.compile(r"[A-Za-z0-9_-]+")
 
-# «Ключ = значение»: ключ — целое слово password/token/… или последнее слово key; находка
-# блокирует, только если значение похоже на секрет. Разбор линейный: без вложенных повторов.
-SECRET_KEY_WORDS = {"password", "passwd", "pass", "pwd", "secret", "token", "apikey"}
+# «Ключ = значение»: ключ — слово password/token/… (или склейка, оканчивающаяся на него) либо
+# последнее слово key; находка блокирует, только если значение похоже на секрет.
+# Разбор линейный: без вложенных повторов.
+SECRET_KEY_WORDS = {"pass", "pwd"}
+SECRET_WORD_ENDINGS = ("password", "passwd", "secret", "token")
+GLUED_SECRET_KEYS = {"secretkey", "apikey", "privatekey", "accesskey"}
+SECRET_KEY_PAIRS = {("secret", "key"), ("private", "key"), ("api", "key"), ("access", "key")}
 IDENTIFIER = re.compile(r"[A-Za-z0-9_.-]+")
 KEY_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
-SEPARATOR = re.compile(r"[\"']?[ \t]*(?:=>|[:=])[ \t]*")
+# Перед разделителем — закрывающие кавычка и скобка доступа по ключу: config['SECRET_KEY'] = ….
+SEPARATOR = re.compile(r"[\"']?\]?[ \t]*(?:=>|:=|[:=])[ \t]*")
 DEFINE = re.compile(r"define\(\s*([\"'])([A-Za-z0-9_.-]+)\1\s*,\s*([\"'])([^\"'\n]*)\3")
-UNQUOTED_VALUE = re.compile(r"[^\s#]+")
+# Без кавычек значение кончается на пробеле и разделителях строки подключения; # — комментарий
+# только в начале значения (после пробела значение и так кончилось).
+UNQUOTED_VALUE = re.compile(r"(?!#)[^\s;,\"']+")
 # Значение без кавычек с такими символами — выражение кода, а не секрет из YAML/INI/.env.
-CODE_CHARS = re.compile(r"[()\[\]{}\"',;]")
+CODE_CHARS = re.compile(r"[()\[\]{}]")
+HEX_VALUE = re.compile(r"[0-9a-fA-F]{32,}")
 PLACEHOLDER = re.compile(r"\$\{|\{\{|%\(|%[A-Za-z0-9_]+%|<[^<>]*>|changeme|example|x{3,}|\*{3,}",
                          re.IGNORECASE)
 DOTTED_WORDS = re.compile(r"[A-Za-z]+(?:[._-][A-Za-z]+)+")
 LITERALS = {"null", "none", "true", "false"}
 CHAR_CLASSES = (str.islower, str.isupper, str.isdigit, lambda char: not char.isalnum())
 
+# Подписи не печатаются в разбираемый вывод; корневой коммит показывается и при log.showRoot=false.
+LOG_FLAGS = ("--no-show-signature", "--root")
 DIFF_FLAGS = ("--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--text",
               "--src-prefix=a/", "--dst-prefix=b/", "-U0")
 
@@ -161,8 +174,18 @@ def hide_userinfo(match):
     return f"{match[1]}://***@" if secret_userinfo(match) else match[0]
 
 
+def without_password(match):
+    """http(s) — без userinfo; ssh и прочие — только имя пользователя, пароль снят."""
+    if match[1].lower() in ("http", "https"):
+        return f"{match[1]}://"
+    user = match[2].split(":", 1)[0]
+    return f"{match[1]}://{user}@" if ":" in match[2] else match[0]
+
+
 def without_userinfo(url):
-    return USERINFO.sub(lambda match: f"{match[1]}://" if secret_userinfo(match) else match[0], url)
+    if "://" not in url:
+        return SCP_USERINFO.sub(r"\1@", url)
+    return USERINFO.sub(without_password, url)
 
 
 def redact(value):
@@ -208,13 +231,28 @@ def is_ssh_url(url):
     return bool(SCP_URL.match(url))
 
 
+def ssh_config_args(repo):
+    """`-F <конфиг>` из GIT_SSH_COMMAND или core.sshCommand — тот же конфиг, что у git; иначе ()."""
+    command = os.environ.get("GIT_SSH_COMMAND") or git_config(repo, "core.sshCommand") or ""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return ()
+    for index, word in enumerate(words[1:], 1):
+        if word == "-F" and index + 1 < len(words):
+            return "-F", words[index + 1]
+        if word.startswith("-F") and len(word) > 2:
+            return "-F", word[2:]
+    return ()
+
+
 @lru_cache(maxsize=None)
 def ssh_hostname(repo, host):
     """Настоящий хост SSH-алиаса из `ssh -G` (только конфигурация, без соединения); иначе None."""
     if not HOST_NAME.match(host):
         return None
     try:
-        result = run(["ssh", "-G", host], repo, timeout=SSH_TIMEOUT)
+        result = run(["ssh", "-G", *ssh_config_args(repo), host], repo, timeout=SSH_TIMEOUT)
     except Failure:
         return None
     match = re.search(r"^hostname (\S+)$", result.stdout, re.MULTILINE)
@@ -393,6 +431,8 @@ def target_for_pr(repo, args, local):
     if not head_repo or not head_owner or not dest_branch:
         if not head_repo or not head_owner:
             decision.no_push("головной репозиторий PR недоступен (форк удалён?)")
+        elif not pr.get("headRefName"):
+            decision.no_push("у PR нет ветки назначения (headRefName)")
         out["base_branches"] = sorted(names)
         return decision, out
     head = (base[0], f"{head_owner}/{head_repo}".lower())
@@ -543,26 +583,41 @@ def entropy(value):
     return -sum(n / len(value) * math.log2(n / len(value)) for n in Counter(value).values())
 
 
+def key_words(name):
+    return [word.lower() for word in KEY_WORD.findall(name)]
+
+
+def is_strong_secret_key(name):
+    """Ключ однозначно секретный: password/secret/token (и склейки на них), secret_key, api_key…"""
+    words = key_words(name)
+    return (any(word.endswith(SECRET_WORD_ENDINGS) or word in GLUED_SECRET_KEYS for word in words)
+            or any(pair in SECRET_KEY_PAIRS for pair in zip(words, words[1:])))
+
+
 def is_secret_key(name):
-    words = [word.lower() for word in KEY_WORD.findall(name)]
-    return bool(words) and (words[-1] == "key" or any(word in SECRET_KEY_WORDS for word in words))
+    words = key_words(name)
+    return bool(words) and (words[-1] == "key" or any(word in SECRET_KEY_WORDS for word in words)
+                            or is_strong_secret_key(name))
 
 
-def looks_like_secret(value):
+def looks_like_secret(value, key=""):
     if (not value or any(char.isspace() for char in value) or "://" in value or "|" in value
             or value.startswith(("/", "./", "../")) or value.lower() in LITERALS
             or DOTTED_WORDS.fullmatch(value) or PLACEHOLDER.search(value)):
         return False
     bits = entropy(value)
     classes = sum(any(test(char) for char in value) for test in CHAR_CLASSES)
-    return (len(value) >= 16 and bits >= 3.5 and classes >= 3) or (len(value) >= 32 and bits >= 4.0)
+    # hex-секрет (ключ подписи, webhook): два класса и энтропия до 4 — только у однозначного ключа.
+    hex_secret = HEX_VALUE.fullmatch(value) and bits >= 3.0 and is_strong_secret_key(key)
+    return bool(hex_secret or (len(value) >= 16 and bits >= 3.5 and classes >= 3)
+                or (len(value) >= 32 and bits >= 4.0))
 
 
 def assigned_values(line):
-    """(значение, в кавычках ли) у секретных ключей: `key = v`, `key: v`, `'key' => 'v'`, define()."""
+    """(ключ, значение, в кавычках ли) у секретных ключей: `key = v`, `key: v`, `'key' => 'v'`, define()."""
     for match in DEFINE.finditer(line):
         if is_secret_key(match[2]):
-            yield match[4], True
+            yield match[2], match[4], True
     last_quote, consumed = {quote_char: line.rfind(quote_char) for quote_char in "\"'"}, 0
     for run_match in IDENTIFIER.finditer(line):
         if run_match.start() < consumed:
@@ -574,12 +629,12 @@ def assigned_values(line):
         quote_char = line[start] if start < len(line) else ""
         if quote_char in ("\"", "'") and start < last_quote[quote_char]:
             end = line.find(quote_char, start + 1)
-            yield line[start + 1:end], True
+            yield run_match[0], line[start + 1:end], True
             consumed = end + 1
         else:
             value_match = UNQUOTED_VALUE.match(line, start)
             value, consumed = (value_match[0], value_match.end()) if value_match else ("", start)
-            yield value, False
+            yield run_match[0], value, False
 
 
 def has_jwt(line):
@@ -598,8 +653,8 @@ def content_kinds(line):
     kinds = [kind for kind, pattern in CONTENT_PATTERNS if pattern.search(line)]
     if has_jwt(line):
         kinds.append("jwt")
-    if any(looks_like_secret(value) and (quoted or not CODE_CHARS.search(value))
-           for value, quoted in assigned_values(line)):
+    if any(looks_like_secret(value, key) and (quoted or not CODE_CHARS.search(value))
+           for key, value, quoted in assigned_values(line)):
         kinds.append("assigned-secret")
     return kinds
 
@@ -675,11 +730,13 @@ def commit_files(repo, items):
     """Пути --files от корня: каталог — его отслеживаемые и новые файлы; пути нет нигде — Failure."""
     root, head, result = Path(repo).resolve(), has_head(repo), []
     for item in items:
-        path = (root / item).resolve()
+        given = root / item
+        # Сам симлинк — путь коммита: разыменовывается только каталог, содержимое ссылки не читается.
+        path = given.resolve() if given.name in ("", ".", "..") else given.parent.resolve() / given.name
         if not path.is_relative_to(root):
             raise Failure(f"файл вне репозитория: {item}")
         relative = path.relative_to(root).as_posix()
-        if path.is_dir():
+        if path.is_dir() and not path.is_symlink():
             listed = git(repo, "ls-files", "-z", "--", relative).stdout
             listed += git(repo, "ls-files", "-z", "-o", "--exclude-standard", "--", relative).stdout
             result += filter(None, listed.split("\0"))
@@ -715,6 +772,12 @@ def scan_files(repo, files, forbid):
     return findings
 
 
+def push_source(repo, source):
+    """Адрес, куда уходит push: у remote — первый push-адрес (треугольная схема), иначе сам адрес."""
+    urls = remote_urls(repo, source, True) if source in remotes(repo) else []
+    return urls[0] if urls else source
+
+
 def fetch_tip(repo, source, branch):
     """SHA ветки на сервере; ветки нет — None; ошибка сети/доступа — Failure."""
     probe = run(["git", "ls-remote", "--exit-code", "--", source, f"refs/heads/{branch}"], repo)
@@ -732,7 +795,7 @@ def range_start(repo, target):
     if not source or not dest_branch:
         raise Failure("в target нет цели push или ветки назначения")
     limitations, base_tip = [], None
-    start = fetch_tip(repo, source, dest_branch)
+    start = fetch_tip(repo, push_source(repo, source), dest_branch)
     if base.get("source") and base.get("branch"):
         try:
             base_tip = fetch_tip(repo, base["source"], base["branch"])
@@ -744,21 +807,26 @@ def range_start(repo, target):
 
 
 def added_paths(log):
-    """Разбор `git log -z --name-only --format=%H`: (коммит, путь), от новых к старым."""
-    commit, first = None, False
+    """Разбор `git log -z --name-only --format=%x00%H`: (коммит, путь), от новых к старым.
+
+    Перед SHA коммита — пустой участок, первый путь коммита начинается с перевода строки.
+    """
+    commit, expect_commit, first = None, True, False
     for token in log.split("\0"):
         if not token:
-            commit = None
-        elif commit is None:
-            commit, first = token.strip(), True
+            expect_commit = True
+        elif expect_commit:
+            commit, expect_commit, first = token.strip(), False, True
+            if not OBJECT_ID.match(commit):
+                raise Failure("git log --name-only: не разобран список новых файлов")
         else:
             yield commit, token.removeprefix("\n") if first else token
             first = False
 
 
 def new_file_findings(repo, revs, base_tip, forbid, merge_flags):
-    log = git(repo, "log", "-z", "--no-renames", *merge_flags, "--diff-filter=A", "--name-only",
-              "--format=%H", *revs, "--").stdout
+    log = git(repo, "log", *LOG_FLAGS, "-z", "--no-renames", *merge_flags, "--diff-filter=A",
+              "--name-only", "--format=%x00%H", *revs, "--", timeout=LONG_TIMEOUT).stdout
     oldest = {}
     for commit, path in added_paths(log):
         oldest[path] = commit
@@ -788,11 +856,12 @@ def scan_range(repo, target, forbid):
     exclude, base_tip, limitations = range_start(repo, target)
     revs, force_block = ["HEAD", *(f"^{sha}" for sha in exclude)], False
     merge_flags = ("--diff-merges=remerge",) if git_version(repo) >= REMERGE_GIT else ()
-    if not merge_flags and git_out(repo, "rev-list", "--merges", "--count", *revs, "--") != "0":
+    if not merge_flags and git(repo, "rev-list", "--merges", "--count", *revs, "--",
+                               timeout=LONG_TIMEOUT).stdout.strip() != "0":
         limitations.append("git старше 2.36: разрешение конфликтов в merge-коммитах не проверено")
         force_block = True
     findings = new_file_findings(repo, revs, base_tip, forbid, merge_flags)
-    log = git(repo, "log", "-p", *DIFF_FLAGS, *merge_flags, "--format=%x00%H", *revs, "--",
+    log = git(repo, "log", *LOG_FLAGS, "-p", *DIFF_FLAGS, *merge_flags, "--format=%x00%H", *revs, "--",
               timeout=LONG_TIMEOUT).stdout
     for commit, diff in commit_diffs(log):
         for file, line, text in added_lines(diff):
