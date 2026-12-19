@@ -77,8 +77,13 @@ keystore и service accounts не отправляй; учитывай прав�
 
 ## 4. Push и Pull Request
 
-Отправь текущую feature-ветку обычным push в согласованный remote, установив upstream
-при первом push. Не используй force и не переписывай историю для обхода отказа.
+Цель push выбери по [правилу push](../../references/fix-scope.md#push) скриптом
+`python3 -I "$PLUGIN_ROOT/scripts/publish_check.py" target` (корень пакета — по пути навыка)
+с `--repo <worktree> [--pr <URL PR>] --base-branch <BASE_BRANCH>`; при нескольких remote
+без PR спроси пользователя и передай `--remote <имя>`. `push: false` — стоп с `reason`.
+Перед отправкой — `scan --target-json` с этим ответом (`block_push` — стоп),
+затем `git push <remote|url> <refspec>` из ответа, `-u` при `set_upstream: true`.
+Не используй force и не переписывай историю для обхода отказа.
 При non-fast-forward сначала выясни расхождение; не меняй чужую историю автоматически.
 Если ответ push неопределённый, проверь SHA remote-ветки перед повторной отправкой.
 
