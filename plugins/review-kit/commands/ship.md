@@ -20,7 +20,10 @@ description: Commit + push + PR — проверка ветки, прогон т
 git branch --show-current
 ```
 
-**Если текущая ветка совпадает с базовой (`main`/`master`/`develop`) — СТОП.**
+**Если текущая ветка базовая — СТОП.** Базовые — по
+[fix-scope.md#базовая-ветка](../references/fix-scope.md#базовая-ветка): не только
+`main`/`master`/`develop`, но и `BASE_BRANCH`, ветка по умолчанию, защищённые.
+Пустой вывод — отсоединённый `HEAD`: создай именованную ветку на текущем коммите так же.
 
 - Коммитить в базовую ветку строго запрещено.
 - Спроси у пользователя название фичи или задачи.
@@ -69,11 +72,19 @@ pre-commit хуки и их требуется осознанно пропуст
 
 ## Шаг 5. Push
 
+Цель не угадывай и `origin` по умолчанию не бери: её выбирает скрипт по
+[правилу push](../references/fix-scope.md#push) — для PR головной репозиторий и `headRefName`
+(в форке — форк), без PR — upstream с тем же именем ветки или единственный remote:
+
 ```bash
-git push -u origin $(git branch --show-current)
+python3 -I "${CLAUDE_PLUGIN_ROOT}/scripts/publish_check.py" target --repo "$(git rev-parse --show-toplevel)" \
+  [--pr <URL PR>] --base-branch <BASE_BRANCH> [--remote <имя>]
 ```
 
-Если remote-ветки нет — push создаст её с флагом `-u`.
+`push: false` — стоп, причина из `reason`; при нескольких remote без PR спроси пользователя
+и передай выбранный `--remote <имя>`. Иначе сохрани JSON во временный файл, проверь диапазон
+`publish_check.py scan --repo … --target-json <файл>` (`block_push` — стоп) и отправь
+`git push <remote|url> <refspec>` из ответа, с `-u` при `set_upstream: true`. Force push запрещён.
 
 ## Шаг 6. Pull Request
 
