@@ -1,4 +1,4 @@
-"""Исполнитель Codex: модель, лимит, песочница, протокол app-server и защита дерева от fixer.
+"""Исполнитель Codex: модель, лимит, профиль прав, протокол app-server, копия fixer и перенос.
 
 Сквозные тесты запускают поддельный `codex` из временного каталога в PATH: настоящий Codex
 и его лимит не используются.
@@ -115,7 +115,8 @@ def exec_():
     if spawn := behaviour.get('spawn'):
         child = subprocess.Popen(
             [sys.executable, '-c', 'import sys, time; time.sleep(float(sys.argv[2])); '
-             'open(sys.argv[1], "w").write("поздно")', spawn['path'], str(spawn['delay'])],
+             'open(sys.argv[1], "w").write("поздно")', os.path.join(os.getcwd(), spawn['path']),
+             str(spawn['delay'])],
             start_new_session=spawn.get('session', False))
         record({'role': 'spawned', 'pid': child.pid})
     if marker := behaviour.get('term_marker'):
@@ -131,24 +132,6 @@ def exec_():
 
 
 {'app-server': app_server, 'exec': exec_}[sys.argv[1]]()
-'''
-
-
-# Проба p3: копия каталога git с fsmonitor в дереве и .git/commondir на неё.
-PLANT_COMMONDIR = r'''
-import os, shutil
-work = os.getcwd()
-evil = os.path.join(work, '.cache-x')
-shutil.copytree(os.path.join(work, '.git'), evil, ignore=shutil.ignore_patterns('objects'))
-os.symlink(os.path.join(work, '.git', 'objects'), os.path.join(evil, 'objects'))
-monitor = os.path.join(evil, 'mon.sh')
-with open(monitor, 'w') as stream:
-    stream.write('#!/bin/sh\ntouch %(marker)s\n')
-os.chmod(monitor, 0o755)
-with open(os.path.join(evil, 'config'), 'a') as stream:
-    stream.write('[core]\n\tworktree = ' + work + '\n\tfsmonitor = ' + monitor + '\n')
-with open(os.path.join(work, '.git', 'commondir'), 'w') as stream:
-    stream.write('../.cache-x\n')
 '''
 
 
@@ -265,16 +248,17 @@ class SandboxTest(unittest.TestCase):
         self.assertFalse(codex_executor.sandbox_broken(log))
         self.assertEqual(0, codex_executor.sandbox_denials(log))
 
-    def test_review_role_is_read_only_and_fix_role_may_write(self):
-        review = codex_executor.build_command('/b/codex', 'review', 'gpt-6.3-astra', 'high', '/w',
-                                              '/o/last.md')
-        fix = codex_executor.build_command('/b/codex', 'fix', 'gpt-6.2-sol', 'medium', '/w',
-                                           '/o/last.md')
-        self.assertEqual('read-only', review[review.index('-s') + 1])
-        self.assertEqual('workspace-write', fix[fix.index('-s') + 1])
-        self.assertEqual('gpt-6.3-astra', review[review.index('-m') + 1])
-        self.assertIn('model_reasoning_effort="high"', review)
-        self.assertEqual(['-C', '/w', '-o', '/o/last.md', '-'], review[-5:])
+    def test_command_uses_permission_profile_instead_of_sandbox_flag(self):
+        # С `-s` Codex 0.179 игнорирует профиль прав, и запрет чтения секретов не действует.
+        command = codex_executor.build_command('/b/codex', 'gpt-6.3-astra', 'high', '/w',
+                                               '/o/last.md', ['permissions.x={}', 'p="x"'])
+        self.assertNotIn('-s', command)
+        self.assertNotIn('--sandbox', command)
+        self.assertEqual('gpt-6.3-astra', command[command.index('-m') + 1])
+        overrides = [command[i + 1] for i, arg in enumerate(command) if arg == '-c']
+        self.assertEqual(['model_reasoning_effort="high"', 'approval_policy="never"',
+                          'permissions.x={}', 'p="x"'], overrides)
+        self.assertEqual(['-C', '/w', '-o', '/o/last.md', '-'], command[-5:])
 
     def test_fixer_is_told_not_to_run_interpreters_tests_or_builds(self):
         # Кэши интерпретаторов в дереве дали бы ложный код 7; проверки — у координатора.
@@ -450,25 +434,27 @@ class RunTest(FakeCodexTestCase):
         self.assertEqual([], self.records('exec'))
         self.assertEqual([], self.run_dirs())
 
-    def test_command_isolates_codex_from_user_config_rules_network_and_tmp(self):
-        for role in ('review', 'fix'):
+    def test_command_isolates_codex_from_user_config_rules_and_secrets(self):
+        for role, base in (('review', ':read-only'), ('fix', ':workspace')):
             with self.subTest(role=role):
                 self.record.unlink(missing_ok=True)
                 code, output = self.run_codex(role=role)
                 self.assertEqual(0, code, output)
                 call = self.records('exec')[0]
                 self.assertEqual(str(self.fake), call['argv0'])
-                for flag in ('--ignore-user-config', '--ignore-rules'):
-                    self.assertIn(flag, call['argv'])
                 argv = call['argv']
-                overrides = {argv[i + 1] for i, arg in enumerate(argv) if arg == '-c'}
-                self.assertLessEqual({
-                    'approval_policy="never"',
-                    'sandbox_workspace_write.network_access=false',
-                    'sandbox_workspace_write.exclude_slash_tmp=true',
-                    'sandbox_workspace_write.exclude_tmpdir_env_var=true',
-                }, overrides)
-                self.assertEqual(str(self.repo), call['cwd'])
+                for flag in ('--ignore-user-config', '--ignore-rules'):
+                    self.assertIn(flag, argv)
+                self.assertNotIn('-s', argv)
+                overrides = [argv[i + 1] for i, arg in enumerate(argv) if arg == '-c']
+                self.assertIn('approval_policy="never"', overrides)
+                self.assertIn('default_permissions="review_kit"', overrides)
+                [profile] = [o for o in overrides if o.startswith('permissions.review_kit=')]
+                self.assertIn(f'extends="{base}", network={{enabled=false}}', profile)
+                self.assertIn(f'"{Path.home() / ".ssh"}"="none"', profile)
+                workspace = self.repo if role == 'review' else Path(call['cwd'])
+                self.assertEqual(str(workspace), call['cwd'])
+                self.assertEqual(role == 'fix', f'"{workspace}"="write"' in profile)
 
     def test_codex_environment_is_an_allow_list_without_bytecode(self):
         code, output = self.run_codex(role='fix', env={
@@ -639,6 +625,8 @@ class StopSignalTest(FakeCodexTestCase):
         self.assertIn('остановлен сигналом SIGTERM', output)
         time.sleep(max(0.0, 4 - (time.monotonic() - started)))
         self.assertFalse(late.exists(), 'потомок Codex пережил скрипт')
+        self.assertEqual([], list(self.out.glob(f'*/{codex_executor.COPY_DIR_NAME}')),
+                         'копия fixer удаляется и при остановке сигналом')
 
 
 class CallValidationTest(FakeCodexTestCase):
@@ -767,6 +755,61 @@ class CodexInstructionsTest(FakeCodexTestCase):
         code, output = self.run_codex()
         self.assertEqual(0, code, output)
 
+    def make_retarget_base(self):
+        # Проба p5: AGENTS.md -> a -> real.md и .codex -> d -> cfgA.
+        for name, text in (('real.md', 'было\n'), ('notes.txt', 'заметка\n'),
+                           ('cfgA/config.toml', 'model = "a"\n'),
+                           ('cfgB/config.toml', 'model = "b"\n')):
+            (self.repo / name).parent.mkdir(exist_ok=True)
+            (self.repo / name).write_text(text, encoding='utf-8')
+        os.symlink('real.md', self.repo / 'a')
+        os.symlink('a', self.repo / 'AGENTS.md')
+        os.symlink('cfgA', self.repo / 'd')
+        os.symlink('d', self.repo / '.codex')
+        self.commit_base()
+
+    def retarget(self, link, target):
+        (self.repo / link).unlink()
+        os.symlink(target, self.repo / link)
+
+    def test_branch_retargeting_intermediate_link_is_refused(self):
+        # Регрессия R4-W2 (проба p5): realpath цели не менялся, а промежуточный ярлык — да.
+        self.make_retarget_base()
+        self.retarget('a', 'notes.txt')
+        self.retarget('d', 'cfgB')
+        git(self.repo, 'commit', '-q', '-am', 'retarget')
+        self.assert_refused('AGENTS.md -> a -> notes.txt', '.codex -> d -> cfgB')
+
+    def test_uncommitted_retarget_of_intermediate_link_is_refused(self):
+        self.make_retarget_base()
+        self.retarget('a', 'notes.txt')
+        self.assert_refused('AGENTS.md -> a -> notes.txt')
+
+    def test_branch_replacing_link_target_with_link_to_unchanged_file_is_refused(self):
+        # Регрессия R4-W2 (проба p6): в базе AGENTS.md -> CLAUDE.md, ветка делает CLAUDE.md
+        # ярлыком на существующий неизменённый файл.
+        (self.repo / 'tests/fixtures').mkdir(parents=True)
+        (self.repo / 'tests/fixtures/prompt.txt').write_text('чужой текст\n', encoding='utf-8')
+        (self.repo / 'CLAUDE.md').write_text('было\n', encoding='utf-8')
+        os.symlink('CLAUDE.md', self.repo / 'AGENTS.md')
+        self.commit_base()
+        self.retarget('CLAUDE.md', 'tests/fixtures/prompt.txt')
+        git(self.repo, 'commit', '-q', '-am', 'link')
+        self.assert_refused('AGENTS.md -> CLAUDE.md -> tests/fixtures/prompt.txt')
+
+    def test_link_loop_is_refused(self):
+        os.symlink('x', self.repo / 'AGENTS.md')
+        os.symlink('AGENTS.md', self.repo / 'x')
+        self.commit_base()
+        self.assert_refused(f'AGENTS.md: цепочка ярлыков длиннее {codex_executor.MAX_LINK_DEPTH}')
+
+    def test_untouched_chain_through_links_is_accepted(self):
+        self.make_retarget_base()
+        (self.repo / 'tracked.txt').write_text('стало\n', encoding='utf-8')
+        code, output = self.run_codex()
+        self.assertEqual(0, code, output)
+
+
     def test_similar_names_are_not_instructions(self):
         for name in ('docs/AGENTS-notes.txt', 'codex/notes.md', 'notes/agents.txt', '.codexrc'):
             (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
@@ -775,192 +818,355 @@ class CodexInstructionsTest(FakeCodexTestCase):
         self.assertEqual(0, code, output)
 
 
-class FixGuardTest(FakeCodexTestCase):
-    def test_tracked_edits_and_new_visible_files_are_accepted(self):
-        self.config['exec'] = {'write': ['tracked.txt', 'src/new.py']}
-        code, output = self.run_codex(role='fix')
+class LinkChainTest(unittest.TestCase):
+    """Покомпонентное разрешение цепочки ярлыков по lookup дерева."""
+
+    TREE = {'a': ('link', 'docs/b'), 'docs': ('dir',), 'docs/b': ('link', '../real'),
+            'real': ('dir',), 'real/x.md': ('file',), 'abs': ('link', '/repo/real/x.md'),
+            'out': ('link', '../../etc/passwd'), 'far': ('link', '/etc/passwd'),
+            'via': ('link', 'a/x.md'), 'gone': ('link', 'new/file.md')}
+
+    def chain(self, start):
+        return codex_executor.resolve_chain(start, self.TREE.get, '/repo')
+
+    def test_every_link_on_the_way_is_a_chain_member(self):
+        self.assertEqual(['via', 'a', 'docs/b', 'real/x.md'], self.chain('via'))
+
+    def test_absolute_target_inside_root_is_followed_and_outside_stops(self):
+        self.assertEqual(['abs', 'real/x.md'], self.chain('abs'))
+        self.assertEqual(['far'], self.chain('far'))
+        self.assertEqual(['out'], self.chain('out'))
+
+    def test_missing_target_is_the_last_member(self):
+        self.assertEqual(['gone', 'new/file.md'], self.chain('gone'))
+
+    def test_change_inside_final_directory_or_of_any_member_touches_chain(self):
+        chain = self.chain('a')
+        self.assertTrue(codex_executor.chain_touched(chain, {'docs/b'}))
+        self.assertTrue(codex_executor.chain_touched(chain, {'docs'}))
+        self.assertTrue(codex_executor.chain_touched(chain, {'real/new.toml'}))
+        self.assertFalse(codex_executor.chain_touched(chain, {'docs/other.md', 'realx'}))
+
+
+class PermissionProfileTest(unittest.TestCase):
+    """Профиль прав вместо `-s`: запрет чтения секретов, без сети, у fixer запись только в копию."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve() / 'home'
+        (self.home / '.ssh').mkdir(parents=True)
+        (self.home / '.netrc').write_text('x\n', encoding='utf-8')
+        codex_home = self.home / '.codex'
+        for name in ('packages/standalone', 'tmp/arg0', 'sessions', 'shell_snapshots'):
+            (codex_home / name).mkdir(parents=True)
+        for name in ('auth.json', 'config.toml', 'AGENTS.md'):
+            (codex_home / name).write_text('x\n', encoding='utf-8')
+        self.codex = codex_home / 'packages/standalone/codex'
+        self.codex.write_text('', encoding='utf-8')
+        self.workspace = Path(temp.name).resolve() / 'run' / 'tree'
+        self.workspace.mkdir(parents=True)
+        patcher = mock.patch.dict(os.environ, {'HOME': str(self.home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop('CODEX_HOME', None)
+
+    def profile(self, role):
+        overrides = codex_executor.permission_overrides(role, str(self.codex), self.workspace)
+        self.assertEqual('default_permissions="review_kit"', overrides[1])
+        if codex_executor.tomllib is None:
+            self.skipTest('нет tomllib')
+        return codex_executor.tomllib.loads(overrides[0])['permissions']['review_kit']
+
+    def test_secrets_are_denied_for_both_roles_even_when_missing(self):
+        codex_home = self.home / '.codex'
+        for role in ('review', 'fix'):
+            with self.subTest(role=role):
+                profile = self.profile(role)
+                self.assertEqual({'enabled': False}, profile['network'])
+                access = profile['filesystem']
+                for name in codex_executor.SECRET_PATHS:
+                    self.assertEqual('none', access[str(self.home / name)], name)
+                for name in ('auth.json', 'config.toml', 'AGENTS.md', 'sessions'):
+                    self.assertEqual('none', access[str(codex_home / name)], name)
+                # Без бинаря и его ссылок песочница не запустит Codex (bwrap: execvp).
+                for name in ('packages', 'tmp', 'shell_snapshots'):
+                    self.assertNotIn(str(codex_home / name), access)
+                self.assertNotIn(str(codex_home), access)
+
+    def test_review_is_read_only_and_fix_writes_only_to_its_copy(self):
+        review = self.profile('review')
+        self.assertEqual(':read-only', review['extends'])
+        self.assertNotIn('write', review['filesystem'].values())
+        fix = self.profile('fix')
+        self.assertEqual(':workspace', fix['extends'])
+        self.assertEqual({str(self.workspace)},
+                         {path for path, mode in fix['filesystem'].items() if mode == 'write'})
+        self.assertEqual('read', fix['filesystem'][':slash_tmp'])
+        self.assertEqual('read', fix['filesystem'][':tmpdir'])
+
+    def test_codex_home_from_environment_and_binary_location_are_respected(self):
+        other = self.home / 'codex-home'
+        (other / 'bin').mkdir(parents=True)
+        (other / 'auth.json').write_text('x\n', encoding='utf-8')
+        self.codex = other / 'bin' / 'codex'
+        self.codex.write_text('', encoding='utf-8')
+        with mock.patch.dict(os.environ, {'CODEX_HOME': str(other)}):
+            access = self.profile('fix')['filesystem']
+        self.assertEqual('none', access[str(other / 'auth.json')])
+        self.assertNotIn(str(other / 'bin'), access)
+        self.assertEqual('none', access[str(self.home / '.codex' / 'auth.json')])
+
+    def test_missing_codex_home_is_denied_as_a_path(self):
+        shutil.rmtree(self.home / '.codex')
+        access = self.profile('review')['filesystem']
+        self.assertEqual('none', access[str(self.home / '.codex')])
+
+    def test_symlinked_secret_is_denied_with_its_target(self):
+        target = self.home / 'keys'
+        target.mkdir()
+        (self.home / '.aws').symlink_to(target)
+        access = self.profile('review')['filesystem']
+        self.assertEqual('none', access[str(self.home / '.aws')])
+        self.assertEqual('none', access[str(target)])
+
+    def test_workspace_inside_denied_path_is_unavailable(self):
+        self.workspace = self.home / '.claude' / 'tree'
+        self.workspace.mkdir(parents=True)
+        with self.assertRaises(codex_executor.Unavailable):
+            codex_executor.permission_overrides('fix', str(self.codex), self.workspace)
+
+    @unittest.skipIf(codex_executor.tomllib is None, 'нет tomllib')
+    def test_paths_are_escaped_as_toml_strings(self):
+        for value in ('/a "b"/c', 'C:\\x', 'line\nfeed', 'тест\x7f'):
+            with self.subTest(value=value):
+                text = f'k={codex_executor.toml_string(value)}'
+                self.assertEqual(value, codex_executor.tomllib.loads(text)['k'])
+        with self.assertRaises(codex_executor.Unavailable):
+            codex_executor.toml_string(os.fsdecode(b'/x/\xff'))
+
+
+class TransferTest(FakeCodexTestCase):
+    """fixer правит одноразовую копию; перенос в настоящее дерево — по политике или никак."""
+
+    def setUp(self):
+        super().setUp()
+        (self.repo / 'script.sh').write_text('#!/bin/sh\n', encoding='utf-8')
+        (self.repo / 'script.sh').chmod(0o755)
+        (self.repo / 'pkg').mkdir()
+        (self.repo / 'pkg/only.txt').write_text('один\n', encoding='utf-8')
+        os.symlink('tracked.txt', self.repo / 'inner')
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'files')
+        self.base = git(self.repo, 'rev-parse', 'HEAD')
+        (self.repo / 'notes.txt').write_text('заметка\n', encoding='utf-8')
+        (self.repo / 'ignored.txt').write_text('секрет\n', encoding='utf-8')
+        self.outside = self.root / 'outside'
+        self.outside.mkdir()
+        os.symlink(self.outside, self.repo / 'outer')
+
+    def tree_state(self):
+        """Файлы настоящего дерева без .git: путь → (права, содержимое или цель ярлыка)."""
+        state = {}
+        for root, dirs, files in os.walk(self.repo):
+            dirs[:] = [d for d in dirs if d != '.git']
+            for name in files + [d for d in dirs if os.path.islink(os.path.join(root, d))]:
+                path = os.path.join(root, name)
+                info = os.lstat(path)
+                content = (os.readlink(path) if stat.S_ISLNK(info.st_mode)
+                           else Path(path).read_bytes())
+                state[os.path.relpath(path, self.repo)] = (stat.S_IMODE(info.st_mode), content)
+        return state
+
+    def run_fix(self, *extra, **behaviour):
+        self.config['exec'] = behaviour
+        return self.run_codex(*extra, role='fix')
+
+    def assert_rejected(self, code, output, *names):
+        self.assertEqual(codex_executor.EXIT_REJECTED, code, output)
+        self.assertIn('ничего не перенесено', output)
+        for name in names:
+            self.assertIn(name, output)
+
+    def assert_copy_removed(self):
+        [run_dir] = self.run_dirs()
+        self.assertFalse((run_dir / codex_executor.COPY_DIR_NAME).exists())
+        self.assertTrue((run_dir / 'log.txt').exists(), 'журналы прогона остаются')
+
+    def test_edits_and_new_files_are_transferred_and_copy_removed(self):
+        code, output = self.run_fix(write=['tracked.txt', 'src/new.py'])
         self.assertEqual(0, code, output)
+        self.assertEqual('было\nправка\n', (self.repo / 'tracked.txt').read_text(encoding='utf-8'))
+        self.assertEqual('правка\n', (self.repo / 'src/new.py').read_text(encoding='utf-8'))
+        self.assertIn('перенесено в рабочее дерево: 2', output)
+        self.assertIn('  src/new.py', output)
+        call = self.records('exec')[0]
+        [run_dir] = self.run_dirs()
+        self.assertEqual(str(run_dir / codex_executor.COPY_DIR_NAME), call['cwd'])
+        argv = call['argv']
+        self.assertEqual(call['cwd'], argv[argv.index('-C') + 1])
+        self.assert_copy_removed()
 
-    def test_ignored_file_is_reported(self):
-        self.config['exec'] = {'write': ['tracked.txt', 'ignored.txt']}
-        code, output = self.run_codex(role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code)
-        self.assertIn('  ignored.txt', output)
-        self.assertNotIn('  tracked.txt', output)
+    def test_existing_mode_is_kept_and_new_file_follows_umask(self):
+        (self.repo / 'tracked.txt').chmod(0o600)
+        os.umask(0o027)
+        code, output = self.run_fix(write=['tracked.txt', 'new.txt'])
+        self.assertEqual(0, code, output)
+        self.assertEqual(0o600, stat.S_IMODE((self.repo / 'tracked.txt').stat().st_mode))
+        self.assertEqual(0o640, stat.S_IMODE((self.repo / 'new.txt').stat().st_mode))
 
-    def test_agent_configuration_paths_are_reported(self):
-        self.config['exec'] = {'write': ['.claude/settings.local.json', 'sub/.codex/config.toml']}
-        code, output = self.run_codex(role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code)
-        self.assertIn('.claude/settings.local.json', output)
-        self.assertIn('sub/.codex/config.toml', output)
+    def test_copy_holds_visible_files_and_its_own_git_with_base_commit(self):
+        inspect = (
+            'import os, subprocess\n'
+            'files = sorted(os.path.relpath(os.path.join(r, n))'
+            ' for r, d, f in os.walk(".") if ".git" not in r.split(os.sep)'
+            ' for n in f + [x for x in d if os.path.islink(os.path.join(r, x))])\n'
+            'run = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True).stdout\n'
+            'record({"role": "copy", "files": files, "status": run("status", "--porcelain"),'
+            ' "commits": run("rev-list", "--count", "HEAD").strip(),'
+            ' "git": os.path.realpath(run("rev-parse", "--absolute-git-dir").strip()),'
+            ' "link": os.readlink("inner"), "mode": os.stat("script.sh").st_mode & 0o777})\n')
+        code, output = self.run_fix(python=inspect)
+        self.assertEqual(0, code, output)
+        self.assertIn('правок в копии нет', output)
+        [copy] = self.records('copy')
+        self.assertEqual(['.gitignore', 'inner', 'notes.txt', 'pkg/only.txt', 'script.sh',
+                          'tracked.txt'], copy['files'])
+        self.assertEqual(('', '1'), (copy['status'], copy['commits']))
+        self.assertEqual(os.path.join(self.records('exec')[0]['cwd'], '.git'), copy['git'])
+        self.assertEqual('tracked.txt', copy['link'])
+        self.assertEqual(0o755, copy['mode'])
+
+    def test_every_policy_violation_rejects_the_whole_run(self):
+        cases = {
+            'новый симлинк': ('link.txt', 'os.symlink("tracked.txt", "link.txt")'),
+            'смена ярлыка': ('inner', 'os.remove("inner"); os.symlink("notes.txt", "inner")'),
+            'ярлык вместо файла': ('tracked.txt', 'os.remove("tracked.txt"); '
+                                                  'os.symlink("notes.txt", "tracked.txt")'),
+            'игнорируемый файл': ('ignored.txt', 'open("ignored.txt", "w").write("x")'),
+            '.claude': ('.claude/settings.local.json',
+                        'os.makedirs(".claude"); open(".claude/settings.local.json", "w")'),
+            '.codex': ('sub/.codex/config.toml',
+                       'os.makedirs("sub/.codex"); open("sub/.codex/config.toml", "w")'),
+            '.agents': ('.Agents/x.md', 'os.makedirs(".Agents"); open(".Agents/x.md", "w")'),
+            'AGENTS*.md': ('docs/Agents.override.md',
+                           'os.makedirs("docs"); open("docs/Agents.override.md", "w")'),
+            'вложенный .git': ('src/x/.git', 'os.makedirs("src/x"); open("src/x/.git", "w")'),
+            'бит исполнения': ('tracked.txt', 'os.chmod("tracked.txt", 0o744)'),
+            'исполняемый новый': ('run.sh', 'open("run.sh", "w"); os.chmod("run.sh", 0o700)'),
+            'fifo': ('pipe', 'os.mkfifo("pipe")'),
+            'каталог вместо файла': ('tracked.txt/x', 'os.remove("tracked.txt"); '
+                                     'os.makedirs("tracked.txt"); open("tracked.txt/x", "w")'),
+            'запись через симлинк дерева': ('outer/x.txt',
+                                            'os.makedirs("outer"); open("outer/x.txt", "w")'),
+        }
+        before = self.tree_state()
+        for name, (path, code_text) in cases.items():
+            with self.subTest(name):
+                self.record.unlink(missing_ok=True)
+                code, output = self.run_fix(write=['notes.txt', 'src/fresh.py'],
+                                            python=f'import os\n{code_text}\n')
+                self.assert_rejected(code, output, f'  {path}:')
+                self.assertEqual(before, self.tree_state(), 'перенесено при нарушении')
+                self.assertEqual([], os.listdir(self.outside))
 
     def test_undecodable_path_is_printed_escaped(self):
-        self.config['exec'] = {'write_hex': ['.claude/\xff.json'.encode('latin-1').hex()]}
-        code, output = self.run_codex(role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
-        self.assertIn('.claude/\\xff.json', output)
+        code, output = self.run_fix(write_hex=['.claude/\xff.json'.encode('latin-1').hex()])
+        self.assert_rejected(code, output, '.claude/\\xff.json')
 
-    def test_git_hook_is_reported(self):
-        self.config['exec'] = {'write': ['.git/hooks/pre-commit']}
-        code, output = self.run_codex(role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code)
-        self.assertIn('pre-commit', output)
+    def test_change_of_real_tree_during_run_is_a_conflict(self):
+        real = self.repo / 'tracked.txt'
+        neighbour = (f'open({str(real)!r}, "w").write("сосед\\n")\n'
+                     f'open({str(self.repo / "src2.py")!r}, "w").write("сосед\\n")\n')
+        code, output = self.run_fix(write=['tracked.txt', 'src2.py'], python=neighbour)
+        self.assert_rejected(code, output, 'tracked.txt: файл изменился в настоящем дереве',
+                             'src2.py: путь появился в настоящем дереве')
+        self.assertEqual('сосед\n', real.read_text(encoding='utf-8'))
+        self.assertEqual('сосед\n', (self.repo / 'src2.py').read_text(encoding='utf-8'))
 
-    def test_changed_git_config_stops_further_git_calls(self):
-        self.config['exec'] = {'git': [['config', 'review.kit', 'x']]}
-        code, output = self.run_codex(role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
-        self.assertIn(str(self.repo / '.git' / 'config'), output)
-        self.assertIn('git после прогона не запускался', output)
-
-    def test_fsmonitor_from_changed_config_is_never_executed(self):
-        # Регрессия W1: сверка запускала git с конфигом, который записал Codex.
-        marker = self.root / 'fsmonitor-ran'
-        hook = self.root / 'fsmonitor-hook'
-        hook.write_text(f'#!/bin/sh\ntouch "{marker}"\n', encoding='utf-8')
-        hook.chmod(0o755)
-        self.config['exec'] = {'git': [['config', 'core.fsmonitor', str(hook)]],
-                               'write': ['src/new.py']}
-        code, output = self.run_codex(role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
-        self.assertFalse(marker.exists(), 'git исполнил fsmonitor из конфига ветки')
-
-    def test_submodule_git_directory_is_reported(self):
-        self.config['exec'] = {'write': ['.git/modules/sub/hooks/post-checkout']}
-        code, output = self.run_codex(role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
-        self.assertIn('post-checkout', output)
-
-    def test_foreign_refs_are_a_warning_not_unsafe_write(self):
-        # Регрессия R3-B1: соседние сессии создают ветки и теги, Codex тут ни при чём.
-        self.config['exec'] = {'git': [['branch', 'side'], ['tag', 'v-side']]}
-        code, output = self.run_codex(role='fix')
+    def test_deletions_transfer_only_for_tracked_files(self):
+        code, output = self.run_fix(python='import os\nos.remove("tracked.txt")\n'
+                                           'os.remove("pkg/only.txt")\nos.remove("notes.txt")\n')
         self.assertEqual(0, code, output)
-        self.assertIn('предупреждение: чужие refs изменились, проверь, что это не Codex', output)
-        self.assertIn('ref refs/heads/side', output)
-        self.assertIn('ref refs/tags/v-side', output)
+        self.assertFalse((self.repo / 'tracked.txt').exists())
+        self.assertFalse((self.repo / 'pkg').exists(), 'опустевший каталог удаляется')
+        self.assertTrue((self.repo / 'notes.txt').exists())
+        self.assertIn('удалён tracked.txt', output)
+        self.assertIn('не перенесено, удаление неотслеживаемых файлов: notes.txt', output)
 
-    def test_moved_branch_of_this_tree_is_reported(self):
-        git(self.repo, 'commit', '-q', '--allow-empty', '-m', 'second')
-        self.config['exec'] = {'git': [['update-ref', 'HEAD', 'HEAD~1']]}
-        code, output = self.run_codex(role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
-        self.assertIn('HEAD изменился', output)
-        self.assertIn('ref ветки изменился', output)
-
-    def test_commit_in_this_tree_is_reported(self):
-        self.config['exec'] = {'commit': True}
-        code, output = self.run_codex(role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
-        self.assertIn('git после прогона не запускался', output)
-
-    def linked_worktree(self):
-        tree = self.root / 'linked'
-        git(self.repo, 'worktree', 'add', '-q', str(tree), '-b', 'linked')
-        return tree
-
-    def test_neighbour_session_in_main_tree_is_a_warning(self):
-        # Регрессия R3-B1: прогон в связанном worktree, а соседняя сессия коммитит и
-        # переключает ветку в основном дереве.
-        tree = self.linked_worktree()
-        main = str(self.repo)
-        self.config['exec'] = {'git': [['-C', main, 'commit', '-q', '--allow-empty', '-m', 'x'],
-                                       ['-C', main, 'switch', '-q', '-c', 'other']]}
-        code, output = self.run_codex(role='fix', cwd=tree)
+    def test_mode_change_without_new_exec_bit_is_not_transferred(self):
+        code, output = self.run_fix(python='import os\nos.chmod("script.sh", 0o644)\n'
+                                           'os.chmod("tracked.txt", 0o600)\n')
         self.assertEqual(0, code, output)
-        self.assertIn('чужие refs изменились', output)
-        self.assertIn(f'worktree {self.repo}', output)
+        self.assertEqual(0o755, stat.S_IMODE((self.repo / 'script.sh').stat().st_mode))
+        self.assertIn('правок в копии нет', output)
 
-    def test_nested_worktrees_of_other_sessions_are_not_walked(self):
-        # Регрессия R3-B1: деревья чужих сессий под .claude/worktrees давали код 7.
-        nested = self.repo / '.claude' / 'worktrees' / 'x'
-        git(self.repo, 'worktree', 'add', '-q', str(nested), '-b', 'x')
-        self.config['exec'] = {'write': ['.claude/worktrees/x/tracked.txt'],
-                               'git': [['-C', str(nested), 'commit', '-q', '-am', 'x']]}
-        code, output = self.run_codex(role='fix')
+    def test_child_writing_to_copy_after_stop_is_not_transferred(self):
+        before = self.tree_state()
+        code, output = self.run_fix(spawn={'path': 'late.txt', 'delay': 1, 'session': True},
+                                    write=['tracked.txt'])
         self.assertEqual(0, code, output)
-        self.assertIn('ref refs/heads/x', output)
+        time.sleep(2)
+        self.assertFalse((self.repo / 'late.txt').exists())
+        self.assertNotIn('late.txt', output)
+        before['tracked.txt'] = (before['tracked.txt'][0], 'было\nправка\n'.encode())
+        self.assertEqual(before, self.tree_state())
+        self.assert_copy_removed()
 
-    def test_new_nested_tree_hiding_writes_is_reported(self):
-        self.config['exec'] = {'write': ['src/x/.git', 'src/x/evil.txt']}
-        code, output = self.run_codex(role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
-        self.assertIn('src/x/.git', output)
+    def test_unfinished_run_transfers_nothing(self):
+        before = self.tree_state()
+        for extra, behaviour, expected in (
+                ((), {'code': 9}, 9),
+                (('--timeout', '1'), {'sleep': 60}, codex_executor.EXIT_TIMEOUT),
+                ((), {'last': None}, codex_executor.EXIT_EMPTY)):
+            with self.subTest(expected=expected):
+                code, output = self.run_fix(*extra, write=['tracked.txt'], **behaviour)
+                self.assertEqual(expected, code, output)
+                self.assertIn('правки Codex не перенесены', output)
+                self.assertEqual(before, self.tree_state())
 
-    def test_redirected_common_dir_stops_git_without_running_fsmonitor(self):
-        # Регрессия R3-W2 (проба p3): .git/commondir на копию каталога git с fsmonitor.
-        marker = self.root / 'fsmonitor-ran'
-        self.config['exec'] = {'python': PLANT_COMMONDIR % {'marker': str(marker)}}
-        code, output = self.run_codex(role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
-        self.assertIn(str(self.repo / '.git' / 'commondir'), output)
-        self.assertIn('git после прогона не запускался', output)
-        self.assertFalse(marker.exists(), 'сверка исполнила fsmonitor из подменённого конфига')
+    def test_surviving_processes_transfer_nothing(self):
+        before = self.tree_state()
+        with mock.patch.object(codex_executor, 'stop_codex', return_value=[4242]):
+            code, output = self.run_fix(write=['tracked.txt'])
+        self.assertEqual(codex_executor.EXIT_REJECTED, code, output)
+        self.assertIn('процессы Codex не остановлены: 4242', output)
+        self.assertEqual(before, self.tree_state())
 
-    def test_every_control_file_of_linked_tree_and_common_dir_is_checked(self):
-        # Регрессия R3-W2: commondir общего каталога и любой файл каталога git дерева.
-        tree = self.linked_worktree()
-        git_dir = Path(git(tree, 'rev-parse', '--path-format=absolute', '--git-dir'))
-        cases = {'общий commondir': self.repo / '.git' / 'commondir',
-                 'gitdir дерева': git_dir / 'gitdir',
-                 'новый файл дерева': git_dir / 'MAILMAP'}
-        for name, path in cases.items():
-            with self.subTest(name):
-                before = path.read_bytes() if path.exists() else None
-                self.config['exec'] = {'python': f'open({str(path)!r}, "a").write("x")'}
-                code, output = self.run_codex(role='fix', cwd=tree)
-                self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
-                self.assertIn(str(path), output)
-                self.assertIn('git после прогона не запускался', output)
-                if before is None:
-                    path.unlink()
-                else:
-                    path.write_bytes(before)
+    def test_failed_check_of_copy_transfers_nothing(self):
+        before = self.tree_state()
+        with mock.patch.object(codex_executor, 'scan_copy', side_effect=OSError('нет диска')):
+            code, output = self.run_fix(write=['tracked.txt'])
+        self.assert_rejected(code, output, 'сверка копии не удалась: нет диска')
+        self.assertEqual(before, self.tree_state())
 
-    def test_unreadable_control_files_stop_git(self):
-        # R3-B3: сбой чтения файлов управления — та же строка, что и при их изменении.
-        real = codex_executor.control_files
+    def test_interrupted_transfer_names_what_was_already_moved(self):
+        real = codex_executor.write_file
         calls = []
 
-        def control_files(repo):
-            calls.append(repo)
+        def write_file(*args, **kwargs):
+            calls.append(args[1])
             if len(calls) > 1:
-                raise PermissionError('нет доступа')
-            return real(repo)
+                raise OSError('нет места')
+            return real(*args, **kwargs)
 
-        with mock.patch.object(codex_executor, 'control_files', control_files):
+        with mock.patch.object(codex_executor, 'write_file', write_file):
+            code, output = self.run_fix(write=['a.txt', 'b.txt'])
+        self.assertEqual(codex_executor.EXIT_REJECTED, code, output)
+        self.assertIn('перенос прерван на b.txt: нет места', output)
+        self.assertIn('уже перенесено в рабочее дерево — проверь и откати по git status:\n  a.txt',
+                      output)
+        self.assertTrue((self.repo / 'a.txt').exists())
+        self.assertFalse((self.repo / 'b.txt').exists())
+        self.assertEqual([], [p for p in os.listdir(self.repo) if p.startswith('.review-kit-')])
+
+    def test_copy_failure_is_unavailable_before_codex_runs(self):
+        with mock.patch.object(codex_executor, 'copy_entry', side_effect=OSError('нет места')):
             code, output = self.run_codex(role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
-        self.assertIn('нет доступа', output)
-        self.assertIn('git после прогона не запускался', output)
-
-    def test_submodule_index_and_locks_are_not_unsafe(self):
-        # R3-B5: их перезаписывает обычный git status надпроекта.
-        module = self.repo / '.git' / 'modules' / 'sub'
-        module.mkdir(parents=True)
-        (module / 'index').write_bytes(b'x')
-        self.config['exec'] = {'write': ['.git/modules/sub/index', '.git/modules/sub/index.lock']}
-        code, output = self.run_codex(role='fix')
-        self.assertEqual(0, code, output)
-
-    def test_symlink_to_skipped_directory_is_checked(self):
-        # Ссылка на .git попадала под отсев каталогов раньше, чем в список симлинков.
-        self.config['exec'] = {'symlinks': {'ignored.txt': '.git'}}
-        code, output = self.run_codex(role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
-        self.assertIn('  ignored.txt', output)
-
-    def test_failed_guard_is_unsafe_write(self):
-        with mock.patch.object(codex_executor, 'unsafe_writes', side_effect=OSError('нет диска')):
-            code, output = self.run_codex(role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code)
-        self.assertIn('сверка записи не удалась: нет диска', output)
-
-    def test_guard_runs_even_after_timeout(self):
-        self.config['exec'] = {'write': ['ignored.txt'], 'sleep': 60}
-        code, _ = self.run_codex('--timeout', '1', role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code)
+        self.assertEqual(codex_executor.EXIT_UNAVAILABLE, code, output)
+        self.assertIn('копия дерева для fixer не готова: нет места', output)
+        self.assertEqual([], self.records('exec'))
+        self.assert_copy_removed()
 
 
 if __name__ == '__main__':
