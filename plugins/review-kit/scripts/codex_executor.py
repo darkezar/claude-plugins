@@ -10,6 +10,7 @@
 import argparse
 import collections
 import contextlib
+import ctypes
 import datetime
 import fnmatch
 import hashlib
@@ -52,8 +53,22 @@ MODEL_PAGES_MAX = 50
 RUN_RETENTION_SECONDS = 7 * 24 * 3600
 RUN_DIR_NAME = re.compile(r'\d{8}-\d{6}-(?:review|fix)-[a-z0-9][a-z0-9_-]*')
 PROTECTED_PARTS = frozenset({'.claude', '.codex', '.git'})
+# Имена сравниваются после casefold: на нечувствительной к регистру ФС `Agents.md` — тот же файл.
 CODEX_INSTRUCTION_DIRS = frozenset({'.codex', '.agents'})
-CODEX_INSTRUCTION_FILES = 'AGENTS*.md'
+CODEX_INSTRUCTION_FILES = 'agents*.md'
+GIT_NOT_RUN = 'git после прогона не запускался'
+# Верхний уровень общего каталога git: что меняют соседние сессии. Остальные файлы — код 7.
+SHARED_GIT_IGNORED = frozenset({'gc.pid', 'gc.log', 'shallow'})
+SHARED_GIT_FOREIGN = frozenset({'packed-refs'})
+# Состояние основного дерева, когда прогон идёт в связанном worktree.
+MAIN_TREE_IGNORED = ('index', 'ORIG_HEAD', 'FETCH_HEAD', 'COMMIT_EDITMSG', 'AUTO_MERGE',
+                     'MERGE_*', '*_HEAD', 'BISECT_*')
+FOREIGN_WORKTREE_FILES = ('HEAD', 'gitdir', 'commondir', 'config.worktree', 'locked')
+FOREIGN_SHOWN_MAX = 10
+STOP_GRACE_SECONDS = 5.0
+STOP_POLL_SECONDS = 0.05
+REAP_ATTEMPTS = 200
+PR_SET_CHILD_SUBREAPER = 36
 SANDBOX_DENIED_LINE = 'Command denied by sandbox'
 COMMAND_SUCCEEDED_MARK = ' succeeded in '
 SANDBOX = {'review': 'read-only', 'fix': 'workspace-write'}
@@ -96,6 +111,8 @@ ROLE_RULES = {
 - Не коммить, не пушь, не переключай ветки, не создавай worktree и не публикуй ничего в PR:
   это делает координатор.
 - Не запускай интерпретаторы, тесты и сборку: проверки запустит координатор.
+- Разделы fix-scope о запуске тестов не твои: регрессионный тест напиши, но не запускай,
+  в итоге отметь «не прогонялось».
 - При существенной неоднозначности не выбирай сам: верни вопрос с вариантами.
 - Финальное сообщение: статус каждого пункта, изменённые файлы, что не сделано и почему, вопросы.
 """),
@@ -108,7 +125,9 @@ PREAMBLE = {
 
 Limits = collections.namedtuple('Limits', 'windows used reasons')
 Repo = collections.namedtuple('Repo', 'git work_tree git_dir common_dir')
-Snapshot = collections.namedtuple('Snapshot', 'control git since_ns')
+Snapshot = collections.namedtuple('Snapshot', 'control foreign_control git foreign_git nested '
+                                               'since_ns')
+Process = collections.namedtuple('Process', 'state ppid pgrp session')
 
 
 class BadCall(Exception):
@@ -139,7 +158,7 @@ def private_umask():
 
 @contextlib.contextmanager
 def stop_on_signals():
-    """TERM, INT и HUP поднимают Stopped: группа Codex гасится в finally, а не остаётся писать."""
+    """TERM, INT и HUP поднимают Stopped: Codex и его потомки гасятся в finally run_codex."""
     def stop(signum, _frame):
         raise Stopped(signum)
 
@@ -419,14 +438,42 @@ def open_repo(value):
 
 
 def is_codex_instruction(path):
-    """Каталог .codex/ или .agents/ либо файл AGENTS*.md на любой глубине."""
-    parts = os.fsdecode(path).split('/')
-    return (bool(CODEX_INSTRUCTION_DIRS & set(parts[:-1]))
+    """Запись .codex или .agents (каталог, файл, симлинк) либо файл AGENTS*.md на любой глубине;
+    регистр не важен."""
+    parts = os.fsdecode(path).casefold().split('/')
+    return (bool(CODEX_INSTRUCTION_DIRS & set(parts))
             or fnmatch.fnmatchcase(parts[-1], CODEX_INSTRUCTION_FILES))
 
 
+def instruction_links(repo):
+    """Симлинки-инструкции Codex из HEAD (mode 120000) и с диска; вложенные деревья не обходятся."""
+    listing = git(repo, 'ls-tree', '-r', '-z', '--full-tree', 'HEAD').stdout
+    links = {os.fsdecode(entry.split(b'\t', 1)[1]) for entry in listing.split(b'\0')
+             if entry.startswith(b'120000 ') and b'\t' in entry}
+    for path in walk_entries(repo.work_tree, {repo.git_dir, repo.common_dir}, nested=set()):
+        if os.path.islink(path):
+            links.add(os.path.relpath(path, repo.work_tree))
+    return sorted(link for link in links if is_codex_instruction(link))
+
+
+def touched_link_targets(repo, links, changed):
+    """Симлинки, цель которых внутри дерева затронута путями changed (сама или её содержимое)."""
+    work = Path(repo.work_tree)
+    changed = {os.fsdecode(p).casefold() for p in changed}
+    found = []
+    for link in links:
+        target = Path(os.path.realpath(work / link))
+        if target != work and work not in target.parents:
+            continue
+        relative = target.relative_to(work).as_posix().casefold()
+        prefix = '' if relative == '.' else relative + '/'
+        if any(p == relative or p.startswith(prefix) for p in changed):
+            found.append(f'{link} -> {target.relative_to(work).as_posix()}')
+    return found
+
+
 def refuse_codex_instructions(repo, base):
-    """Ветка или незакоммиченные правки меняют инструкции Codex — код 3, Codex не запускается."""
+    """Ветка или незакоммиченные правки меняют инструкции Codex (и через симлинк) — код 3."""
     try:
         if git(repo, 'rev-parse', '--verify', '-q', f'{base}^{{commit}}', check=False).returncode:
             raise BadCall(f'--base не коммит этого репозитория: {base}')
@@ -434,12 +481,14 @@ def refuse_codex_instructions(repo, base):
                    f'{base}...HEAD').stdout
         status = git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all',
                      '--no-renames').stdout
+        links = instruction_links(repo)
     except OSError as error:
         raise Unavailable(f'git не запускается: {error}') from error
     except subprocess.CalledProcessError as error:
         raise Unavailable(f'изменения ветки не прочитаны: {shown(error.stderr.strip())}') from error
     paths = [p for p in diff.split(b'\0') if p] + [p[3:] for p in status.split(b'\0') if p]
     found = sorted({shown(p) for p in paths if is_codex_instruction(p)})
+    found += [shown(link) for link in touched_link_targets(repo, links, paths)]
     if found:
         raise Unavailable('ветка меняет инструкции Codex — выполни агентом Claude: '
                           + ', '.join(found))
@@ -476,13 +525,25 @@ def prepare_run_dir(out_dir, role, label):
             raise Unavailable(f'каталог прогонов не готов: {error}') from error
 
 
-def walk_entries(top, skip=frozenset(), skip_names=frozenset()):
+def walk_entries(top, skip=frozenset(), skip_names=frozenset(), nested=None):
     """Файлы и симлинки под top. Симлинки на каталоги берутся до отсева: каталоги skip
-    (абсолютные пути) и с именами skip_names не обходятся, но ссылка на них видна."""
+    (абсолютные пути) и с именами skip_names не обходятся, но ссылка на них видна.
+
+    При nested (множество) вложенные рабочие деревья — подкаталоги со своим `.git` — не
+    обходятся, а их пути добавляются в nested.
+    """
     for root, dirs, files in os.walk(top):
         links = [d for d in dirs if os.path.islink(os.path.join(root, d))]
-        dirs[:] = [d for d in dirs if d not in links and d not in skip_names
-                   and os.path.join(root, d) not in skip]
+        kept = []
+        for name in dirs:
+            path = os.path.join(root, name)
+            if name in links or name in skip_names or path in skip:
+                continue
+            if nested is not None and os.path.lexists(os.path.join(path, '.git')):
+                nested.add(path)
+                continue
+            kept.append(name)
+        dirs[:] = kept
         for name in files + links:
             yield os.path.join(root, name)
 
@@ -499,47 +560,103 @@ def file_mark(path, content=False):
     return mark
 
 
+def shared_git_file(name, main_tree_foreign):
+    """Файл верхнего уровня общего каталога git: 'ignored', 'foreign' или None — свой (код 7)."""
+    if name.endswith('.lock') or name in SHARED_GIT_IGNORED:
+        return 'ignored'
+    if name in SHARED_GIT_FOREIGN:
+        return 'foreign'
+    if main_tree_foreign:
+        if name == 'HEAD':
+            return 'foreign'
+        if any(fnmatch.fnmatchcase(name, pattern) for pattern in MAIN_TREE_IGNORED):
+            return 'ignored'
+    return None
+
+
 def control_files(repo):
-    """Отпечатки файлов git, которые исполняют код или говорят git, где что лежит."""
+    """Отпечатки файлов git без вызова git: свои и чужие.
+
+    Свои (изменение — код 7): указатель `.git`, все файлы верхнего уровня каталога git этого
+    дерева и общего каталога (кроме состояния соседних сессий), `hooks/`, `info/`, `modules/`.
+    Чужие (изменение — предупреждение): `packed-refs`, HEAD основного дерева для связанного
+    worktree, управляющие файлы других `worktrees/*`.
+    """
+    own, foreign = {}, {}
     pointer = os.path.join(repo.work_tree, '.git')
-    marks = {pointer: file_mark(pointer, content=True)}
-    if marks[pointer] and stat.S_ISDIR(marks[pointer][0]):
+    own[pointer] = file_mark(pointer, content=True)
+    if own[pointer] and stat.S_ISDIR(own[pointer][0]):
         # Каталог .git основного дерева: важно, что его не подменили; содержимое — ниже.
-        marks[pointer] = marks[pointer][:2]
-    common = repo.common_dir
-    paths = [os.path.join(directory, name) for directory in {repo.git_dir, common}
-             for name in ('config', 'config.worktree')]
-    for directory in {repo.git_dir, common}:
+        own[pointer] = own[pointer][:2]
+    for directory in {repo.git_dir, repo.common_dir}:
+        shared = directory == repo.common_dir
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    continue
+                kind = shared_git_file(entry.name, repo.git_dir != repo.common_dir) if shared \
+                    else ('ignored' if entry.name.endswith('.lock') else None)
+                if kind != 'ignored':
+                    (foreign if kind else own)[entry.path] = file_mark(entry.path)
         for sub in ('hooks', 'info'):
-            paths += walk_entries(os.path.join(directory, sub))
-    with contextlib.suppress(OSError):
-        for name in os.listdir(os.path.join(common, 'worktrees')):
-            paths += [os.path.join(common, 'worktrees', name, part)
-                      for part in ('HEAD', 'gitdir', 'commondir', 'config.worktree')]
-    paths += walk_entries(os.path.join(common, 'modules'), skip_names={'objects'})
-    marks.update((path, file_mark(path)) for path in paths)
-    packed = os.path.join(common, 'packed-refs')
-    marks[packed] = file_mark(packed, content=True)
-    return marks
+            path = os.path.join(directory, sub)
+            mark = file_mark(path)
+            own[path] = mark[:2] if mark and stat.S_ISDIR(mark[0]) else mark
+            own.update((p, file_mark(p)) for p in walk_entries(path))
+    with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+        for name in os.listdir(os.path.join(repo.common_dir, 'worktrees')):
+            directory = os.path.join(repo.common_dir, 'worktrees', name)
+            if os.path.realpath(directory) != repo.git_dir:
+                foreign.update((path, file_mark(path)) for path in
+                               (os.path.join(directory, part) for part in FOREIGN_WORKTREE_FILES))
+    # Индекс и блокировки подмодулей перезаписывает обычный git status надпроекта.
+    own.update((path, file_mark(path)) for path in
+               walk_entries(os.path.join(repo.common_dir, 'modules'), skip_names={'objects'})
+               if os.path.basename(path) != 'index' and not path.endswith('.lock'))
+    return own, foreign
+
+
+def worktree_entries(listing):
+    """Блоки `git worktree list --porcelain` по разрешённому пути дерева."""
+    entries = {}
+    for block in listing.split(b'\n\n'):
+        first, _, _ = block.strip(b'\n').partition(b'\n')
+        if first.startswith(b'worktree '):
+            entries[os.path.realpath(os.fsdecode(first[len(b'worktree '):]))] = block.strip(b'\n')
+    return entries
 
 
 def git_state(repo):
-    """HEAD, его ветка, все refs и HEAD всех worktree."""
+    """Состояние git этого дерева и чужое: refs других веток и записи других worktree."""
+    branch = git(repo, 'symbolic-ref', '-q', 'HEAD', check=False).stdout.strip()
     refs = git(repo, 'for-each-ref', '--format=%(refname) %(objectname)').stdout
-    return {
+    refs = dict(line.split(b' ', 1) for line in refs.splitlines() if b' ' in line)
+    worktrees = worktree_entries(git(repo, 'worktree', 'list', '--porcelain').stdout)
+    own = {
         'HEAD': git(repo, 'rev-parse', '--verify', '-q', 'HEAD', check=False).stdout,
-        'ветка HEAD': git(repo, 'symbolic-ref', '-q', 'HEAD', check=False).stdout,
-        'refs': dict(line.split(b' ', 1) for line in refs.splitlines() if b' ' in line),
-        'worktree list': git(repo, 'worktree', 'list', '--porcelain').stdout,
+        'ветка HEAD': branch,
+        'ref ветки': refs.pop(branch, None),
+        'запись дерева в worktree list': worktrees.pop(repo.work_tree, None),
     }
+    return own, {'refs': refs, 'worktree': worktrees}
 
 
-def take_snapshot(repo, stamp):
+def take_snapshot(repo, stamp, run_dir):
     """Состояние до прогона fixer; сбой — Unavailable: Codex ещё не запускался."""
     try:
-        return Snapshot(control_files(repo), git_state(repo), stamp.stat().st_mtime_ns)
+        control, foreign_control = control_files(repo)
+        own_git, foreign_git = git_state(repo)
+        nested = set()
+        for _ in walk_entries(repo.work_tree, walk_skip(repo, run_dir), nested=nested):
+            pass
+        return Snapshot(control, foreign_control, own_git, foreign_git, nested,
+                        stamp.stat().st_mtime_ns)
     except (OSError, subprocess.CalledProcessError) as error:
         raise Unavailable(f'состояние дерева до прогона не снято: {shown(str(error))}') from error
+
+
+def walk_skip(repo, run_dir):
+    return {repo.git_dir, repo.common_dir, str(Path(run_dir).resolve())}
 
 
 def changed_marks(before, after):
@@ -548,19 +665,26 @@ def changed_marks(before, after):
 
 
 def changed_git_state(before, after):
-    problems = [f'{name} изменился' for name in ('HEAD', 'ветка HEAD', 'worktree list')
-                if before[name] != after[name]]
-    refs = changed_marks(before['refs'], after['refs'])
-    return problems + [f'ref изменён: {shown(name)}' for name in refs]
+    return [f'{name} изменился' for name in before if before[name] != after[name]]
 
 
-def changed_paths(work_tree, since_ns, skip):
-    """Файлы и симлинки дерева, изменённые не раньше since_ns; игнорируемые каталоги обходятся."""
-    changed = []
-    for path in walk_entries(work_tree, skip):
+def foreign_changes(before, after, foreign_control):
+    """Изменения чужих refs, записей worktree и их файлов git — для предупреждения."""
+    names = [f'ref {shown(name)}' for name in changed_marks(before['refs'], after['refs'])]
+    names += [f'worktree {shown(path)}'
+              for path in changed_marks(before['worktree'], after['worktree'])]
+    return names + [shown(path) for path in foreign_control]
+
+
+def changed_paths(work_tree, since_ns, skip, known_nested):
+    """Файлы и симлинки дерева, изменённые не раньше since_ns, и `.git` новых вложенных
+    деревьев; игнорируемые каталоги обходятся, существовавшие вложенные деревья — нет."""
+    changed, nested = [], set()
+    for path in walk_entries(work_tree, skip, nested=nested):
         info = os.lstat(path)
         if max(info.st_mtime_ns, info.st_ctime_ns) >= since_ns:
             changed.append(Path(path).relative_to(work_tree))
+    changed += [Path(path, '.git').relative_to(work_tree) for path in nested - known_nested]
     return changed
 
 
@@ -575,35 +699,188 @@ def ignored_paths(repo, paths):
 
 
 def unsafe_writes(repo, before, run_dir):
-    """Нарушения fixer. Изменены файлы управления git — сразу итог, git больше не запускается."""
-    control = changed_marks(before.control, control_files(repo))
-    if control:
-        return control + ['изменены файлы управления git — git после прогона не запускался']
-    problems = changed_git_state(before.git, git_state(repo))
-    changed = changed_paths(repo.work_tree, before.since_ns,
-                            {repo.git_dir, repo.common_dir, str(run_dir.resolve())})
+    """Нарушения fixer и предупреждения о чужих изменениях git.
+
+    Свои файлы управления git изменены или не прочитаны — сразу итог, git больше не запускается.
+    """
+    try:
+        control, foreign_control = control_files(repo)
+    except OSError as error:
+        return [f'файлы управления git не прочитаны: {error} — {GIT_NOT_RUN}'], []
+    changed_control = changed_marks(before.control, control)
+    if changed_control:
+        return changed_control + [f'изменены файлы управления git — {GIT_NOT_RUN}'], []
+    own_git, foreign_git = git_state(repo)
+    problems = changed_git_state(before.git, own_git)
+    warnings = foreign_changes(before.foreign_git, foreign_git,
+                               changed_marks(before.foreign_control, foreign_control))
+    changed = changed_paths(repo.work_tree, before.since_ns, walk_skip(repo, run_dir),
+                            before.nested)
     protected = [p for p in changed if PROTECTED_PARTS & set(p.parts)]
-    return problems + protected + ignored_paths(repo, [p for p in changed if p not in protected])
+    problems += protected + ignored_paths(repo, [p for p in changed if p not in protected])
+    return problems, warnings
+
+
+def become_subreaper():
+    """Linux: осиротевшие потомки Codex переходят к скрипту, а не к init, — их можно добить."""
+    if not sys.platform.startswith('linux'):
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        return libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
+    except (OSError, AttributeError):
+        return False
+
+
+def read_process(pid):
+    """Process из /proc/<pid>/stat или None, если процесса уже нет."""
+    try:
+        with open(f'/proc/{pid}/stat', 'rb') as stream:
+            data = stream.read()
+        fields = data[data.rindex(b')') + 2:].split()
+        return Process(fields[0].decode(), *map(int, fields[1:4]))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def child_pids(pid):
+    """Дети процесса по /proc/<pid>/task/*/children; None, если ядро их не отдаёт."""
+    try:
+        tasks = os.listdir(f'/proc/{pid}/task')
+    except FileNotFoundError:
+        return []
+    found = []
+    for task in tasks:
+        try:
+            with open(f'/proc/{pid}/task/{task}/children', 'rb') as stream:
+                found += [int(child) for child in stream.read().split()]
+        except FileNotFoundError:
+            if not os.path.exists(f'/proc/{pid}/task/{task}'):
+                continue
+            return None
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def descendants(root):
+    """Потомки root: pid → Process; None без /proc. Обход по children, иначе — весь /proc."""
+    if not os.path.isdir(f'/proc/{root}'):
+        return None
+    table, queue = {}, [root]
+    while queue:
+        children = child_pids(queue.pop())
+        if children is None:
+            return scan_descendants(root)
+        for pid in children:
+            if pid not in table and (info := read_process(pid)):
+                table[pid] = info
+                queue.append(pid)
+    return table
+
+
+def scan_descendants(root):
+    table = {int(name): info for name in os.listdir('/proc')
+             if name.isdigit() and (info := read_process(name))}
+    children = collections.defaultdict(list)
+    for pid, info in table.items():
+        children[info.ppid].append(pid)
+    found, queue = {}, list(children[root])
+    while queue:
+        pid = queue.pop()
+        found[pid] = table[pid]
+        queue += children[pid]
+    return found
+
+
+def group_alive(proc, table):
+    """Группа Codex ещё живёт: сам Codex или живой (не зомби) участник среди потомков."""
+    if proc.poll() is None:
+        return True
+    try:
+        os.killpg(proc.pid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    if table is None:
+        return True
+    return any(info.pgrp == proc.pid and info.state not in 'ZX' for info in table.values())
+
+
+def signal_group(pgid, signum):
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signum)
+
+
+def kill_descendants():
+    """Добивает потомков скрипта вне его сессии (команды Codex в своих группах и сессиях),
+    пока они не кончатся; возвращает pid выживших.
+
+    Без subreaper (не Linux) осиротевшие потомки уходят к init и здесь не видны.
+    """
+    me, session = os.getpid(), os.getsid(0)
+    live = []
+    for _ in range(REAP_ATTEMPTS):
+        table = descendants(me)
+        if table is None:
+            return []
+        family = {pid: info for pid, info in table.items() if info.session != session}
+        live = [pid for pid, info in family.items() if info.state not in 'ZX']
+        zombies = [pid for pid, info in family.items() if info.ppid == me and info.state in 'ZX']
+        if not live and not zombies:
+            return []
+        for pid in live:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+        for pid in zombies:
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+        time.sleep(0.02)
+    return live
+
+
+def stop_codex(proc):
+    """TERM группе Codex и до STOP_GRACE_SECONDS на выход (Codex гасит свои группы команд),
+    затем KILL; после — оставшиеся потомки скрипта. Возвращает pid выживших."""
+    signal_group(proc.pid, signal.SIGTERM)
+    deadline = time.monotonic() + STOP_GRACE_SECONDS
+    while time.monotonic() < deadline and group_alive(proc, descendants(os.getpid())):
+        time.sleep(STOP_POLL_SECONDS)
+    signal_group(proc.pid, signal.SIGKILL)
+    proc.wait()
+    return kill_descendants()
 
 
 def run_codex(command, cwd, prompt, log, timeout):
-    """Запускает codex exec; None — истёк таймаут. Группа процессов Codex гасится при любом
-    исходе: обычном выходе, таймауте и остановке скрипта сигналом."""
+    """Запускает codex exec: (код выхода или None по таймауту, pid выживших потомков).
+
+    Codex и его потомки гасятся при любом исходе: обычном выходе, таймауте и сигнале скрипта.
+    TERM, INT и HUP заблокированы от Popen до входа в try и на время остановки.
+    """
+    become_subreaper()
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
     try:
         proc = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE, stdout=log,
                                 stderr=subprocess.STDOUT, start_new_session=True,
-                                env=exec_environment())
+                                env=exec_environment(),
+                                preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK,
+                                                                          previous))
     except OSError as error:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
         raise Unavailable(f'codex exec не запустился: {error}') from error
+    returncode, survivors = None, []
     try:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
         proc.communicate(prompt.encode('utf-8'), timeout=timeout)
-        return proc.returncode
+        returncode = proc.returncode
     except subprocess.TimeoutExpired:
-        return None
+        pass
     finally:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait()
+        signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+        try:
+            survivors = stop_codex(proc)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+    return returncode, survivors
 
 
 def read_text(path):
@@ -664,7 +941,7 @@ def prepare_run_files(args, repo, prompt):
         except OSError as error:
             raise Unavailable(f'каталог прогона не записывается: {error}') from error
     try:
-        snapshot = take_snapshot(repo, stamp) if args.role == 'fix' else None
+        snapshot = take_snapshot(repo, stamp, run_dir) if args.role == 'fix' else None
     except Unavailable:
         log.close()
         raise
@@ -677,7 +954,7 @@ def command_run(args):
     last_message, log_path = run_dir / 'last.md', run_dir / 'log.txt'
     command = build_command(codex, args.role, model, args.effort, repo.work_tree, last_message)
     with log, stop_on_signals():
-        returncode = run_codex(command, repo.work_tree, prompt, log, args.timeout)
+        returncode, survivors = run_codex(command, repo.work_tree, prompt, log, args.timeout)
     for path in (last_message, log_path, run_dir / 'prompt.md'):
         with contextlib.suppress(OSError):
             path.chmod(0o600)
@@ -688,15 +965,25 @@ def command_run(args):
     print(f'итог: {last_message}')
     print(f'журнал: {log_path}')
     print(f'лимит Codex: было {before.used} %, стало {read_used_percent(codex)}')
+    alive = ([f'процессы Codex не остановлены: {", ".join(map(str, survivors))}']
+             if survivors else [])
     if snapshot is not None:
         try:
-            problems = unsafe_writes(repo, snapshot, run_dir)
+            problems, warnings = unsafe_writes(repo, snapshot, run_dir)
         except (OSError, subprocess.CalledProcessError) as error:
-            problems = [f'сверка записи не удалась: {error}']
+            problems, warnings = [f'сверка записи не удалась: {error}'], []
+        if warnings:
+            shown_part = '; '.join(warnings[:FOREIGN_SHOWN_MAX])
+            more = len(warnings) - FOREIGN_SHOWN_MAX
+            print('предупреждение: чужие refs изменились, проверь, что это не Codex: '
+                  + shown_part + (f' и ещё {more}' if more > 0 else ''))
+        problems = alive + problems
         if problems:
             print('fixer записал мимо git — откати правки Codex и отдай пачку агенту Claude:')
             print('\n'.join(f'  {shown(problem)}' for problem in problems))
             return EXIT_UNSAFE_WRITE
+    if alive:
+        print(f'предупреждение: {alive[0]}')
     return run_verdict(args.timeout, returncode, log_path, last_message)
 
 

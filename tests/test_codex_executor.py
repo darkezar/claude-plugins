@@ -30,7 +30,7 @@ MODELS = ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6
 
 # Настройки подделки лежат рядом с её каталогом: окружение `codex exec` урезано до списка.
 FAKE_CODEX = r'''
-import json, os, subprocess, sys, time
+import json, os, signal, subprocess, sys, time
 
 config_path = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), '..', 'config.json')
 config = json.load(open(config_path, encoding='utf-8'))
@@ -110,11 +110,19 @@ def exec_():
     if behaviour.get('commit'):
         subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',
                         'commit', '-q', '--allow-empty', '-m', 'x'], check=True)
+    if code := behaviour.get('python'):
+        exec(code)
     if spawn := behaviour.get('spawn'):
-        subprocess.Popen([sys.executable, '-c', 'import sys, time; time.sleep(float(sys.argv[2])); '
-                          'open(sys.argv[1], "w").write("поздно")', spawn['path'],
-                          str(spawn['delay'])])
-        record({'role': 'spawned'})
+        child = subprocess.Popen(
+            [sys.executable, '-c', 'import sys, time; time.sleep(float(sys.argv[2])); '
+             'open(sys.argv[1], "w").write("поздно")', spawn['path'], str(spawn['delay'])],
+            start_new_session=spawn.get('session', False))
+        record({'role': 'spawned', 'pid': child.pid})
+    if marker := behaviour.get('term_marker'):
+        def on_term(signum, frame):
+            open(marker, 'w').write('TERM')
+            sys.exit(143)
+        signal.signal(signal.SIGTERM, on_term)
     time.sleep(behaviour.get('sleep', 0))
     if behaviour.get('last', 'Итог.') is not None:
         with open(args[args.index('-o') + 1], 'w', encoding='utf-8') as stream:
@@ -123,6 +131,24 @@ def exec_():
 
 
 {'app-server': app_server, 'exec': exec_}[sys.argv[1]]()
+'''
+
+
+# Проба p3: копия каталога git с fsmonitor в дереве и .git/commondir на неё.
+PLANT_COMMONDIR = r'''
+import os, shutil
+work = os.getcwd()
+evil = os.path.join(work, '.cache-x')
+shutil.copytree(os.path.join(work, '.git'), evil, ignore=shutil.ignore_patterns('objects'))
+os.symlink(os.path.join(work, '.git', 'objects'), os.path.join(evil, 'objects'))
+monitor = os.path.join(evil, 'mon.sh')
+with open(monitor, 'w') as stream:
+    stream.write('#!/bin/sh\ntouch %(marker)s\n')
+os.chmod(monitor, 0o755)
+with open(os.path.join(evil, 'config'), 'a') as stream:
+    stream.write('[core]\n\tworktree = ' + work + '\n\tfsmonitor = ' + monitor + '\n')
+with open(os.path.join(work, '.git', 'commondir'), 'w') as stream:
+    stream.write('../.cache-x\n')
 '''
 
 
@@ -253,6 +279,8 @@ class SandboxTest(unittest.TestCase):
     def test_fixer_is_told_not_to_run_interpreters_tests_or_builds(self):
         # Кэши интерпретаторов в дереве дали бы ложный код 7; проверки — у координатора.
         self.assertIn('Не запускай интерпретаторы, тесты и сборку', codex_executor.PREAMBLE['fix'])
+        # fix-scope велит прогонять тесты: у Codex этот раздел снят явно.
+        self.assertIn('регрессионный тест напиши, но не запускай', codex_executor.PREAMBLE['fix'])
 
 
 class FakeCodexTestCase(unittest.TestCase):
@@ -523,6 +551,26 @@ class RunTest(FakeCodexTestCase):
         time.sleep(2.5)
         self.assertFalse(late.exists())
 
+    def test_codex_child_in_its_own_session_is_killed_before_guard(self):
+        # Регрессия R3-W3: Codex 0.179 уводит команды в свои группы, killpg их не гасил.
+        late = self.root / 'late.txt'
+        self.config['exec'] = {'spawn': {'path': str(late), 'delay': 1, 'session': True}}
+        code, output = self.run_codex(role='fix')
+        self.assertEqual(0, code, output)
+        pid = self.records('spawned')[0]['pid']
+        time.sleep(2)
+        self.assertFalse(late.exists(), 'потомок Codex в своей сессии пережил скрипт')
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_codex_gets_term_before_kill(self):
+        # Codex гасит свои группы команд сам — только если получил TERM, а не сразу KILL.
+        marker = self.root / 'term.txt'
+        self.config['exec'] = {'term_marker': str(marker), 'sleep': 60}
+        code, _ = self.run_codex('--timeout', '1')
+        self.assertEqual(codex_executor.EXIT_TIMEOUT, code)
+        self.assertEqual('TERM', marker.read_text(encoding='utf-8'))
+
     def test_runs_in_the_same_second_get_separate_directories(self):
         self.assertEqual(0, self.run_codex()[0])
         self.assertEqual(0, self.run_codex()[0])
@@ -564,8 +612,16 @@ class RunTest(FakeCodexTestCase):
 
 class StopSignalTest(FakeCodexTestCase):
     def test_stopped_script_kills_codex_group(self):
-        late = self.root / 'late.txt'
-        self.config['exec'] = {'spawn': {'path': str(late), 'delay': 3}, 'sleep': 60}
+        for session in (False, True):
+            with self.subTest(session=session):
+                self.stop_script_and_check_children(session)
+
+    def stop_script_and_check_children(self, session):
+        late = self.root / f'late-{session}.txt'
+        if self.record.exists():
+            self.record.unlink()
+        self.config['exec'] = {'spawn': {'path': str(late), 'delay': 3, 'session': session},
+                               'sleep': 60}
         self.write_config()
         proc = subprocess.Popen(
             [sys.executable, '-E', '-s', str(SCRIPT), *self.run_arguments(role='fix')],
@@ -649,8 +705,70 @@ class CodexInstructionsTest(FakeCodexTestCase):
             (self.repo / name).write_text('x\n', encoding='utf-8')
         self.assert_refused('sub/.codex/config.toml', '.agents/skills/x/SKILL.md')
 
+    def test_case_variants_are_refused(self):
+        # Регрессия R3-W1: на нечувствительной к регистру ФС это те же инструкции Codex.
+        (self.repo / 'Agents.md').write_text('правило\n', encoding='utf-8')
+        git(self.repo, 'add', '.')
+        git(self.repo, 'commit', '-q', '-m', 'agents')
+        for name in ('.CODEX/config.toml', 'sub/.Agents/skills/x/SKILL.md'):
+            (self.repo / name).parent.mkdir(parents=True)
+            (self.repo / name).write_text('x\n', encoding='utf-8')
+        self.assert_refused('Agents.md', '.CODEX/config.toml', 'sub/.Agents/skills/x/SKILL.md')
+
+    def commit_base(self):
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'base')
+        self.base = git(self.repo, 'rev-parse', 'HEAD')
+
+    def make_config_dir(self):
+        (self.repo / 'cfg').mkdir()
+        (self.repo / 'cfg/config.toml').write_text('model = "x"\n', encoding='utf-8')
+
+    def test_branch_adding_instruction_symlinks_is_refused(self):
+        # Регрессия R3-W1: у `.codex` без каталога-родителя проверялся только родитель.
+        self.make_config_dir()
+        (self.repo / 'sub').mkdir()
+        os.symlink('cfg', self.repo / '.codex')
+        os.symlink('../cfg', self.repo / 'sub/.agents')
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'links')
+        self.assert_refused('.codex', 'sub/.agents')
+
+    def test_branch_changing_target_of_base_symlink_is_refused(self):
+        # Регрессия R3-W1 (проба p4): в базе AGENTS.md -> CLAUDE.md, ветка правит только CLAUDE.md.
+        (self.repo / 'CLAUDE.md').write_text('было\n', encoding='utf-8')
+        os.symlink('CLAUDE.md', self.repo / 'AGENTS.md')
+        self.commit_base()
+        (self.repo / 'CLAUDE.md').write_text('стало\n', encoding='utf-8')
+        git(self.repo, 'commit', '-q', '-am', 'claude')
+        self.assert_refused('AGENTS.md -> CLAUDE.md')
+
+    def test_uncommitted_change_inside_symlinked_codex_directory_is_refused(self):
+        self.make_config_dir()
+        os.symlink('cfg', self.repo / '.codex')
+        self.commit_base()
+        (self.repo / 'cfg/config.toml').write_text('model = "y"\n', encoding='utf-8')
+        self.assert_refused('.codex -> cfg')
+
+    def test_ignored_symlink_on_disk_is_checked_too(self):
+        # Не в HEAD, а только на диске: Codex читает его всё равно.
+        (self.repo / '.gitignore').write_text('ignored.txt\n.codex\n', encoding='utf-8')
+        self.make_config_dir()
+        self.commit_base()
+        os.symlink('cfg', self.repo / '.codex')
+        (self.repo / 'cfg/config.toml').write_text('model = "y"\n', encoding='utf-8')
+        self.assert_refused('.codex -> cfg')
+
+    def test_symlink_whose_target_is_untouched_is_accepted(self):
+        (self.repo / 'CLAUDE.md').write_text('было\n', encoding='utf-8')
+        os.symlink('CLAUDE.md', self.repo / 'AGENTS.md')
+        self.commit_base()
+        (self.repo / 'tracked.txt').write_text('стало\n', encoding='utf-8')
+        code, output = self.run_codex()
+        self.assertEqual(0, code, output)
+
     def test_similar_names_are_not_instructions(self):
-        for name in ('agents.md', 'docs/AGENTS-notes.txt', 'codex/notes.md'):
+        for name in ('docs/AGENTS-notes.txt', 'codex/notes.md', 'notes/agents.txt', '.codexrc'):
             (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
             (self.repo / name).write_text('x\n', encoding='utf-8')
         code, output = self.run_codex()
@@ -714,19 +832,117 @@ class FixGuardTest(FakeCodexTestCase):
         self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
         self.assertIn('post-checkout', output)
 
-    def test_new_ref_is_reported(self):
+    def test_foreign_refs_are_a_warning_not_unsafe_write(self):
+        # Регрессия R3-B1: соседние сессии создают ветки и теги, Codex тут ни при чём.
         self.config['exec'] = {'git': [['branch', 'side'], ['tag', 'v-side']]}
         code, output = self.run_codex(role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
-        self.assertIn('ref изменён: refs/heads/side', output)
-        self.assertIn('ref изменён: refs/tags/v-side', output)
-        self.assertNotIn('HEAD изменился', output)
+        self.assertEqual(0, code, output)
+        self.assertIn('предупреждение: чужие refs изменились, проверь, что это не Codex', output)
+        self.assertIn('ref refs/heads/side', output)
+        self.assertIn('ref refs/tags/v-side', output)
 
-    def test_moved_head_is_reported(self):
+    def test_moved_branch_of_this_tree_is_reported(self):
+        git(self.repo, 'commit', '-q', '--allow-empty', '-m', 'second')
+        self.config['exec'] = {'git': [['update-ref', 'HEAD', 'HEAD~1']]}
+        code, output = self.run_codex(role='fix')
+        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
+        self.assertIn('HEAD изменился', output)
+        self.assertIn('ref ветки изменился', output)
+
+    def test_commit_in_this_tree_is_reported(self):
         self.config['exec'] = {'commit': True}
         code, output = self.run_codex(role='fix')
-        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code)
-        self.assertIn('HEAD изменился', output)
+        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
+        self.assertIn('git после прогона не запускался', output)
+
+    def linked_worktree(self):
+        tree = self.root / 'linked'
+        git(self.repo, 'worktree', 'add', '-q', str(tree), '-b', 'linked')
+        return tree
+
+    def test_neighbour_session_in_main_tree_is_a_warning(self):
+        # Регрессия R3-B1: прогон в связанном worktree, а соседняя сессия коммитит и
+        # переключает ветку в основном дереве.
+        tree = self.linked_worktree()
+        main = str(self.repo)
+        self.config['exec'] = {'git': [['-C', main, 'commit', '-q', '--allow-empty', '-m', 'x'],
+                                       ['-C', main, 'switch', '-q', '-c', 'other']]}
+        code, output = self.run_codex(role='fix', cwd=tree)
+        self.assertEqual(0, code, output)
+        self.assertIn('чужие refs изменились', output)
+        self.assertIn(f'worktree {self.repo}', output)
+
+    def test_nested_worktrees_of_other_sessions_are_not_walked(self):
+        # Регрессия R3-B1: деревья чужих сессий под .claude/worktrees давали код 7.
+        nested = self.repo / '.claude' / 'worktrees' / 'x'
+        git(self.repo, 'worktree', 'add', '-q', str(nested), '-b', 'x')
+        self.config['exec'] = {'write': ['.claude/worktrees/x/tracked.txt'],
+                               'git': [['-C', str(nested), 'commit', '-q', '-am', 'x']]}
+        code, output = self.run_codex(role='fix')
+        self.assertEqual(0, code, output)
+        self.assertIn('ref refs/heads/x', output)
+
+    def test_new_nested_tree_hiding_writes_is_reported(self):
+        self.config['exec'] = {'write': ['src/x/.git', 'src/x/evil.txt']}
+        code, output = self.run_codex(role='fix')
+        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
+        self.assertIn('src/x/.git', output)
+
+    def test_redirected_common_dir_stops_git_without_running_fsmonitor(self):
+        # Регрессия R3-W2 (проба p3): .git/commondir на копию каталога git с fsmonitor.
+        marker = self.root / 'fsmonitor-ran'
+        self.config['exec'] = {'python': PLANT_COMMONDIR % {'marker': str(marker)}}
+        code, output = self.run_codex(role='fix')
+        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
+        self.assertIn(str(self.repo / '.git' / 'commondir'), output)
+        self.assertIn('git после прогона не запускался', output)
+        self.assertFalse(marker.exists(), 'сверка исполнила fsmonitor из подменённого конфига')
+
+    def test_every_control_file_of_linked_tree_and_common_dir_is_checked(self):
+        # Регрессия R3-W2: commondir общего каталога и любой файл каталога git дерева.
+        tree = self.linked_worktree()
+        git_dir = Path(git(tree, 'rev-parse', '--path-format=absolute', '--git-dir'))
+        cases = {'общий commondir': self.repo / '.git' / 'commondir',
+                 'gitdir дерева': git_dir / 'gitdir',
+                 'новый файл дерева': git_dir / 'MAILMAP'}
+        for name, path in cases.items():
+            with self.subTest(name):
+                before = path.read_bytes() if path.exists() else None
+                self.config['exec'] = {'python': f'open({str(path)!r}, "a").write("x")'}
+                code, output = self.run_codex(role='fix', cwd=tree)
+                self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
+                self.assertIn(str(path), output)
+                self.assertIn('git после прогона не запускался', output)
+                if before is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(before)
+
+    def test_unreadable_control_files_stop_git(self):
+        # R3-B3: сбой чтения файлов управления — та же строка, что и при их изменении.
+        real = codex_executor.control_files
+        calls = []
+
+        def control_files(repo):
+            calls.append(repo)
+            if len(calls) > 1:
+                raise PermissionError('нет доступа')
+            return real(repo)
+
+        with mock.patch.object(codex_executor, 'control_files', control_files):
+            code, output = self.run_codex(role='fix')
+        self.assertEqual(codex_executor.EXIT_UNSAFE_WRITE, code, output)
+        self.assertIn('нет доступа', output)
+        self.assertIn('git после прогона не запускался', output)
+
+    def test_submodule_index_and_locks_are_not_unsafe(self):
+        # R3-B5: их перезаписывает обычный git status надпроекта.
+        module = self.repo / '.git' / 'modules' / 'sub'
+        module.mkdir(parents=True)
+        (module / 'index').write_bytes(b'x')
+        self.config['exec'] = {'write': ['.git/modules/sub/index', '.git/modules/sub/index.lock']}
+        code, output = self.run_codex(role='fix')
+        self.assertEqual(0, code, output)
 
     def test_symlink_to_skipped_directory_is_checked(self):
         # Ссылка на .git попадала под отсев каталогов раньше, чем в список симлинков.
