@@ -1356,35 +1356,254 @@ class TransferTest(FakeCodexTestCase):
         code, output = self.run_fix(write=['hooks/pre-commit.txt'])
         self.assertEqual(0, code, output)
 
-    def test_scripts_run_by_git_config_are_not_transferred(self):
-        """Фильтр, fsmonitor и программу подписи из конфигурации дерева исполнят git status,
-        git diff и коммит координатора — до того, как он прочтёт дифф."""
-        (self.repo / 'tools').mkdir()
+    def assert_config_protects(self, cases, reason='исполняется', payload='touch /tmp/marker'):
+        """Каждая запись (ключ, значение, путь): правка пути при этом ключе — код 7."""
+        (self.repo / 'tools').mkdir(exist_ok=True)
         for name in ('clean.sh', 'fsm.sh', 'sign.sh', 'other.sh'):
             (self.repo / 'tools' / name).write_text('#!/bin/sh\n', encoding='utf-8')
             (self.repo / 'tools' / name).chmod(0o755)
         git(self.repo, 'add', '-A')
         git(self.repo, 'commit', '-q', '-m', 'tools')
         before = self.tree_state()
-        cases = (('filter.x.clean', './tools/clean.sh', 'tools/clean.sh'),
-                 ('filter.Lfs.smudge', './tools/clean.sh --flag %f', 'tools/clean.sh'),
-                 ('filter.x.process', '"tools/clean.sh"', 'tools/clean.sh'),
-                 ('core.fsmonitor', 'tools/fsm.sh', 'tools/fsm.sh'),
-                 ('gpg.program', str(self.repo / 'tools/sign.sh'), 'tools/sign.sh'),
-                 ('gpg.ssh.program', 'tools/../tools/sign.sh', 'tools/sign.sh'),
-                 ('gpg.x509.program', '~/repo/tools/sign.sh', 'tools/sign.sh'))
         for key, value, path in cases:
             with self.subTest(key=key, value=value):
                 git(self.repo, 'config', key, value)
                 self.config['exec'] = {
-                    'python': f'open("{path}", "a").write("touch /tmp/marker\\n")\n'}
+                    'python': f'import os\nos.makedirs(os.path.dirname("{path}"), exist_ok=True)\n'
+                              f'open("{path}", "a").write("{payload}\\n")\n'}
                 try:
                     code, output = self.run_codex(role='fix', env={'HOME': str(self.root)})
                 finally:
                     git(self.repo, 'config', '--unset', key)
+                section, _, rest = key.partition('.')
+                subsection, dot, variable = rest.rpartition('.')
+                canonical = f'{section.lower()}.{subsection}{dot}{variable.lower()}'
                 self.assert_rejected(code, output,
-                                     f'{path}: исполняется git по конфигурации ({key})')
+                                     f'{path}: {reason} git по конфигурации ({canonical})')
                 self.assertEqual(before, self.tree_state())
+
+    def test_scripts_run_by_git_config_are_not_transferred(self):
+        """Фильтр, fsmonitor и программу подписи из конфигурации дерева исполнят git status,
+        git diff и коммит координатора."""
+        self.assert_config_protects((
+            ('filter.x.clean', './tools/clean.sh', 'tools/clean.sh'),
+            ('filter.Lfs.smudge', './tools/clean.sh --flag %f', 'tools/clean.sh'),
+            ('filter.x.process', '"tools/clean.sh"', 'tools/clean.sh'),
+            ('core.fsmonitor', 'tools/fsm.sh', 'tools/fsm.sh'),
+            ('gpg.program', str(self.repo / 'tools/sign.sh'), 'tools/sign.sh'),
+            ('gpg.ssh.program', 'tools/../tools/sign.sh', 'tools/sign.sh'),
+            ('gpg.x509.program', '~/repo/tools/sign.sh', 'tools/sign.sh')))
+
+    def test_scripts_run_by_push_rebase_merge_or_editor_are_not_transferred(self):
+        """Помощник учётных данных, ssh, askpass, редакторы, драйвер слияния и upload-pack —
+        их исполнят push, rebase, merge и коммит без -m координатора."""
+        self.assert_config_protects((
+            ('credential.helper', '!./tools/other.sh get', 'tools/other.sh'),
+            ('credential.https://example.invalid.helper', str(self.repo / 'tools/other.sh'),
+             'tools/other.sh'),
+            ('core.sshCommand', './tools/other.sh -v', 'tools/other.sh'),
+            ('core.askPass', 'tools/other.sh', 'tools/other.sh'),
+            ('core.editor', '~/repo/tools/other.sh --wait', 'tools/other.sh'),
+            ('sequence.editor', 'tools/other.sh', 'tools/other.sh'),
+            ('merge.ours.driver', './tools/other.sh %O %A %B', 'tools/other.sh'),
+            ('remote.origin.uploadpack', './tools/other.sh', 'tools/other.sh'),
+            ('remote.origin.receivepack', 'tools/other.sh', 'tools/other.sh')))
+
+    def test_files_read_as_git_config_or_rules_are_not_transferred(self):
+        """Включаемая конфигурация и файлы атрибутов и игнорирования в дереве: правка добавила бы
+        фильтр со скриптом или спрятала правки от git status и git diff."""
+        (self.repo / 'conf').mkdir()
+        (self.repo / 'conf/gitconfig').write_text('[include]\n\tpath = nested.cfg\n',
+                                                  encoding='utf-8')
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'conf')
+        self.assert_config_protects((
+            ('include.path', '../conf/gitconfig', 'conf/gitconfig'),
+            ('include.path', '../conf/gitconfig', 'conf/nested.cfg'),
+            ('includeIf.gitdir:/nowhere/.path', '../conf/when.cfg', 'conf/when.cfg'),
+            ('includeIf.onbranch:main.path', str(self.repo / 'conf/branch.cfg'),
+             'conf/branch.cfg'),
+            ('core.attributesFile', 'conf/attributes', 'conf/attributes'),
+            ('core.excludesFile', '~/repo/conf/ignore', 'conf/ignore')),
+            reason='читается', payload='[filter \\"x\\"]\\n\\tclean = ./tools/x.sh')
+
+    def test_config_files_outside_tree_protect_nothing(self):
+        (self.repo / 'conf').mkdir()
+        (self.repo / 'conf/x.cfg').write_text('x\n', encoding='utf-8')
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'conf')
+        for key, value in (('include.path', str(self.outside / 'x.cfg')),
+                           ('include.path', 'x.cfg'),
+                           ('core.excludesFile', str(self.outside / 'ignore'))):
+            with self.subTest(key=key, value=value):
+                git(self.repo, 'config', key, value)
+                try:
+                    code, output = self.run_fix(write=['conf/x.cfg', 'x.cfg'])
+                finally:
+                    git(self.repo, 'config', '--unset', key)
+                    git(self.repo, 'checkout', '-q', '--', 'conf/x.cfg')
+                    (self.repo / 'x.cfg').unlink(missing_ok=True)
+                self.assertEqual(0, code, output)
+
+    def test_program_names_without_slash_are_searched_in_path_not_in_tree(self):
+        """`gpg`, `python`, `vim` git ищет в PATH: каталог с тем же именем в корне дерева не
+        защищается, иначе любая его правка — ложный код 7."""
+        for key, value, path in (('gpg.program', 'gpg', 'gpg/k.txt'),
+                                 ('filter.a.smudge', 'python -m nbstripout', 'python/x.py'),
+                                 ('core.editor', 'vim', 'vim/x.txt'),
+                                 ('credential.helper', 'tools/x.sh', 'tools/x.sh'),
+                                 ('core.fsmonitor', 'fsm', 'fsm')):
+            with self.subTest(key=key, value=value):
+                git(self.repo, 'config', key, value)
+                try:
+                    code, output = self.run_fix(write=[path])
+                finally:
+                    git(self.repo, 'config', '--unset', key)
+                self.assertEqual(0, code, output)
+                top = self.repo / path.split('/')[0]
+                if top.is_dir():
+                    shutil.rmtree(top)
+                else:
+                    top.unlink()
+        self.assertIsNone(codex_executor.command_path('gpg.program', 'gpg'))
+        self.assertEqual('./tools/x.sh', codex_executor.command_path('filter.x.clean',
+                                                                     './tools/x.sh --flag'))
+
+    def diff_of(self, output):
+        """Путь и текст transfer.diff из строки «дифф переноса» вывода."""
+        [line] = [line for line in output.splitlines() if line.startswith('дифф переноса')]
+        path = Path(line.rpartition(': ')[2])
+        return path, path.read_text(encoding='utf-8')
+
+    def test_transfer_diff_shows_bytes_that_git_filters_and_ident_hide(self):
+        """С `ident` и фильтром, вырезающим строки, git diff правку не показывает; transfer.diff
+        пишется по байтам до и после переноса, без git."""
+        (self.repo / '.gitattributes').write_text('*.sh ident\ntracked.txt filter=strip\n',
+                                                  encoding='utf-8')
+        (self.repo / 'run.sh').write_text('true $Id$\n', encoding='utf-8')
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'attrs')
+        git(self.repo, 'config', 'filter.strip.clean', 'sed /PWN/d')
+        code, output = self.run_fix(
+            python='open("run.sh", "w").write("true $Id: ; touch PWN ; $\\n")\n'
+                   'open("tracked.txt", "a").write("touch PWN\\n")\n')
+        self.assertEqual(0, code, output)
+        path, text = self.diff_of(output)
+        self.assertEqual(self.run_dirs()[0] / 'transfer.diff', path)
+        self.assertEqual(0o600, stat.S_IMODE(path.stat().st_mode))
+        self.assertIn('=== изменён: run.sh\n--- a/run.sh\n+++ b/run.sh\n@@ -1 +1 @@\n'
+                      '-true $Id$\n+true $Id: ; touch PWN ; $\n', text)
+        self.assertIn('@@ -1 +1,2 @@\n было\n+touch PWN\n', text)
+        shown_by_git = git(self.repo, '-c', 'core.fsmonitor=false', 'diff', '--text',
+                           '--no-textconv', '--no-ext-diff')
+        self.assertNotIn('touch PWN', shown_by_git, 'git diff прячет правку — проверка без смысла')
+
+    def test_transfer_diff_shows_new_deleted_binary_oversized_and_invisible_content(self):
+        with mock.patch.object(codex_executor, 'DIFF_SIDE_LIMIT', 64):
+            code, output = self.run_fix(python=(
+                'import os\nos.remove("pkg/only.txt")\n'
+                'os.makedirs("src")\nopen("src/new.py", "w").write("a\\nb")\n'
+                'open("src/empty.txt", "w")\n'
+                'open("bin.dat", "wb").write(b"\\0\\1")\n'
+                'open("tracked.txt", "a").write("x" * 100)\n'
+                'open("notes.txt", "wb").write(b"\\x1b[2Jok\\r\\n\\xff\\t\\xe2\\x80\\xae\\n")\n'
+                'open("we\\nird.txt", "w").write("w\\n")\n'))
+        self.assertEqual(0, code, output)
+        _, text = self.diff_of(output)
+        self.assertTrue(text.startswith('# Дифф переноса review-kit'))
+        self.assertIn('=== удалён: pkg/only.txt\n--- a/pkg/only.txt\n+++ /dev/null\n'
+                      '@@ -1 +0,0 @@\n-один\n', text)
+        self.assertIn('=== новый: src/new.py\n--- /dev/null\n+++ b/src/new.py\n@@ -0,0 +1,2 @@\n'
+                      '+a\n+b\n\\ No newline at end of file\n', text)
+        self.assertIn('=== новый: src/empty.txt\n--- /dev/null\n+++ b/src/empty.txt\n'
+                      '(пустой файл)\n', text)
+        self.assertIn('=== новый: bin.dat\nсодержимое не показано: двоичный (байт NUL); было: нет; '
+                      'стало: 2 байт, sha256 ', text)
+        self.assertIn('=== изменён: tracked.txt\nсодержимое не показано: больше ', text)
+        self.assertIn('было: 9 байт, sha256 ', text)
+        self.assertIn('=== изменён: notes.txt\n', text)
+        self.assertIn('+\\x1b[2Jok\\x0d\n+\\xff\t\\u202e\n', text)
+        self.assertIn('=== новый: we\\x0aird.txt\n', text)
+        self.assertIn('содержимое не показано в transfer.diff (двоичные или больше лимита) — '
+                      'прочитай эти файлы сам до любой команды git: bin.dat, tracked.txt', output)
+
+    def test_transfer_diff_over_total_limit_is_summarized_not_truncated(self):
+        limit = len(codex_executor.DIFF_HEADER.encode('utf-8')) + 100
+        with mock.patch.object(codex_executor, 'DIFF_TOTAL_LIMIT', limit):
+            code, output = self.run_fix(python='open("a.txt", "w").write("a\\n" * 100)\n'
+                                               'open("b.txt", "w").write("b\\n" * 100)\n')
+        self.assertEqual(0, code, output)
+        _, text = self.diff_of(output)
+        self.assertNotIn('+a\n', text)
+        self.assertIn('=== новый: a.txt\nсодержимое не показано: transfer.diff больше ', text)
+        self.assertIn('=== новый: b.txt\nсодержимое не показано: transfer.diff больше ', text)
+        self.assertIn('прочитай эти файлы сам до любой команды git: a.txt, b.txt', output)
+
+    def test_unwritten_transfer_diff_rolls_back_the_transfer(self):
+        before = self.tree_state()
+        with mock.patch.object(codex_executor.TransferDiff, 'write',
+                               side_effect=OSError('нет места')):
+            code, output = self.run_fix(write=['tracked.txt', 'src/new.py'])
+        self.assertEqual(codex_executor.EXIT_REJECTED, code, output)
+        self.assertIn('перенос прерван: transfer.diff не записан: нет места', output)
+        self.assertIn('перенесённое до сбоя откачено — ничего не перенесено', output)
+        self.assertEqual(before, self.tree_state())
+        self.assertNotIn('снимок «после»', output)
+
+    def test_snapshot_command_runs_no_filter_of_the_tree(self):
+        """Правка скрипта, который фильтр запускает через оболочку, переносится, и обычный
+        git status координатора исполнил бы её; напечатанный снимок фильтров не исполняет."""
+        (self.repo / 'tools').mkdir()
+        (self.repo / 'tools/x.sh').write_text(f'touch {self.root}/ran\ncat\n', encoding='utf-8')
+        (self.repo / 'tools/x.sh').chmod(0o755)
+        (self.repo / '.gitattributes').write_text('data.txt filter=x\nlog.txt filter=p\n',
+                                                  encoding='utf-8')
+        (self.repo / 'data.txt').write_text('данные\n', encoding='utf-8')
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'filter')
+        git(self.repo, 'config', 'filter.x.required', 'true')
+        git(self.repo, 'config', 'filter.p.process', 'sh tools/x.sh')
+        git(self.repo, 'config', 'filter.p.required', 'true')
+        pwn, ran = self.root / 'PWN', self.root / 'ran'
+        for form in ('sh tools/x.sh', "sh -c './tools/x.sh'", 'env ./tools/x.sh',
+                     'exec ./tools/x.sh', 'X=1 ./tools/x.sh'):
+            with self.subTest(form):
+                git(self.repo, 'config', 'filter.x.clean', form)
+                try:
+                    code, output = self.run_fix(
+                        python=f'open("tools/x.sh", "w").write("touch {pwn}\\ncat\\n")\n')
+                    self.assertEqual(0, code, output)
+                    _, text = self.diff_of(output)
+                    self.assertIn(f'-touch {ran}\n+touch {pwn}\n', text)
+                    [line] = [line for line in output.splitlines() if line.startswith('снимок')]
+                    command = line.partition(': ')[2]
+                    self.assertIn('-c filter.x.clean= -c filter.x.smudge= -c filter.x.process= '
+                                  '-c filter.x.required=false', command)
+                    self.assertIn('-c filter.p.process=', command)
+                    ran.unlink(missing_ok=True)
+                    stamp = (self.repo / 'data.txt').stat().st_mtime + 5
+                    os.utime(self.repo / 'data.txt', (stamp, stamp))
+                    snapshot = subprocess.run(['sh', '-c', command], cwd=self.repo,
+                                              capture_output=True)
+                    self.assertEqual(0, snapshot.returncode, snapshot.stderr)
+                    self.assertIn(b' M tools/x.sh\0', snapshot.stdout)
+                    self.assertNotIn(b'data.txt', snapshot.stdout)
+                    self.assertFalse(pwn.exists() or ran.exists(), 'снимок исполнил фильтр дерева')
+                    subprocess.run(['git', 'status', '--porcelain'], cwd=self.repo,
+                                   capture_output=True)
+                    self.assertTrue(pwn.exists(), 'обычный git status фильтр не исполнил — '
+                                                  'проверка без смысла')
+                finally:
+                    pwn.unlink(missing_ok=True)
+                    git(self.repo, 'checkout', '-q', '--', 'tools/x.sh')
+
+    def test_snapshot_is_not_printed_for_filter_name_inexpressible_in_git_c(self):
+        git(self.repo, 'config', 'filter.a=b.clean', 'cat')
+        code, output = self.run_fix(write=['tracked.txt'])
+        self.assertEqual(0, code, output)
+        self.assertIn('снимок «после» не напечатан: драйвер filter.a=b не выключить через git -c',
+                      output)
+        self.assertNotIn('status --porcelain', output)
 
     def test_config_commands_outside_tree_or_flags_protect_nothing(self):
         (self.repo / 'tools').mkdir()

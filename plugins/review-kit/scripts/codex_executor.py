@@ -12,6 +12,7 @@ import collections
 import contextlib
 import ctypes
 import datetime
+import difflib
 import errno
 import fnmatch
 import hashlib
@@ -64,10 +65,17 @@ MAX_LINK_DEPTH = 40
 # файлы, которые Claude Code загружает как инструкции и серверы MCP.
 TRANSFER_PROTECTED = frozenset({'.claude', '.codex', '.agents'})
 TRANSFER_PROTECTED_NAMES = frozenset({'claude.md', 'claude.local.md', '.mcp.json'})
-# Ключи конфигурации дерева, значение которых git исполняет командой: фильтры и fsmonitor —
-# уже в git status и git diff координатора до чтения диффа, программы подписи — в его коммите.
-EXECUTED_CONFIG_KEYS = (r'^(filter\..+\.(clean|smudge|process)|core\.fsmonitor'
-                        r'|gpg\.(.+\.)?program|gpg\.ssh\.defaultkeycommand)$')
+# Ключи конфигурации дерева, значение которых git исполняет командой: фильтры и fsmonitor — в
+# git status, git diff и проверках, остальные — в коммите, push, rebase и merge координатора.
+# Граница — transfer.diff, который координатор читает до них; эти пути — дополнительный слой.
+EXECUTED_CONFIG_KEYS = (r'^(filter\..+\.(clean|smudge|process)|core\.(fsmonitor|sshcommand|askpass'
+                        r'|editor)|sequence\.editor|gpg\.(.+\.)?program|gpg\.ssh\.defaultkeycommand'
+                        r'|credential\.(.+\.)?helper|merge\..+\.driver'
+                        r'|remote\..+\.(uploadpack|receivepack))$')
+# Ключи, по которым git читает файл как свою конфигурацию или правила атрибутов и игнорирования.
+READ_CONFIG_KEYS = (r'^(include\.path|includeif\..+\.path|core\.attributesfile'
+                    r'|core\.excludesfile)$')
+CREDENTIAL_HELPER = re.compile(r'credential\.(.+\.)?helper')
 # Значения core.fsmonitor, которые git читает как флаг встроенного монитора, а не как путь.
 FSMONITOR_FLAGS = frozenset({'', 'true', 'false', 'yes', 'no', 'on', 'off'})
 COPY_DIR_NAME = 'tree'
@@ -78,6 +86,18 @@ NEW_FILE_MODE = 0o644
 # Больше этого файл копии не читается и не переносится: разреженный файл в десятки гигабайт
 # fixer создаёт без места на диске, а чтение целиком съело бы память общего сервера.
 MAX_TRANSFER_BYTES = 64 * 2 ** 20
+# Дифф переноса: файл с любой стороной больше DIFF_SIDE_LIMIT или блок сверх DIFF_TOTAL_LIMIT
+# всего диффа показывается сводкой (размер, sha256), а путь печатается — «прочитай сам».
+DIFF_NAME = 'transfer.diff'
+DIFF_SIDE_LIMIT = 512 * 2 ** 10
+DIFF_TOTAL_LIMIT = 8 * 2 ** 20
+DIFF_HEADER = """\
+# Дифф переноса review-kit: байты файлов настоящего дерева до и после переноса, без git —
+# фильтры, атрибуты (ident, eol, working-tree-encoding, -diff, LFS), textconv и внешний diff
+# не применялись. Управляющие и невидимые символы (кроме табуляции) и недекодируемые байты
+# показаны как \\xNN, \\uNNNN или \\UNNNNNNNN: строки «-» и «+», которые выглядят одинаково,
+# различаются такими символами.
+"""
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -1034,15 +1054,40 @@ def tree_parts(repo, path):
     return found
 
 
+def command_path(key, value):
+    """Путь программы, которую git запустит по значению ключа EXECUTED_CONFIG_KEYS, или None.
+
+    Берётся первое слово команды. Слово без `/` и не с `~` git ищет в PATH (`gpg`, `python`) —
+    не путь. Флаг у core.fsmonitor и незакрытая кавычка — не путь. credential.helper без `!` —
+    подкоманда `git credential-<значение>`, если значение не абсолютный путь.
+    """
+    value = value.strip()
+    if key == 'core.fsmonitor' and (value.casefold() in FSMONITOR_FLAGS
+                                    or value.lstrip('+-').isdigit()):
+        return None
+    if CREDENTIAL_HELPER.fullmatch(key):
+        if value.startswith('!'):
+            value = value[1:]
+        elif not os.path.isabs(value):
+            return None
+    try:
+        command = shlex.split(value)
+    except ValueError:
+        return None
+    if not command or '/' not in command[0] and not command[0].startswith('~'):
+        return None
+    return os.path.expanduser(command[0])
+
+
 def executed_paths(repo):
     """Пути внутри дерева, которые исполнит git настоящего дерева: (части пути casefold, причина).
 
-    Каталог core.hooksPath (последнее значение); первый токен команды в ключах
-    EXECUTED_CONFIG_KEYS (все значения; флаг у core.fsmonitor и ошибка разбора — не путь).
-    Относительный путь — от корня дерева, `~` раскрывается. Дополнительный слой, а не граница:
-    исходники хуков вне каталога хуков (`.husky/pre-commit` при husky v9,
-    `.pre-commit-config.yaml`, `lefthook.yml`) и скрипт, который команда фильтра передаёт
-    интерпретатору аргументом (`python3 tools/x.py`), переносятся — их читает координатор.
+    Каталог core.hooksPath (последнее значение); программа по command_path в ключах
+    EXECUTED_CONFIG_KEYS (все значения). Относительный путь — от корня дерева, `~` раскрывается.
+    Дополнительный слой, а не граница: исходники хуков вне каталога хуков (`.husky/pre-commit`
+    при husky v9, `.pre-commit-config.yaml`, `lefthook.yml`) и скрипт, который команда передаёт
+    оболочке или интерпретатору (`sh tools/x.sh`, `env ./x.sh`), переносятся — их правку
+    координатор читает в transfer.diff до любой команды git.
     """
     found = []
     hooks = tree_config(repo, '--type=path', '--get-all', 'core.hooksPath')
@@ -1052,24 +1097,66 @@ def executed_paths(repo):
                   for parts in tree_parts(repo, path)]
     for item in tree_config(repo, '--get-regexp', EXECUTED_CONFIG_KEYS):
         key, _, value = os.fsdecode(item).partition('\n')
-        if key == 'core.fsmonitor' and (value.strip().casefold() in FSMONITOR_FLAGS
-                                        or value.strip().lstrip('+-').isdigit()):
+        if (program := command_path(key, value)) is None:
             continue
-        try:
-            command = shlex.split(value)
-        except ValueError:
-            continue
-        if not command:
-            continue
-        path = os.path.join(repo.work_tree, os.path.expanduser(command[0]))
         found += [(parts, f'исполняется git по конфигурации ({shown(key)})')
+                  for parts in tree_parts(repo, os.path.join(repo.work_tree, program))]
+    return found
+
+
+def read_config_paths(repo):
+    """Файлы внутри дерева, которые git настоящего дерева читает как свою конфигурацию или
+    правила по READ_CONFIG_KEYS: (части пути casefold, причина).
+
+    Относительный путь include — от каталога файла конфигурации, где он записан (у локальной —
+    от каталога git), core.attributesFile и core.excludesFile — от корня дерева; `~`
+    раскрывается. Условие includeIf не проверяется: оно может стать истинным позже.
+    """
+    result = git(repo, 'config', '-z', '--show-scope', '--show-origin', '--get-regexp',
+                 READ_CONFIG_KEYS, check=False)
+    if result.returncode not in (0, 1):
+        raise subprocess.CalledProcessError(result.returncode, 'git config', stderr=result.stderr)
+    fields = result.stdout.split(b'\0')
+    found = []
+    for scope, origin, item in zip(fields[::3], fields[1::3], fields[2::3]):
+        key, _, value = os.fsdecode(item).partition('\n')
+        if scope == b'command' or not value:
+            continue
+        base = repo.work_tree
+        if key.startswith('include') and origin.startswith(b'file:'):
+            base = os.path.dirname(os.path.join(repo.work_tree, os.fsdecode(origin[5:])))
+        path = os.path.join(base, os.path.expanduser(value))
+        found += [(parts, f'читается git по конфигурации ({shown(key)})')
                   for parts in tree_parts(repo, path)]
     return found
 
 
+def snapshot_command(repo):
+    """Строка вывода с командой снимка «после» для координатора: git с GIT_SAFE_OPTIONS и
+    выключенными драйверами filter.* конфигурации дерева (clean, smudge и process пустые,
+    required=false) — ни один фильтр не исполняется. Имя драйвера, которое не выразить в
+    `git -c` (`=`, непечатаемые или недекодируемые символы), — строка отказа без команды."""
+    names = []
+    for item in tree_config(repo, '--name-only', '--get-regexp', r'^filter\..+\.'):
+        key = os.fsdecode(item)
+        name = key[len('filter.'):key.rindex('.')]
+        if '=' in name or not name.isprintable():
+            return (f'снимок «после» не напечатан: драйвер filter.{visible(name)} не выключить '
+                    f'через git -c — сними снимок обычной командой только после чтения {DIFF_NAME}')
+        names.append(name)
+    parts = ['git', *GIT_SAFE_OPTIONS]
+    for name in dict.fromkeys(names):
+        parts += [option for key in ('clean', 'smudge', 'process')
+                  for option in ('-c', f'filter.{name}.{key}=')]
+        parts += ['-c', f'filter.{name}.required=false']
+    parts += ['status', '--porcelain=v1', '-z', '-uall', '--no-renames']
+    return 'снимок «после» (в корне дерева, фильтры git выключены): ' + shlex.join(parts)
+
+
 def protected_reason(relative, executed=()):
     """Почему путь нельзя переносить из копии (или None): git, инструкции и настройки агентов,
-    пути, которые исполнит git (executed — из executed_paths)."""
+    пути, которые исполнит или прочтёт как конфигурацию git (executed — из executed_paths и
+    read_config_paths)."""
     parts = os.fsdecode(relative).casefold().split('/')
     if any(part.startswith('.git') for part in parts):
         return 'путь git (.git, .gitignore, .gitattributes, .gitmodules, .github и т. п.)'
@@ -1187,10 +1274,10 @@ def transfer_plan(repo, copy, manifest):
     """План переноса (путь → 'write' или 'delete'), нарушения политики и неперенесённое."""
     plan, problems, skipped = {}, [], []
     copy = os.fsencode(copy)
-    executed = executed_paths(repo)
+    guarded = executed_paths(repo) + read_config_paths(repo)
     for relative, (old, info) in sorted(copy_changes(copy, manifest).items()):
         name = shown(relative)
-        if reason := protected_reason(relative, executed):
+        if reason := protected_reason(relative, guarded):
             problems.append(f'{name}: {reason}')
         elif (info is not None and not stat.S_ISREG(info.st_mode)
               or old is not None and old.kind == 'link'):
@@ -1258,7 +1345,7 @@ class Step:
 
 def transfer_one(root, copy, step):
     """Переносит один путь и записывает в step, как его откатить; расхождение с копией
-    в последний момент — Blocked с причиной."""
+    в последний момент — Blocked с причиной. Возвращает записанные байты (None — удаление)."""
     parts = step.relative.split(b'/')
     with directory_chain(root, parts[:-1], create=step.action == 'write',
                          created=step.created) as fds:
@@ -1274,6 +1361,7 @@ def transfer_one(root, copy, step):
         mode = NEW_FILE_MODE & ~current_umask() if step.old is None else found[1]
         write_file(fds[-1], parts[-1], data, mode, replace=step.old is not None)
         step.applied, step.written = True, digest(data)
+        return data
 
 
 def undo_one(root, step):
@@ -1297,33 +1385,153 @@ def undo_one(root, step):
         remove_empty_parents(fds, parts, set(step.created))
 
 
-def transfer(repo, copy, manifest, plan):
-    """Переносит план в настоящее дерево целиком или никак: сбой откатывает перенесённое.
+def escaped(char):
+    """Символ как \\xNN, \\uNNNN или \\UNNNNNNNN; недекодируемый байт (surrogateescape) — \\xNN."""
+    code = ord(char)
+    if 0xdc80 <= code <= 0xdcff:
+        return f'\\x{code - 0xdc00:02x}'
+    if code < 0x100:
+        return f'\\x{code:02x}'
+    return f'\\u{code:04x}' if code < 0x10000 else f'\\U{code:08x}'
+
+
+def visible(text, keep=''):
+    """Текст, в котором непечатаемые символы (управляющие, невидимые, разделители строк,
+    недекодируемые байты), кроме keep, заменены по escaped."""
+    probe = text
+    for char in keep:
+        probe = probe.replace(char, ' ')
+    if probe.isprintable():
+        return text
+    return ''.join(char if char in keep or char.isprintable() else escaped(char) for char in text)
+
+
+def diff_lines(data):
+    """Строки файла для сравнения (surrogateescape — без потерь): с '\\n', кроме последней строки
+    файла без перевода строки; None — пустой список."""
+    if not data:
+        return []
+    parts = data.decode('utf-8', 'surrogateescape').split('\n')
+    lines = [part + '\n' for part in parts[:-1]]
+    return lines + [parts[-1]] if parts[-1] else lines
+
+
+def diff_line(prefix, line):
+    """Строка hunk: префикс, текст по visible (табуляция остаётся) и перевод строки; у последней
+    строки файла без перевода — пометка, как у git."""
+    if line.endswith('\n'):
+        return prefix + visible(line[:-1], keep='\t') + '\n'
+    return prefix + visible(line, keep='\t') + '\n\\ No newline at end of file\n'
+
+
+def side_summary(label, data, missing):
+    if data is None:
+        return f'{label}: {missing}'
+    return f'{label}: {len(data)} байт, sha256 {digest(data)}'
+
+
+def diff_block(relative, old, new):
+    """Блок transfer.diff одного файла по байтам до и после (None — файла нет): заголовок и
+    hunks по строкам целиком; двоичный (байт NUL) или с любой стороной больше DIFF_SIDE_LIMIT —
+    сводка без содержимого. Возвращает (текст, показано ли содержимое)."""
+    name = visible(os.fsdecode(relative))
+    kind = 'новый' if old is None else 'удалён' if new is None else 'изменён'
+    head = f'=== {kind}: {name}\n'
+    sides = [data for data in (old, new) if data is not None]
+    reason = None
+    if any(len(data) > DIFF_SIDE_LIMIT for data in sides):
+        reason = f'больше {DIFF_SIDE_LIMIT / 2 ** 10:g} КиБ — прочитай файл сам'
+    elif any(b'\0' in data for data in sides):
+        reason = 'двоичный (байт NUL)'
+    if reason:
+        return head + diff_summary(old, new, reason), False
+    lines = [head, '--- /dev/null\n' if old is None else f'--- a/{name}\n',
+             '+++ /dev/null\n' if new is None else f'+++ b/{name}\n']
+    before, after = diff_lines(old), diff_lines(new)
+    if not before and not after:
+        lines.append('(пустой файл)\n')
+    for index, line in enumerate(difflib.unified_diff(before, after, lineterm='\n')):
+        if index >= 2:
+            lines.append(line if line.startswith('@@') else diff_line(line[0], line[1:]))
+    return ''.join(lines), True
+
+
+def diff_summary(old, new, reason):
+    return (f'содержимое не показано: {reason}; {side_summary("было", old, "нет")}; '
+            f'{side_summary("стало", new, "удалён")}\n')
+
+
+class TransferDiff:
+    """Дифф переноса: блоки файлов в байтах UTF-8 не больше DIFF_TOTAL_LIMIT и пути, чьё
+    содержимое в нём не показано."""
+
+    def __init__(self):
+        self.blocks = [DIFF_HEADER.encode('utf-8')]
+        self.size, self.unshown = len(self.blocks[0]), []
+
+    def add(self, step, new):
+        old = step.original[0] if step.original else None
+        text, complete = diff_block(step.relative, old, new)
+        block = text.encode('utf-8')
+        if self.size + len(block) > DIFF_TOTAL_LIMIT:
+            reason = f'{DIFF_NAME} больше {DIFF_TOTAL_LIMIT / 2 ** 20:g} МиБ — прочитай файл сам'
+            text, complete = text.partition('\n')[0] + '\n' + diff_summary(old, new, reason), False
+            block = text.encode('utf-8')
+        if not complete:
+            self.unshown.append(shown(step.relative))
+        self.blocks.append(block)
+        self.size += len(block)
+
+    def write(self, path):
+        """Пишет дифф новым файлом 0600 без перехода по симлинку; сбой — OSError, недописанный
+        файл удаляется."""
+        fd = os.open(path, CREATE_FLAGS, 0o600)
+        try:
+            with open(fd, 'wb') as stream:
+                stream.writelines(self.blocks)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+            raise
+
+
+def roll_back(root, copy, steps, failure):
+    """Откатывает перенесённое после сбоя failure: код 7 и признак «копию не удалять»."""
+    print(f'перенос прерван{failure}')
+    failed = []
+    for step in reversed(steps):
+        try:
+            undo_one(root, step)
+        except (OSError, Blocked) as undo_error:
+            failed.append(f'{shown(step.relative)}: {undo_error}')
+    if not failed:
+        print('перенесённое до сбоя откачено — ничего не перенесено')
+        return EXIT_REJECTED, False
+    print('откат не удался — эти пути настоящего дерева остались изменёнными:')
+    print('\n'.join(f'  {line}' for line in failed))
+    print(f'копия сохранена: {shown(str(copy))}; исходное содержимое — '
+          f'git -C {shown(str(copy))} show HEAD:<путь>')
+    return EXIT_REJECTED, True
+
+
+def transfer(repo, copy, manifest, plan, diff_path):
+    """Переносит план в настоящее дерево целиком или никак и пишет его дифф в diff_path: сбой
+    переноса или записи диффа откатывает перенесённое.
 
     Код выхода и признак «копию не удалять»: откат не удался, исходное содержимое — в git копии.
     """
     root, copy_root = os.fsencode(repo.work_tree), os.fsencode(copy)
-    steps = []
+    steps, diff = [], TransferDiff()
     try:
         for relative, action in sorted(plan.items()):
             steps.append(Step(relative, action, manifest.get(relative)))
-            transfer_one(root, copy_root, steps[-1])
+            diff.add(steps[-1], transfer_one(root, copy_root, steps[-1]))
     except (OSError, Blocked) as error:
-        print(f'перенос прерван на {shown(steps[-1].relative)}: {error}')
-        failed = []
-        for step in reversed(steps):
-            try:
-                undo_one(root, step)
-            except (OSError, Blocked) as undo_error:
-                failed.append(f'{shown(step.relative)}: {undo_error}')
-        if not failed:
-            print('перенесённое до сбоя откачено — ничего не перенесено')
-            return EXIT_REJECTED, False
-        print('откат не удался — эти пути настоящего дерева остались изменёнными:')
-        print('\n'.join(f'  {line}' for line in failed))
-        print(f'копия сохранена: {shown(str(copy))}; исходное содержимое — '
-              f'git -C {shown(str(copy))} show HEAD:<путь>')
-        return EXIT_REJECTED, True
+        return roll_back(root, copy, steps, f' на {shown(steps[-1].relative)}: {error}')
+    try:
+        diff.write(diff_path)
+    except OSError as error:
+        return roll_back(root, copy, steps, f': {DIFF_NAME} не записан: {error}')
     for step in steps:
         if step.action == 'delete':
             parts = step.relative.split(b'/')
@@ -1333,6 +1541,11 @@ def transfer(repo, copy, manifest, plan):
     print(f'перенесено в рабочее дерево: {len(steps)}')
     print('\n'.join(('  удалён ' if step.action == 'delete' else '  ') + shown(step.relative)
                     for step in steps))
+    print(f'дифф переноса (прочитай целиком до любой команды git в дереве и до проверок): '
+          f'{shown(str(diff_path))}')
+    if diff.unshown:
+        print(f'содержимое не показано в {DIFF_NAME} (двоичные или больше лимита) — прочитай '
+              'эти файлы сам до любой команды git: ' + ', '.join(diff.unshown))
     return 0, False
 
 
@@ -1611,7 +1824,7 @@ def command_run(args):
             return verdict
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
         try:
-            code, keep_copy = finish_fix(repo, copy, manifest)
+            code, keep_copy = finish_fix(repo, copy, manifest, run_dir / DIFF_NAME)
         finally:
             # Отложенный на время переноса сигнал срабатывает здесь, когда keep_copy уже известен.
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
@@ -1621,14 +1834,16 @@ def command_run(args):
             remove_copy(copy)
 
 
-def finish_fix(repo, copy, manifest):
-    """Сверка копии с манифестом и перенос: код выхода и признак «копию не удалять».
+def finish_fix(repo, copy, manifest, diff_path):
+    """Сверка копии с манифестом, перенос с диффом в diff_path и команда снимка «после»: код
+    выхода и признак «копию не удалять».
 
     С начала переноса TERM, INT и HUP заблокированы; маску восстанавливает вызывающий, когда
     запомнит признак: иначе отложенный сигнал потерял бы его, и сохранённая копия удалилась бы.
     """
     try:
         plan, problems, skipped = transfer_plan(repo, copy, manifest)
+        snapshot = snapshot_command(repo) if plan and not problems else None
     except (OSError, subprocess.CalledProcessError) as error:
         plan, problems, skipped = {}, [f'сверка копии не удалась: {error}'], []
     if problems:
@@ -1641,7 +1856,10 @@ def finish_fix(repo, copy, manifest):
         print('правок в копии нет')
         return 0, False
     signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
-    return transfer(repo, copy, manifest, plan)
+    code, keep_copy = transfer(repo, copy, manifest, plan, diff_path)
+    if code == 0:
+        print(snapshot)
+    return code, keep_copy
 
 
 def run_verdict(timeout, returncode, log_path, last_message):
