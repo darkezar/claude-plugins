@@ -456,6 +456,21 @@ class RunTest(FakeCodexTestCase):
                 self.assertEqual(str(workspace), call['cwd'])
                 self.assertEqual(role == 'fix', f'"{workspace}"="write"' in profile)
 
+    @unittest.skipIf(codex_executor.tomllib is None, 'нет tomllib')
+    def test_reviewer_of_linked_worktree_gets_git_directories_of_main_checkout(self):
+        linked = self.root / 'wt' / 'feature'
+        git(self.repo, 'worktree', 'add', '-q', str(linked))
+        with mock.patch.object(codex_executor, 'outer_directories', return_value=[str(self.root)]):
+            code, output = self.run_codex(cwd=linked)
+        self.assertEqual(0, code, output)
+        argv = self.records('exec')[0]['argv']
+        [profile] = [arg for arg in argv if arg.startswith('permissions.review_kit=')]
+        access = codex_executor.tomllib.loads(profile)['permissions']['review_kit']['filesystem']
+        denied = [path for path, mode in access.items() if mode == 'none']
+        for path in (self.repo / '.git', self.repo / '.git/worktrees/feature', linked):
+            self.assertEqual([], [d for d in denied if codex_executor.inside(str(path), d)], path)
+        self.assertIn(str(self.repo / 'tracked.txt'), denied)
+
     def test_codex_environment_is_an_allow_list_without_bytecode(self):
         code, output = self.run_codex(role='fix', env={
             'AWS_SECRET_ACCESS_KEY': 'секрет', 'GH_TOKEN': 'секрет', 'LC_ALL': 'C.UTF-8',
@@ -881,19 +896,19 @@ class PermissionProfileTest(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def overrides(self, role, hidden=()):
+    def overrides(self, role, hidden=(), git_dirs=()):
         return codex_executor.permission_overrides(role, str(self.codex), self.workspace,
-                                                   self.tree, hidden)
+                                                   self.tree, hidden, git_dirs)
 
-    def profile(self, role, hidden=()):
-        overrides = self.overrides(role, hidden)
+    def profile(self, role, hidden=(), git_dirs=()):
+        overrides = self.overrides(role, hidden, git_dirs)
         self.assertEqual('default_permissions="review_kit"', overrides[1])
         if codex_executor.tomllib is None:
             self.skipTest('нет tomllib')
         return codex_executor.tomllib.loads(overrides[0])['permissions']['review_kit']
 
-    def denied(self, role, hidden=()):
-        access = self.profile(role, hidden)['filesystem']
+    def denied(self, role, hidden=(), git_dirs=()):
+        access = self.profile(role, hidden, git_dirs)['filesystem']
         return {path for path, mode in access.items() if mode == 'none'}
 
     def assert_open(self, denied, *paths):
@@ -957,7 +972,7 @@ class PermissionProfileTest(unittest.TestCase):
                                 'srv/backups/dump.sql')
         self.files('srv/projects/repo/src.py')
         top = str(self.base / 'srv')
-        with mock.patch.object(codex_executor, 'top_directory', return_value=top):
+        with mock.patch.object(codex_executor, 'outer_directories', return_value=[top]):
             review, fix = self.denied('review'), self.denied('fix')
         for denied in (review, fix):
             for path in neighbours:
@@ -966,6 +981,53 @@ class PermissionProfileTest(unittest.TestCase):
             self.assertNotIn(top, denied)
         self.assert_open(review, self.tree)
         self.assertTrue(any(codex_executor.inside(str(self.tree), d) for d in fix))
+
+    def test_reviewer_of_linked_worktree_reads_git_directories_of_main_checkout(self):
+        """Каталоги git linked worktree лежат в основном checkout: без них git ревьюера падает
+        (`fatal: not a git repository`), а файлы основного checkout остаются закрытыми."""
+        main = self.base / 'srv/projects/main'
+        main.mkdir(parents=True)
+        git(main, 'init', '-q')
+        [readme] = self.files('srv/projects/main/README.md')
+        git(main, 'add', '.')
+        git(main, 'commit', '-q', '-m', 'init')
+        self.tree = self.base / 'srv/projects/main-wt/feature'
+        git(main, 'worktree', 'add', '-q', str(self.tree))
+        repo = codex_executor.open_repo(str(self.tree))
+        git_dirs = (repo.git_dir, repo.common_dir)
+        self.assertFalse(codex_executor.inside(repo.common_dir, str(self.tree)))
+        fix_workspace = self.workspace
+        with mock.patch.object(codex_executor, 'outer_directories',
+                               return_value=[str(self.base / 'srv')]):
+            self.workspace = self.tree
+            review = self.denied('review', git_dirs=git_dirs)
+            self.workspace = fix_workspace
+            fix = self.denied('fix', git_dirs=git_dirs)
+        self.assert_open(review, self.tree, repo.git_dir, repo.common_dir)
+        for denied in (review, fix):
+            self.assertTrue(any(codex_executor.inside(str(readme), d) for d in denied))
+        for path in (self.tree, repo.git_dir, repo.common_dir):
+            self.assertTrue(any(codex_executor.inside(str(path), d) for d in fix), path)
+
+    def test_tree_in_system_directory_still_closes_host_directories(self):
+        """Дерево и копия в /tmp: записи /srv, /home, /mnt и /media хоста всё равно закрыты."""
+        if not any(codex_executor.inside(str(self.base), system)
+                   for system in codex_executor.SYSTEM_ROOTS):
+            self.skipTest('временный каталог не в системном каталоге')
+        entries = []
+        for top in ('/srv', '/home', '/mnt', '/media'):
+            with contextlib.suppress(OSError):
+                entries += [os.path.join(top, name) for name in os.listdir(top)]
+        entries = [path for path in entries
+                   if not codex_executor.inside(str(self.base), os.path.realpath(path))]
+        if not entries:
+            self.skipTest('в /srv, /home, /mnt и /media хоста нет записей')
+        for role in ('review', 'fix'):
+            with self.subTest(role=role):
+                denied = self.denied(role)
+                for path in entries:
+                    self.assertTrue(any(codex_executor.inside(os.path.realpath(path), d)
+                                        for d in denied), path)
 
     def test_session_temp_files_are_closed_except_run_directory(self):
         claude_tmp = self.base / 'claude-tmp'
@@ -1372,6 +1434,58 @@ class TransferTest(FakeCodexTestCase):
         copy = run_dir / codex_executor.COPY_DIR_NAME
         self.assertIn(f'копия сохранена: {copy}', output)
         self.assertEqual('заметка\n', git(copy, 'show', 'HEAD:notes.txt') + '\n')
+
+    def test_edit_hidden_by_index_bits_is_rejected(self):
+        """assume-unchanged и skip-worktree прячут правку от git status и git diff."""
+        before = self.tree_state()
+        cases = (('--assume-unchanged', {'write': ['tracked.txt', 'notes.txt']}),
+                 ('--skip-worktree', {'write': ['tracked.txt', 'notes.txt']}),
+                 ('--skip-worktree', {'python': 'import os\nos.remove("tracked.txt")\n'}))
+        for flag, behaviour in cases:
+            with self.subTest(flag=flag, behaviour=behaviour):
+                git(self.repo, 'update-index', flag, 'tracked.txt')
+                try:
+                    code, output = self.run_fix(**behaviour)
+                finally:
+                    git(self.repo, 'update-index', flag.replace('--', '--no-', 1), 'tracked.txt')
+                self.assert_rejected(code, output, 'tracked.txt: в индексе бит assume-unchanged '
+                                                   'или skip-worktree')
+                self.assertEqual(before, self.tree_state())
+
+    def test_oversized_copy_file_is_not_read_or_transferred(self):
+        """Разреженный файл не занимает диск, но чтение целиком съело бы память сервера."""
+        limit = 4096
+        before = self.tree_state()
+        real = codex_executor.file_bytes
+        reads = []
+
+        def file_bytes(path, *args):
+            reads.append(os.path.basename(os.fsdecode(path)))
+            return real(path, *args)
+
+        cases = {'big.bin': f'open("big.bin", "wb").truncate({limit + 1})\n',
+                 'tracked.txt': f'open("tracked.txt", "r+b").truncate({limit + 1})\n'}
+        for name, code_text in cases.items():
+            with self.subTest(name), \
+                    mock.patch.object(codex_executor, 'MAX_TRANSFER_BYTES', limit), \
+                    mock.patch.object(codex_executor, 'file_bytes', file_bytes):
+                reads.clear()
+                code, output = self.run_fix(write=['notes.txt'], python=code_text)
+                self.assert_rejected(code, output, f'  {name}: файл больше')
+                self.assertNotIn(name, reads)
+                self.assertEqual(before, self.tree_state())
+
+    def test_signal_after_failed_rollback_keeps_the_copy(self):
+        """Сигнал, отложенный на время переноса, не теряет признак «копию не удалять»."""
+        def transfer(*_):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return codex_executor.EXIT_REJECTED, True
+
+        with mock.patch.object(codex_executor, 'transfer', transfer):
+            code, output = self.run_fix(write=['tracked.txt'])
+        self.assertEqual(128 + signal.SIGTERM, code, output)
+        [run_dir] = self.run_dirs()
+        self.assertTrue((run_dir / codex_executor.COPY_DIR_NAME / 'tracked.txt').is_file())
 
     def test_deletion_keeps_uncommitted_changes(self):
         (self.repo / 'tracked.txt').write_text('было\nне закоммичено\n', encoding='utf-8')
