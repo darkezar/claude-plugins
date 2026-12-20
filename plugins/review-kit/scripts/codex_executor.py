@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shlex
 import shutil
 import signal
 import stat
@@ -63,6 +64,12 @@ MAX_LINK_DEPTH = 40
 # файлы, которые Claude Code загружает как инструкции и серверы MCP.
 TRANSFER_PROTECTED = frozenset({'.claude', '.codex', '.agents'})
 TRANSFER_PROTECTED_NAMES = frozenset({'claude.md', 'claude.local.md', '.mcp.json'})
+# Ключи конфигурации дерева, значение которых git исполняет командой: фильтры и fsmonitor —
+# уже в git status и git diff координатора до чтения диффа, программы подписи — в его коммите.
+EXECUTED_CONFIG_KEYS = (r'^(filter\..+\.(clean|smudge|process)|core\.fsmonitor'
+                        r'|gpg\.(.+\.)?program|gpg\.ssh\.defaultkeycommand)$')
+# Значения core.fsmonitor, которые git читает как флаг встроенного монитора, а не как путь.
+FSMONITOR_FLAGS = frozenset({'', 'true', 'false', 'yes', 'no', 'on', 'off'})
 COPY_DIR_NAME = 'tree'
 COPY_GIT_OPTIONS = ('-c', 'user.name=review-kit', '-c', 'user.email=review-kit@localhost',
                     '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false',
@@ -414,13 +421,19 @@ def inside(path, directory):
     return os.path.commonpath([path, directory]) == directory
 
 
+def system_path(path):
+    """Корень ФС или путь в системном каталоге: профиль их не закрывает."""
+    return path == '/' or any(inside(path, system) for system in SYSTEM_ROOTS)
+
+
 def fence(roots, keep):
     """Записи каталогов roots, не ведущие к путям keep: на каждом уровне цепочки до пути keep
     закрываются соседи, сам путь keep открыт целиком.
 
     Дочернее правило не открывает закрытого родителя, поэтому закрываются соседи, а не корень.
     Ярлык закрывается целью: правило на сам ярлык bwrap не монтирует, и песочница не стартует.
-    Цель, которая содержит путь keep или лежит в нём, не закрывается.
+    Цель, которая содержит путь keep или лежит в нём, не закрывается. Цель в системном каталоге
+    вне roots тоже: она открыта и напрямую, а закрытый /usr или /etc не даст песочнице стартовать.
     """
     denied, seen = [], set()
     pending = [root for root in roots if not any(inside(root, path) for path in keep)]
@@ -442,6 +455,8 @@ def fence(roots, keep):
                     pending.append(path)
                 continue
             target = os.path.realpath(path)
+            if system_path(target) and not any(inside(target, root) for root in roots):
+                continue
             if not any(inside(kept, target) or inside(target, kept) for kept in keep):
                 denied.append(target)
     return denied
@@ -457,8 +472,7 @@ def outer_directories():
     found = []
     for name in names:
         path = os.path.realpath('/' + name)
-        if (path != '/' and os.path.isdir(path)
-                and not any(inside(path, system) for system in SYSTEM_ROOTS)):
+        if os.path.isdir(path) and not system_path(path):
             found.append(path)
     return list(dict.fromkeys(found))
 
@@ -999,22 +1013,19 @@ def copy_changes(copy, manifest):
     return changes
 
 
-def hooks_directories(repo):
-    """Каталог core.hooksPath настоящего дерева, если он внутри дерева: части пути (casefold).
-
-    Значение читается из конфигурации без `-c` скрипта; относительный путь — от корня дерева.
-    Дополнительный слой, а не граница: исходники хуков вне этого каталога (`.husky/pre-commit`
-    при husky v9, `.pre-commit-config.yaml`, `lefthook.yml`) переносятся, их читает координатор.
-    """
-    result = git(repo, 'config', '-z', '--show-scope', '--type=path', '--get-all',
-                 'core.hooksPath', check=False)
+def tree_config(repo, *query):
+    """Записи `git config -z --show-scope <query>` настоящего дерева без scope command (`-c`
+    скрипта): значения при --get-all, «ключ\\nзначение» при --get-regexp. Конфигурация читается,
+    но не исполняется."""
+    result = git(repo, 'config', '-z', '--show-scope', *query, check=False)
     if result.returncode not in (0, 1):
         raise subprocess.CalledProcessError(result.returncode, 'git config', stderr=result.stderr)
     fields = result.stdout.split(b'\0')
-    values = [value for scope, value in zip(fields[::2], fields[1::2]) if scope != b'command']
-    if not values or not values[-1]:
-        return []
-    path = os.path.join(repo.work_tree, os.fsdecode(values[-1]))
+    return [item for scope, item in zip(fields[::2], fields[1::2]) if scope != b'command']
+
+
+def tree_parts(repo, path):
+    """Части пути (casefold) относительно корня дерева по normpath и realpath, если он внутри."""
     found = []
     for variant in dict.fromkeys((os.path.normpath(path), os.path.realpath(path))):
         if inside(variant, repo.work_tree):
@@ -1023,8 +1034,42 @@ def hooks_directories(repo):
     return found
 
 
-def protected_reason(relative, hooks=()):
-    """Почему путь нельзя переносить из копии (или None): git, инструкции и настройки агентов."""
+def executed_paths(repo):
+    """Пути внутри дерева, которые исполнит git настоящего дерева: (части пути casefold, причина).
+
+    Каталог core.hooksPath (последнее значение); первый токен команды в ключах
+    EXECUTED_CONFIG_KEYS (все значения; флаг у core.fsmonitor и ошибка разбора — не путь).
+    Относительный путь — от корня дерева, `~` раскрывается. Дополнительный слой, а не граница:
+    исходники хуков вне каталога хуков (`.husky/pre-commit` при husky v9,
+    `.pre-commit-config.yaml`, `lefthook.yml`) и скрипт, который команда фильтра передаёт
+    интерпретатору аргументом (`python3 tools/x.py`), переносятся — их читает координатор.
+    """
+    found = []
+    hooks = tree_config(repo, '--type=path', '--get-all', 'core.hooksPath')
+    if hooks and hooks[-1]:
+        path = os.path.join(repo.work_tree, os.fsdecode(hooks[-1]))
+        found += [(parts, 'каталог хуков git (core.hooksPath)')
+                  for parts in tree_parts(repo, path)]
+    for item in tree_config(repo, '--get-regexp', EXECUTED_CONFIG_KEYS):
+        key, _, value = os.fsdecode(item).partition('\n')
+        if key == 'core.fsmonitor' and (value.strip().casefold() in FSMONITOR_FLAGS
+                                        or value.strip().lstrip('+-').isdigit()):
+            continue
+        try:
+            command = shlex.split(value)
+        except ValueError:
+            continue
+        if not command:
+            continue
+        path = os.path.join(repo.work_tree, os.path.expanduser(command[0]))
+        found += [(parts, f'исполняется git по конфигурации ({shown(key)})')
+                  for parts in tree_parts(repo, path)]
+    return found
+
+
+def protected_reason(relative, executed=()):
+    """Почему путь нельзя переносить из копии (или None): git, инструкции и настройки агентов,
+    пути, которые исполнит git (executed — из executed_paths)."""
     parts = os.fsdecode(relative).casefold().split('/')
     if any(part.startswith('.git') for part in parts):
         return 'путь git (.git, .gitignore, .gitattributes, .gitmodules, .github и т. п.)'
@@ -1032,8 +1077,9 @@ def protected_reason(relative, hooks=()):
             or fnmatch.fnmatchcase(parts[-1], CODEX_INSTRUCTION_FILES)):
         return ('инструкции или настройки агентов (.claude, .codex, .agents, AGENTS*.md, '
                 'CLAUDE.md, CLAUDE.local.md, .mcp.json)')
-    if any(parts[:len(hook)] == hook for hook in hooks):
-        return 'каталог хуков git (core.hooksPath)'
+    for prefix, reason in executed:
+        if parts[:len(prefix)] == prefix:
+            return reason
     return None
 
 
@@ -1100,9 +1146,10 @@ def conflicts(repo, manifest, plan):
     return problems
 
 
-def hidden_in_index(repo, paths):
-    """Пути с битом assume-unchanged или skip-worktree в индексе настоящего дерева: их правку
-    не покажут ни git status, ни git diff."""
+def hidden_in_index(repo, paths, new=()):
+    """Пути, правку которых не покажут ни git status, ни git diff настоящего дерева: с битом
+    assume-unchanged или skip-worktree в индексе, а при core.ignorecase=true — новые пути new,
+    совпадающие с записью индекса без учёта регистра (`makefile` при `Makefile` в индексе)."""
     if not paths:
         return []
     listing = git(repo, '--literal-pathspecs', 'ls-files', '-v', '-z', '--', *paths).stdout
@@ -1112,6 +1159,17 @@ def hidden_in_index(repo, paths):
         if tag.islower() or tag == b'S':
             found.append(f'{shown(path)}: в индексе бит assume-unchanged или skip-worktree — '
                          'git status и git diff правку не покажут')
+    ignorecase = tree_config(repo, '--type=bool', '--get-all', 'core.ignorecase')
+    if new and ignorecase[-1:] == [b'true']:
+        index = {}
+        for item in filter(None, git(repo, 'ls-files', '-z').stdout.split(b'\0')):
+            index.setdefault(os.fsdecode(item).casefold(), item)
+        for path in new:
+            other = index.get(os.fsdecode(path).casefold(), path)
+            if other != path:
+                found.append(f'{shown(path)}: при core.ignorecase=true совпадает с {shown(other)} '
+                             'из индекса без учёта регистра — git status и git diff '
+                             'файл не покажут')
     return found
 
 
@@ -1129,10 +1187,10 @@ def transfer_plan(repo, copy, manifest):
     """План переноса (путь → 'write' или 'delete'), нарушения политики и неперенесённое."""
     plan, problems, skipped = {}, [], []
     copy = os.fsencode(copy)
-    hooks = hooks_directories(repo)
+    executed = executed_paths(repo)
     for relative, (old, info) in sorted(copy_changes(copy, manifest).items()):
         name = shown(relative)
-        if reason := protected_reason(relative, hooks):
+        if reason := protected_reason(relative, executed):
             problems.append(f'{name}: {reason}')
         elif (info is not None and not stat.S_ISREG(info.st_mode)
               or old is not None and old.kind == 'link'):
@@ -1150,7 +1208,8 @@ def transfer_plan(repo, copy, manifest):
                                               MAX_TRANSFER_BYTES)) != old.digest:
             plan[relative] = 'write'
     problems += ignored_paths(repo, list(plan))
-    problems += hidden_in_index(repo, list(plan))
+    problems += hidden_in_index(repo, list(plan), [path for path, action in plan.items()
+                                                   if action == 'write' and path not in manifest])
     problems += conflicts(repo, manifest, plan)
     return plan, problems, skipped
 

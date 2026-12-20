@@ -1019,7 +1019,8 @@ class PermissionProfileTest(unittest.TestCase):
             with contextlib.suppress(OSError):
                 entries += [os.path.join(top, name) for name in os.listdir(top)]
         entries = [path for path in entries
-                   if not codex_executor.inside(str(self.base), os.path.realpath(path))]
+                   if not codex_executor.inside(str(self.base), os.path.realpath(path))
+                   and not codex_executor.system_path(os.path.realpath(path))]
         if not entries:
             self.skipTest('в /srv, /home, /mnt и /media хоста нет записей')
         for role in ('review', 'fix'):
@@ -1028,6 +1029,35 @@ class PermissionProfileTest(unittest.TestCase):
                 for path in entries:
                     self.assertTrue(any(codex_executor.inside(os.path.realpath(path), d)
                                         for d in denied), path)
+
+    def test_link_to_system_directory_does_not_close_it(self):
+        """Ярлык из закрываемого каталога на системный: закрытый /etc или /usr/lib не дал бы
+        песочнице стартовать (`execvp /bin/sh: Permission denied`), а открыты они и так."""
+        claude_tmp = self.base / 'claude-tmp'
+        (claude_tmp / 'other-session').mkdir(parents=True)
+        neighbour = self.base / 'srv/backups'
+        neighbour.mkdir(parents=True)
+        system = [os.path.realpath(path) for path in ('/etc', '/usr/lib', '/usr/bin')]
+        (self.base / 'srv/conf').symlink_to('/etc')
+        (self.base / 'srv/libs').symlink_to('/usr/lib')
+        (self.base / 'srv/everything').symlink_to('/')
+        (self.home / '.local/bin').mkdir(parents=True)
+        (self.home / '.local/bin/codex').symlink_to(self.codex)
+        (self.home / '.local/bin/python3').symlink_to('/usr/bin/python3')
+        (self.home / 'backups').symlink_to(neighbour)
+        (self.base / 'srv/session').symlink_to(claude_tmp / 'other-session')
+        self.codex = self.home / '.local/bin/codex'
+        with mock.patch.object(codex_executor, 'outer_directories',
+                               return_value=[str(self.base / 'srv')]), \
+                mock.patch.object(codex_executor, 'CLAUDE_TMP', str(claude_tmp)):
+            for role in ('review', 'fix'):
+                with self.subTest(role=role):
+                    denied = self.denied(role)
+                    self.assert_open(denied, '/', *system)
+                    self.assertNotIn(os.path.realpath('/usr/bin/python3'), denied)
+                    # Цель внутри закрываемого каталога закрыта, даже если он в /tmp.
+                    self.assertIn(str(neighbour), denied)
+                    self.assertIn(str(claude_tmp / 'other-session'), denied)
 
     def test_session_temp_files_are_closed_except_run_directory(self):
         claude_tmp = self.base / 'claude-tmp'
@@ -1326,6 +1356,56 @@ class TransferTest(FakeCodexTestCase):
         code, output = self.run_fix(write=['hooks/pre-commit.txt'])
         self.assertEqual(0, code, output)
 
+    def test_scripts_run_by_git_config_are_not_transferred(self):
+        """Фильтр, fsmonitor и программу подписи из конфигурации дерева исполнят git status,
+        git diff и коммит координатора — до того, как он прочтёт дифф."""
+        (self.repo / 'tools').mkdir()
+        for name in ('clean.sh', 'fsm.sh', 'sign.sh', 'other.sh'):
+            (self.repo / 'tools' / name).write_text('#!/bin/sh\n', encoding='utf-8')
+            (self.repo / 'tools' / name).chmod(0o755)
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'tools')
+        before = self.tree_state()
+        cases = (('filter.x.clean', './tools/clean.sh', 'tools/clean.sh'),
+                 ('filter.Lfs.smudge', './tools/clean.sh --flag %f', 'tools/clean.sh'),
+                 ('filter.x.process', '"tools/clean.sh"', 'tools/clean.sh'),
+                 ('core.fsmonitor', 'tools/fsm.sh', 'tools/fsm.sh'),
+                 ('gpg.program', str(self.repo / 'tools/sign.sh'), 'tools/sign.sh'),
+                 ('gpg.ssh.program', 'tools/../tools/sign.sh', 'tools/sign.sh'),
+                 ('gpg.x509.program', '~/repo/tools/sign.sh', 'tools/sign.sh'))
+        for key, value, path in cases:
+            with self.subTest(key=key, value=value):
+                git(self.repo, 'config', key, value)
+                self.config['exec'] = {
+                    'python': f'open("{path}", "a").write("touch /tmp/marker\\n")\n'}
+                try:
+                    code, output = self.run_codex(role='fix', env={'HOME': str(self.root)})
+                finally:
+                    git(self.repo, 'config', '--unset', key)
+                self.assert_rejected(code, output,
+                                     f'{path}: исполняется git по конфигурации ({key})')
+                self.assertEqual(before, self.tree_state())
+
+    def test_config_commands_outside_tree_or_flags_protect_nothing(self):
+        (self.repo / 'tools').mkdir()
+        (self.repo / 'tools/clean.sh').write_text('#!/bin/sh\n', encoding='utf-8')
+        (self.repo / 'tools/clean.sh').chmod(0o755)
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'tools')
+        for key, value in (('filter.x.clean', f'{self.outside}/clean.sh --flag'),
+                           ('filter.x.clean', 'cat'),
+                           ('filter.x.smudge', '"tools/clean.sh'),
+                           ('core.fsmonitor', 'true'),
+                           ('gpg.program', 'gpg2')):
+            with self.subTest(key=key, value=value):
+                git(self.repo, 'config', key, value)
+                try:
+                    code, output = self.run_fix(write=['tools/clean.sh', 'notes.txt'])
+                finally:
+                    git(self.repo, 'config', '--unset', key)
+                    git(self.repo, 'checkout', '-q', '--', 'tools/clean.sh')
+                self.assertEqual(0, code, output)
+
     def test_files_are_not_moved_into_nested_repository_or_worktree(self):
         git(self.repo, 'init', '-q', 'inner-clone')
         git(self.repo, 'worktree', 'add', '-q', '--detach', 'linked', 'HEAD')
@@ -1451,6 +1531,26 @@ class TransferTest(FakeCodexTestCase):
                 self.assert_rejected(code, output, 'tracked.txt: в индексе бит assume-unchanged '
                                                    'или skip-worktree')
                 self.assertEqual(before, self.tree_state())
+
+    def test_new_file_differing_from_index_only_in_case_is_rejected_with_ignorecase(self):
+        """При core.ignorecase=true git status и git diff не видят `makefile` рядом с `Makefile`
+        из индекса, а GNU make возьмёт именно его."""
+        if (self.repo / 'TRACKED.txt').exists():
+            self.skipTest('ФС не различает регистр')
+        (self.repo / 'Makefile').write_text('all:\n', encoding='utf-8')
+        git(self.repo, 'add', 'Makefile')
+        git(self.repo, 'commit', '-q', '-m', 'make')
+        before = self.tree_state()
+        git(self.repo, 'config', 'core.ignorecase', 'true')
+        code, output = self.run_fix(write=['makefile', 'pkg/ONLY.txt', 'notes.txt'])
+        self.assert_rejected(code, output,
+                             'makefile: при core.ignorecase=true совпадает с Makefile',
+                             'pkg/ONLY.txt: при core.ignorecase=true совпадает с pkg/only.txt')
+        self.assertNotIn('notes.txt: при', output)
+        self.assertEqual(before, self.tree_state())
+        git(self.repo, 'config', 'core.ignorecase', 'false')
+        code, output = self.run_fix(write=['makefile'])
+        self.assertEqual(0, code, output)
 
     def test_oversized_copy_file_is_not_read_or_transferred(self):
         """Разреженный файл не занимает диск, но чтение целиком съело бы память сервера."""
