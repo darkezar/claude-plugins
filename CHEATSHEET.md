@@ -279,10 +279,12 @@ plugins/
 решает, кто нужен, и на мелкой правке не разворачивает фан-аут. Если ревью кажется избыточным
 для задачи — `/review` вместо `/agent-full-review`.
 
-С `REVIEW_KIT_EXECUTOR=codex` в `env` настроек проекта (`.claude/settings.local.json`) ревьюеры
-и fixer работают на Codex и тратят его лимит; Claude только координирует. Промпт и код уходят
-в OpenAI. Лимит Codex почти исчерпан, песочница сломана или прогон сорвался — работают агенты
-Claude, как без переменной (`references/codex-executor.md`).
+С `REVIEW_KIT_EXECUTOR=codex` в `env` настроек проекта (`.claude/settings.local.json`, не
+отслеживаемый `settings.json`) ревьюеры и правки (`apply-fixes`, `--fix`, `--loop`) работают на
+Codex и тратят его лимит; Claude координирует и сам решает, какую пачку отдать Codex, а какую
+агенту Claude. Промпт и код уходят в OpenAI. Лимит Codex почти исчерпан, песочница сломана,
+ветка меняет инструкции Codex или прогон сорвался — работают агенты Claude, как без переменной
+(`references/codex-executor.md`).
 
 ## Если что-то не так
 

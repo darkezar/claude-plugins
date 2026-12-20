@@ -91,6 +91,15 @@ class CodexPackageTest(unittest.TestCase):
                 entry = next(p for p in marketplace["plugins"] if p["name"] == codex["name"])
                 self.assertEqual(plugin, (ROOT / entry["source"]["path"]).resolve())
 
+    def test_codex_skills_do_not_reference_the_claude_only_executor(self):
+        # Справочник исполнителя Codex — только для Claude Code: навыки Codex его не подключают.
+        for path in (PLUGIN / "codex-skills").rglob("*"):
+            if path.is_file():
+                text = path.read_text(encoding="utf-8", errors="replace")
+                with self.subTest(path=str(path.relative_to(ROOT))):
+                    self.assertNotIn("REVIEW_KIT_EXECUTOR", text)
+                    self.assertNotIn("codex-executor.md", text)
+
 
 if __name__ == "__main__":
     unittest.main()
