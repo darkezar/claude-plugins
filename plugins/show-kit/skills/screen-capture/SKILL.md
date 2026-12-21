@@ -39,7 +39,8 @@ description: |
    ```
    - `--network host` — на Linux так браузер видит сервер подставки на `127.0.0.1`, и его не надо
      открывать на мост. Цена — страница из кода ветки видит все сервисы хоста на loopback, поэтому
-     сеть ограничивает скрипт съёмки: всё, кроме адреса подставки, обрывается (раздел 2).
+     сеть ограничивает скрипт съёмки: запросы мимо адреса подставки обрываются, а браузер не
+     выходит дальше `127.0.0.1` (раздел 2).
    - `--shm-size=1g` — Chromium тесно в 64 МБ общей памяти по умолчанию; `--ipc=host` не нужен.
    - Песочница Chromium в контейнере не поднимается (`chromiumSandbox: true` падает с «No usable
      sandbox»), и Playwright по умолчанию запускает его без неё. Граница — контейнер: без
@@ -63,14 +64,23 @@ const ORIGIN = "http://127.0.0.1:<порт>";
 const OUT = "/out";
 
 (async () => {
-  const browser = await chromium.launch({ headless: true });
-  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
+  const browser = await chromium.launch({
+    headless: true,
+    args: [
+      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+      "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+      "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    ],
+  });
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    deviceScaleFactor: 2,
+    serviceWorkers: "block",
+  });
   const errors = [];
   const external = [];
 
-  page.on("pageerror", (error) => errors.push(String(error)));
-  page.on("console", (message) => message.type() === "error" && errors.push(message.text()));
-  await page.route("**/*", (route) => {
+  await context.route("**/*", (route) => {
     const url = route.request().url();
 
     if (url.startsWith(`${ORIGIN}/`) || url.startsWith("data:") || url.startsWith("blob:")) {
@@ -79,10 +89,15 @@ const OUT = "/out";
     external.push(url);
     return route.abort();
   });
-  await page.routeWebSocket(/.*/, (socket) => {
+  await context.routeWebSocket(/.*/, (socket) => {
     external.push(socket.url());
     socket.close();
   });
+
+  const page = await context.newPage();
+
+  page.on("pageerror", (error) => errors.push(String(error)));
+  page.on("console", (message) => message.type() === "error" && errors.push(message.text()));
   await page.goto(`${ORIGIN}/index.html`);
 
   const target = page.locator("<селектор места правки>");
@@ -108,19 +123,32 @@ const OUT = "/out";
 
 - Пути `/pw/…` и `/out` — точки монтирования Docker. Playwright на хосте: путь к своему
   `playwright-core` и каталог снимков. MCP Playwright скрипт не исполняет — те же шаги его
-  инструментами, а сторонние запросы сверь по `browser_network_requests`.
-- **Сторонние запросы обрываются и записываются в `external`.** Свой адрес подставки, `data:` и
-  `blob:` проходят, остальное — нет, сокеты тоже. Непустой `external` — блокер: снимки не отдавай,
-  найди, что тянет чужой адрес (шрифт, CDN, аналитика, настоящий API), и убери из подставки.
-  Оборванный запрос оставляет в `errors` строку `net::ERR_FAILED` — после чистки она уйдёт.
+  инструментами, а сторонние запросы сверь по `browser_network_requests`; флагов и перехвата
+  ниже у него нет, и обрывать чужое он не будет.
+- **Сторонние запросы обрываются и записываются в `external`.** Перехват стоит на контексте,
+  поэтому ловит и новые окна (`window.open`, `target="_blank"`); сервис-воркеры выключены.
+  Свой адрес подставки, `data:` и `blob:` проходят, остальное — нет, сокеты тоже.
+- **Флаги запуска закрывают то, что идёт мимо перехвата.** `--host-resolver-rules` не даёт
+  разрешить ни одно имя и адрес, кроме `127.0.0.1`: preconnect, dns-prefetch и редирект на чужой
+  хост до сети не доходят. Флаги WebRTC запрещают UDP (STUN); первый понимает headless shell,
+  второй — полный Chromium. Это сетевые флаги, песочницу они не трогают. Поэтому адрес
+  подставки — только `127.0.0.1`, не `localhost`.
+- Непустой `external` или `net::ERR_NAME_NOT_RESOLVED` в `errors` (так виден редирект на чужой
+  хост) — блокер: снимки не отдавай, найди, что тянет чужой адрес (шрифт, CDN, аналитика,
+  настоящий API), и убери из подставки. Оборванный запрос оставляет в `errors` строку
+  `net::ERR_FAILED` — после чистки она уйдёт.
+- **Не ловится** редирект с подставки на другой порт `127.0.0.1`: `route.continue()` идёт за ним
+  сам, мимо `external`, а полный Chromium может заранее открыть к такому порту пустое соединение.
+  `python3 -m http.server` так не перенаправляет; свой дев-сервер (раздел 4) проверь сам.
 - Общий вид снимай до прокрутки. Перед крупным планом — `scrollIntoViewIfNeeded()`: `clip`
   считается от окна, и для элемента ниже первого экрана без прокрутки снимок падает с «Clipped
   area is either empty or outside».
 - Ждать элемент, а не время: `waitFor` вместо длинного `waitForTimeout`.
 - Нативная подсказка `title` на снимок не попадает — прочитай атрибут и приведи текст в подписи.
-- Телефон: `viewport: { width: 390, height: 844 }`, `isMobile: true`, `hasTouch: true`.
+- Телефон: в `newContext` — `viewport: { width: 390, height: 844 }`, `isMobile: true`,
+  `hasTouch: true`.
 - Тема: если приложение берёт её из атрибута или класса (`data-theme`, `.dark`), выстави его
-  в подставке. Если из системной настройки — `page.emulateMedia({ colorScheme: "dark" })`.
+  в подставке. Если из системной настройки — `colorScheme: "dark"` в `newContext`.
 - Скрипт печатает `errors` и `external` — оба проверь до отправки снимков.
 
 ## 3. Подставная страница для компонента SPA
@@ -215,7 +243,8 @@ cd <каталог сборки> && exec python3 -m http.server <порт> --bin
 ## 7. Перед отправкой
 
 - Открыл каждый снимок сам? Фон, шрифты, данные на месте, ошибок страницы нет?
-- `external` пуст — страница не просила ничего, кроме своего адреса?
+- `external` пуст, в `errors` нет `ERR_NAME_NOT_RESOLVED` — страница не просила ничего, кроме
+  своего адреса?
 - На снимках нет реальных людей, сумм, телефонов, токенов, внутренних адресов?
 - Подпись говорит, из какой ветки и коммита собрано и что подменено?
 - Свои серверы погашены, выгрузка базового коммита удалена?
