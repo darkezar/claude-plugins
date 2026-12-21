@@ -203,8 +203,8 @@ $context-kit:context-refresh backend/AGENTS.md
 
 Обновление Context Kit: `codex plugin marketplace upgrade darkezar`, затем
 `codex plugin add context-kit@darkezar` и новый чат. Остальные плагины (`tooling-kit`,
-`debug-kit`, `git-kit`, `upgrade-kit`, `explain-kit`, `show-kit`, `workflow-gate`) пока предназначены
-для Claude Code.
+`debug-kit`, `git-kit`, `upgrade-kit`, `explain-kit`, `show-kit`, `workflow-gate`) пока
+предназначены для Claude Code.
 
 ## Что набирать
 

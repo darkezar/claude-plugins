@@ -11,7 +11,7 @@ description: |
 # Снять настоящий экран и отдать его
 
 Всё здесь — вне рабочего дерева проекта: подставка, сборка, снимки лежат во временном каталоге
-(scratchpad сессии, если он есть, иначе `mktemp -d`). Рабочее дерево не меняется.
+(scratchpad сессии, если он есть, иначе `mktemp -d`). Рабочее дерево и `.git` не меняются.
 
 ## 1. Найти браузер
 
@@ -21,17 +21,32 @@ description: |
    Если окружение называет путь к готовому браузеру (например, `/opt/pw-browsers/chromium`),
    передай его в `executablePath`. Сам браузер не ставь: другая версия Playwright его не найдёт.
 2. **Docker-образ Playwright.** `docker images | grep playwright`. Нужен `playwright-core` той же
-   версии, что образ (`v1.62.1-noble` → `1.62.1`): найди его в кэше npx
-   (`find ~/.npm/_npx -path '*playwright-core/package.json'`) или поставь во временный каталог.
-   Запуск:
+   версии, что образ (`v1.62.1-noble` → `1.62.1`). Бери по порядку:
+   - из окружения, если версия совпадает:
+     `node -p "require('playwright-core/package.json').version"`;
+   - из кэша npx — только точно этой версии, сверь `version`:
+     `find ~/.npm/_npx -path '*/node_modules/playwright-core/package.json'`;
+   - иначе поставь во временный каталог, версия закреплена, постустановочные скрипты не идут:
+     `npm install --prefix <tmp>/pw --ignore-scripts --no-save playwright-core@<версия образа>`.
+
+   Других сетевых обращений рецепт не делает. Запуск:
    ```bash
-   docker run --rm --network host --ipc=host -u "$(id -u):$(id -g)" \
+   docker run --rm --network host --shm-size=1g --cap-drop=ALL --security-opt no-new-privileges \
+     -u "$(id -u):$(id -g)" \
      -v <каталог с playwright-core>/node_modules:/pw/node_modules:ro \
      -v <скрипт>.js:/pw/run.js:ro -v <каталог снимков>:/out \
      <образ> node /pw/run.js
    ```
-   `--network host` — чтобы видеть сервер подставки на `127.0.0.1`. В образе есть ещё Firefox
-   и WebKit — для правок, завязанных на Safari.
+   - `--network host` — на Linux так браузер видит сервер подставки на `127.0.0.1`, и его не надо
+     открывать на мост. Цена — страница из кода ветки видит все сервисы хоста на loopback, поэтому
+     сеть ограничивает скрипт съёмки: всё, кроме адреса подставки, обрывается (раздел 2).
+   - `--shm-size=1g` — Chromium тесно в 64 МБ общей памяти по умолчанию; `--ipc=host` не нужен.
+   - Песочница Chromium в контейнере не поднимается (`chromiumSandbox: true` падает с «No usable
+     sandbox»), и Playwright по умолчанию запускает его без неё. Граница — контейнер: без
+     capabilities, без повышения прав, не от root. `--no-sandbox` в `args`, `--privileged` и
+     `seccomp=unconfined` не добавляй.
+
+   В образе есть ещё Firefox и WebKit — для правок, завязанных на Safari.
 3. **MCP Playwright** (`mcp__playwright__*`), если он подключён и браузер у него запускается.
 4. **Ничего нет** — скажи прямо, что снять экран нечем, и предложи показать вывод (раздел 5).
    Браузер в систему без разрешения не ставь.
@@ -42,38 +57,71 @@ description: |
 ## 2. Скрипт съёмки
 
 ```js
-const { chromium } = require("<playwright-core>");
+const { chromium } = require("/pw/node_modules/playwright-core");
+
+const ORIGIN = "http://127.0.0.1:<порт>";
+const OUT = "/out";
 
 (async () => {
   const browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 });
   const errors = [];
+  const external = [];
 
   page.on("pageerror", (error) => errors.push(String(error)));
   page.on("console", (message) => message.type() === "error" && errors.push(message.text()));
-  await page.goto("http://127.0.0.1:<порт>/index.html");
+  await page.route("**/*", (route) => {
+    const url = route.request().url();
+
+    if (url.startsWith(`${ORIGIN}/`) || url.startsWith("data:") || url.startsWith("blob:")) {
+      return route.continue();
+    }
+    external.push(url);
+    return route.abort();
+  });
+  await page.routeWebSocket(/.*/, (socket) => {
+    external.push(socket.url());
+    socket.close();
+  });
+  await page.goto(`${ORIGIN}/index.html`);
 
   const target = page.locator("<селектор места правки>");
 
   await target.waitFor({ timeout: 20000 });
-  await page.screenshot({ path: "/out/1-overview.png" });
+  await page.screenshot({ path: `${OUT}/1-overview.png` });
 
+  await target.scrollIntoViewIfNeeded();
   const box = await target.boundingBox();
-  await page.screenshot({ path: "/out/2-closeup.png", clip: { x: box.x - 200, y: box.y - 40, width: 600, height: 160 } });
+  await page.screenshot({
+    path: `${OUT}/2-closeup.png`,
+    clip: { x: Math.max(0, box.x - 200), y: Math.max(0, box.y - 40), width: 600, height: 160 },
+  });
 
   await target.click();
-  await page.screenshot({ path: "/out/3-after.png" });
-  console.log(JSON.stringify({ title: await target.getAttribute("title"), errors }, null, 2));
+  await page.screenshot({ path: `${OUT}/3-after.png` });
+  const title = await target.getAttribute("title");
+
+  console.log(JSON.stringify({ title, errors, external }, null, 2));
   await browser.close();
 })();
 ```
 
+- Пути `/pw/…` и `/out` — точки монтирования Docker. Playwright на хосте: путь к своему
+  `playwright-core` и каталог снимков. MCP Playwright скрипт не исполняет — те же шаги его
+  инструментами, а сторонние запросы сверь по `browser_network_requests`.
+- **Сторонние запросы обрываются и записываются в `external`.** Свой адрес подставки, `data:` и
+  `blob:` проходят, остальное — нет, сокеты тоже. Непустой `external` — блокер: снимки не отдавай,
+  найди, что тянет чужой адрес (шрифт, CDN, аналитика, настоящий API), и убери из подставки.
+  Оборванный запрос оставляет в `errors` строку `net::ERR_FAILED` — после чистки она уйдёт.
+- Общий вид снимай до прокрутки. Перед крупным планом — `scrollIntoViewIfNeeded()`: `clip`
+  считается от окна, и для элемента ниже первого экрана без прокрутки снимок падает с «Clipped
+  area is either empty or outside».
 - Ждать элемент, а не время: `waitFor` вместо длинного `waitForTimeout`.
 - Нативная подсказка `title` на снимок не попадает — прочитай атрибут и приведи текст в подписи.
 - Телефон: `viewport: { width: 390, height: 844 }`, `isMobile: true`, `hasTouch: true`.
 - Тема: если приложение берёт её из атрибута или класса (`data-theme`, `.dark`), выстави его
   в подставке. Если из системной настройки — `page.emulateMedia({ colorScheme: "dark" })`.
-- Скрипт печатает `errors` — пустой список проверь до отправки снимков.
+- Скрипт печатает `errors` и `external` — оба проверь до отправки снимков.
 
 ## 3. Подставная страница для компонента SPA
 
@@ -88,13 +136,31 @@ const { chromium } = require("<playwright-core>");
 - **Буфер обмена** подменяется заглушкой, которая складывает текст в `window.__copied`: так
   скрипт съёмки прочитает, что скопировала кнопка.
 - **Свойства корня** — как их отдаёт серверный шаблон или как их задают тесты экрана.
-- **Сборка** — сборщиком проекта из его `node_modules`: `resolve.modules` и
-  `resolveLoader.modules` указывают на них, пресеты babel — через
-  `require.resolve(<пресет>, { paths: [<node_modules проекта>] })`. Правила для CSS/SCSS —
-  как в конфиге проекта. Vite — `vite build` с `root` во временном каталоге и тем же alias.
+- **Сборка** — сборщиком проекта из его `node_modules`. Пакеты ищутся вверх от файла, который их
+  импортирует, а точка входа лежит во временном каталоге — поэтому для любого сборщика
+  `ln -s <проект>/node_modules <tmp>/node_modules`. Правила для CSS/SCSS — как в конфиге проекта.
+  - webpack: симлинк заменяет `resolve.modules` и `resolveLoader.modules`. Пресет babel не
+    нашёлся — `require.resolve(<пресет>, { paths: [<node_modules проекта>] })`.
+  - Vite: корень — позиционный аргумент `vite build <tmp>` или `root` в конфиге; флага `--root`
+    у `vite build` нет. Alias — тот же.
+
+**До и после.** «До» собирай из выгрузки базового коммита, а не из worktree: worktree меняет `.git`.
+
+```bash
+mkdir -p <tmp>/base && git archive <базовый коммит> | tar -x -C <tmp>/base
+ln -s <проект>/node_modules <tmp>/base/node_modules
+```
+
+Вторая подставка для «до» — копия первой, alias сборки в ней указывает на тот же корень
+исходников, но внутри `<tmp>/base`, а не рабочего дерева; `node_modules` — тем же симлинком.
+Иначе «до» соберётся из кода ветки и выйдет таким же, как «после», или сборка упадёт на путях.
+Зависимости у обеих — из текущего `node_modules`: если ветка меняла пакеты, скажи об этом
+в подписи.
 
 Частые ловушки:
 
+- **Кодировка.** В `index.html` подставки обязателен `<meta charset="utf-8">`: `python3 -m
+  http.server` не отдаёт charset, и без него русский текст превращается в кракозябры.
 - **Фон и шрифты страницы задаёт общий макет приложения**, которого в подставке нет: тёмный
   экран выйдет на белом. Задай `body` фон и цвет текста из токенов дизайн-системы проекта и
   оговори в подписи, если шрифт системный.
@@ -149,6 +215,7 @@ cd <каталог сборки> && exec python3 -m http.server <порт> --bin
 ## 7. Перед отправкой
 
 - Открыл каждый снимок сам? Фон, шрифты, данные на месте, ошибок страницы нет?
+- `external` пуст — страница не просила ничего, кроме своего адреса?
 - На снимках нет реальных людей, сумм, телефонов, токенов, внутренних адресов?
 - Подпись говорит, из какой ветки и коммита собрано и что подменено?
-- Свои серверы погашены, временные worktree удалены?
+- Свои серверы погашены, выгрузка базового коммита удалена?
