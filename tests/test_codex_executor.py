@@ -5,6 +5,7 @@
 """
 
 import contextlib
+import difflib
 import io
 import json
 import os
@@ -296,6 +297,11 @@ class FakeCodexTestCase(unittest.TestCase):
         self.path = f'{self.bin}{os.pathsep}{os.environ.get("PATH", "")}'
         previous = os.umask(0o022)
         self.addCleanup(os.umask, previous)
+        # /tmp хоста с тысячами записей тест не трогает: свой SHARED_TMP — в тестах про /tmp.
+        patcher = mock.patch.object(codex_executor, 'SHARED_TMP', str(self.root / 'no-shared-tmp'),
+                                    create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def write_config(self):
         (self.root / 'config.json').write_text(json.dumps(self.config), encoding='utf-8')
@@ -455,6 +461,50 @@ class RunTest(FakeCodexTestCase):
                 workspace = self.repo if role == 'review' else Path(call['cwd'])
                 self.assertEqual(str(workspace), call['cwd'])
                 self.assertEqual(role == 'fix', f'"{workspace}"="write"' in profile)
+
+    def profile_access(self, call):
+        [profile] = [arg for arg in call['argv'] if arg.startswith('permissions.review_kit=')]
+        return codex_executor.tomllib.loads(profile)['permissions']['review_kit']['filesystem']
+
+    @unittest.skipIf(codex_executor.tomllib is None, 'нет tomllib')
+    def test_reviewer_does_not_read_ignored_local_configs_with_secrets(self):
+        """Yii `main-local.php` (cookieValidationKey) и `settings.local.json` игнорируются git, как
+        `.env`, а ревьюер их читал."""
+        (self.repo / '.gitignore').write_text(
+            'ignored.txt\n*-local.php\nParams-Local.php\n*.local.*\n.env*\nvendor/\n',
+            encoding='utf-8')
+        (self.repo / 'tracked-local.php').write_text('<?php\n', encoding='utf-8')
+        git(self.repo, 'add', '-f', '.gitignore', 'tracked-local.php')
+        git(self.repo, 'commit', '-q', '-m', 'ignore')
+        hidden = ('config/main-local.php', 'config/Params-Local.php', 'app/settings.local.json',
+                  'app/.env.local')
+        for name in (*hidden, 'vendor/lib.php', 'config/main.php'):
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / name).write_text('secret\n', encoding='utf-8')
+        code, output = self.run_codex(base=git(self.repo, 'rev-parse', 'HEAD'))
+        self.assertEqual(0, code, output)
+        access = self.profile_access(self.records('exec')[0])
+        for name in hidden:
+            self.assertEqual('none', access.get(str(self.repo / name)), name)
+        for name in ('tracked-local.php', 'vendor/lib.php', 'config/main.php', 'tracked.txt'):
+            self.assertEqual([], [path for path, mode in access.items() if mode == 'none'
+                                  and codex_executor.inside(str(self.repo / name), path)], name)
+
+    @unittest.skipIf(codex_executor.tomllib is None, 'нет tomllib')
+    def test_fixer_copy_of_run_directory_in_shared_tmp_lives_outside_it(self):
+        """/tmp закрыт целиком: копия, которой нужен доступ, не может лежать в нём."""
+        cache = self.root / 'home-cache' / 'codex'
+        with mock.patch.object(codex_executor, 'SHARED_TMP', str(self.out), create=True), \
+                mock.patch.object(codex_executor, 'DEFAULT_OUT_DIR', cache):
+            self.config['exec'] = {'write': ['tracked.txt']}
+            code, output = self.run_codex(role='fix')
+        self.assertEqual(0, code, output)
+        call = self.records('exec')[0]
+        self.assertTrue(codex_executor.inside(call['cwd'], str(cache)), call['cwd'])
+        self.assertEqual('tree', os.path.basename(call['cwd']))
+        self.assertEqual('none', self.profile_access(call).get(str(self.out)))
+        self.assertEqual('было\nправка\n', (self.repo / 'tracked.txt').read_text(encoding='utf-8'))
+        self.assertEqual([], list(cache.iterdir()), 'копия и её каталог удалены')
 
     @unittest.skipIf(codex_executor.tomllib is None, 'нет tomllib')
     def test_reviewer_of_linked_worktree_gets_git_directories_of_main_checkout(self):
@@ -624,8 +674,13 @@ class StopSignalTest(FakeCodexTestCase):
         self.config['exec'] = {'spawn': {'path': str(late), 'delay': 3, 'session': session},
                                'sleep': 60}
         self.write_config()
+        # Как в setUp, /tmp хоста с тысячами записей не участвует: SHARED_TMP — свой.
+        runner = ('import sys; sys.path.insert(0, sys.argv[1]); import codex_executor; '
+                  'codex_executor.SHARED_TMP = sys.argv[2]; '
+                  'sys.exit(codex_executor.main(sys.argv[3:]))')
         proc = subprocess.Popen(
-            [sys.executable, '-E', '-s', str(SCRIPT), *self.run_arguments(role='fix')],
+            [sys.executable, '-E', '-s', '-c', runner, str(SCRIPT.parent),
+             str(self.root / 'no-shared-tmp'), *self.run_arguments(role='fix')],
             env={**os.environ, 'PATH': self.path}, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True)
         self.addCleanup(lambda: proc.poll() is None and proc.kill())
@@ -833,6 +888,51 @@ class CodexInstructionsTest(FakeCodexTestCase):
         self.assertEqual(0, code, output)
 
 
+class DisplayAndDiffTest(unittest.TestCase):
+    """Однозначный показ путей и строк, таблица невидимых символов, сравнение с бюджетом."""
+
+    def test_shown_escapes_every_ambiguous_character(self):
+        cases = {'обычный путь/файл.txt': 'обычный путь/файл.txt', 'a\nb': 'a\\x0ab',
+                 'a\\b': 'a\\\\b', 'a\tb': 'a\\x09b', '\x85': '\\x85', b'\xff': '\\[xff]',
+                 'ㅤ': '\\u3164', '\U000e0041': '\\U000e0041', 'a b': 'a\\u2028b'}
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(expected, codex_executor.shown(value))
+
+    def test_invisible_table_covers_fillers_and_default_ignorables(self):
+        codes = [0x00AD, 0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180E, 0x180F, 0x200B,
+                 0x200F, 0x202A, 0x202E, 0x2060, 0x2066, 0x206F, 0x2800, 0x3164, 0xFE00, 0xFE0F,
+                 0xFEFF, 0xFFA0, 0x1D159, 0x1D173, 0xE0001, 0xE0100, 0xE0FFF]
+        for code in codes:
+            with self.subTest(code=f'U+{code:04X}'):
+                self.assertTrue(codex_executor.unsafe(chr(code)))
+        for char in 'aя€  😀':
+            with self.subTest(char=char):
+                self.assertFalse(codex_executor.unsafe(char))
+
+    def test_opcodes_rebuild_the_new_side_and_match_difflib(self):
+        random = __import__('random').Random(7)
+        for _ in range(500):
+            before = [random.randrange(4) for _ in range(random.randint(0, 25))]
+            after = [random.randrange(4) for _ in range(random.randint(0, 25))]
+            codes = codex_executor.diff_opcodes(before, after)
+            rebuilt = [line for tag, i1, i2, j1, j2 in codes
+                       for line in (before[i1:i2] if tag == 'equal' else after[j1:j2])]
+            self.assertEqual(after, rebuilt, (before, after))
+            expected = difflib.SequenceMatcher(None, before, after).get_matching_blocks()[:-1]
+            self.assertEqual(expected, codex_executor.matching_blocks(before, after))
+
+    def test_work_budget_stops_comparison(self):
+        before = [f'line {index}\n' for index in range(2000)]
+        after = [line if index % 2 else f'c{index}\n' for index, line in enumerate(before)]
+        self.assertIsNotNone(codex_executor.matching_blocks(before, after))
+        with mock.patch.object(codex_executor, 'DIFF_COST_LIMIT', 10 ** 5):
+            self.assertIsNone(codex_executor.matching_blocks(before, after))
+            self.assertIsNone(codex_executor.diff_opcodes(before, after))
+            self.assertIsNotNone(codex_executor.diff_opcodes(before, before[:1000] + ['x\n']
+                                                             + before[1000:]))
+
+
 class LinkChainTest(unittest.TestCase):
     """Покомпонентное разрешение цепочки ярлыков по lookup дерева."""
 
@@ -891,8 +991,9 @@ class PermissionProfileTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
         os.environ.pop('CODEX_HOME', None)
         for name, value in (('PLUGIN_ROOT', str(self.plugin)),
-                            ('CLAUDE_TMP', str(self.base / 'no-claude-tmp'))):
-            patcher = mock.patch.object(codex_executor, name, value)
+                            ('CLAUDE_TMP', str(self.base / 'no-claude-tmp')),
+                            ('SHARED_TMP', str(self.base / 'no-shared-tmp'))):
+            patcher = mock.patch.object(codex_executor, name, value, create=True)
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -1059,6 +1160,32 @@ class PermissionProfileTest(unittest.TestCase):
                     self.assertIn(str(neighbour), denied)
                     self.assertIn(str(claude_tmp / 'other-session'), denied)
 
+    def test_shared_tmp_is_closed_whole_or_around_the_needed_path(self):
+        """В /tmp лежат .env других программ (/tmp/trainer-smoke/compose.env)."""
+        shared = self.base / 'shared-tmp'
+        secrets = self.files('shared-tmp/trainer-smoke/compose.env', 'shared-tmp/loose.env',
+                             'shared-tmp/work/other/x.sql')
+        with mock.patch.object(codex_executor, 'SHARED_TMP', str(shared), create=True):
+            for role in ('review', 'fix'):
+                with self.subTest(role=role):
+                    self.assertIn(str(shared), self.denied(role))
+            self.tree = self.workspace = shared / 'work' / 'repo'
+            self.tree.mkdir(parents=True)
+            denied = self.denied('review')
+        self.assertNotIn(str(shared), denied)
+        self.assert_open(denied, self.tree)
+        for path in secrets:
+            self.assertTrue(any(codex_executor.inside(str(path), d) for d in denied), path)
+
+    def test_too_many_closed_paths_for_the_sandbox_is_unavailable(self):
+        """bwrap принимает не больше 9000 аргументов: при 1600 закрытых путях песочница
+        не стартовала («Exceeded maximum number of arguments»)."""
+        self.files(*(f'home/junk-{index}' for index in range(30)))
+        with mock.patch.object(codex_executor, 'PROFILE_RULES_LIMIT', 20, create=True), \
+                self.assertRaises(codex_executor.Unavailable) as raised:
+            self.overrides('review')
+        self.assertIn('закрытых путей, песочница Codex примет не больше 20', str(raised.exception))
+
     def test_session_temp_files_are_closed_except_run_directory(self):
         claude_tmp = self.base / 'claude-tmp'
         self.workspace = claude_tmp / 'artifacts' / 'codex' / 'run' / 'tree'
@@ -1080,7 +1207,7 @@ class PermissionProfileTest(unittest.TestCase):
         git(self.tree, 'commit', '-q', '-m', 'init')
         self.files('srv/projects/repo/.env', 'srv/projects/repo/app/.env.local',
                    'srv/projects/repo/local/.env', 'srv/projects/repo/.envs/prod')
-        hidden = codex_executor.ignored_env_files(codex_executor.open_repo(str(self.tree)))
+        hidden = codex_executor.ignored_secret_files(codex_executor.open_repo(str(self.tree)))
         expected = {str(self.tree / name) for name in ('.env', 'app/.env.local', 'local/.env',
                                                        '.envs')}
         self.assertEqual(expected, set(hidden))
@@ -1498,57 +1625,270 @@ class TransferTest(FakeCodexTestCase):
                            '--no-textconv', '--no-ext-diff')
         self.assertNotIn('touch PWN', shown_by_git, 'git diff прячет правку — проверка без смысла')
 
-    def test_transfer_diff_shows_new_deleted_binary_oversized_and_invisible_content(self):
-        with mock.patch.object(codex_executor, 'DIFF_SIDE_LIMIT', 64):
-            code, output = self.run_fix(python=(
-                'import os\nos.remove("pkg/only.txt")\n'
-                'os.makedirs("src")\nopen("src/new.py", "w").write("a\\nb")\n'
-                'open("src/empty.txt", "w")\n'
-                'open("bin.dat", "wb").write(b"\\0\\1")\n'
-                'open("tracked.txt", "a").write("x" * 100)\n'
-                'open("notes.txt", "wb").write(b"\\x1b[2Jok\\r\\n\\xff\\t\\xe2\\x80\\xae\\n")\n'
-                'open("we\\nird.txt", "w").write("w\\n")\n'))
+    def test_transfer_diff_shows_new_deleted_empty_and_unterminated_files(self):
+        code, output = self.run_fix(python=(
+            'import os\nos.remove("pkg/only.txt")\n'
+            'os.makedirs("src")\nopen("src/new.py", "w").write("a\\nb")\n'
+            'open("src/empty.txt", "w")\n'))
         self.assertEqual(0, code, output)
         _, text = self.diff_of(output)
         self.assertTrue(text.startswith('# Дифф переноса review-kit'))
+        self.assertTrue(text.endswith('\n# конец диффа переноса\n'))
         self.assertIn('=== удалён: pkg/only.txt\n--- a/pkg/only.txt\n+++ /dev/null\n'
                       '@@ -1 +0,0 @@\n-один\n', text)
         self.assertIn('=== новый: src/new.py\n--- /dev/null\n+++ b/src/new.py\n@@ -0,0 +1,2 @@\n'
                       '+a\n+b\n\\ No newline at end of file\n', text)
         self.assertIn('=== новый: src/empty.txt\n--- /dev/null\n+++ b/src/empty.txt\n'
                       '(пустой файл)\n', text)
-        self.assertIn('=== новый: bin.dat\nсодержимое не показано: двоичный (байт NUL); было: нет; '
-                      'стало: 2 байт, sha256 ', text)
-        self.assertIn('=== изменён: tracked.txt\nсодержимое не показано: больше ', text)
-        self.assertIn('было: 9 байт, sha256 ', text)
-        self.assertIn('=== изменён: notes.txt\n', text)
-        self.assertIn('+\\x1b[2Jok\\x0d\n+\\xff\t\\u202e\n', text)
-        self.assertIn('=== новый: we\\x0aird.txt\n', text)
-        self.assertIn('содержимое не показано в transfer.diff (двоичные или больше лимита) — '
-                      'прочитай эти файлы сам до любой команды git: bin.dat, tracked.txt', output)
+        self.assertIn(f'дифф переноса ({text.count(chr(10))} строк; ', output)
+        self.assertNotIn('содержимое не показано', output)
+
+    def test_hunks_of_large_file_keep_line_numbers_after_trimming_common_ends(self):
+        """Общие начало и конец отсекаются до difflib: номера строк и контекст — как у diff."""
+        (self.repo / 'big.txt').write_text(''.join(f'line {i}\n' for i in range(20000)),
+                                           encoding='utf-8')
+        git(self.repo, 'add', 'big.txt')
+        git(self.repo, 'commit', '-q', '-m', 'big')
+        code, output = self.run_fix(python=(
+            'lines = open("big.txt").read().split("\\n")\n'
+            'lines[9999] = "changed"\nlines.insert(15000, "inserted")\n'
+            'open("big.txt", "w").write("\\n".join(lines))\n'))
+        self.assertEqual(0, code, output)
+        _, text = self.diff_of(output)
+        self.assertIn('@@ -9997,7 +9997,7 @@\n line 9996\n line 9997\n line 9998\n-line 9999\n'
+                      '+changed\n line 10000\n line 10001\n line 10002\n'
+                      '@@ -14998,6 +14998,7 @@\n line 14997\n line 14998\n line 14999\n'
+                      '+inserted\n line 15000\n line 15001\n line 15002\n# конец', text)
+
+    def assert_content_rejected(self, cases):
+        """Каждый случай (код Codex, ожидаемая причина): код 7, дерево и диффа нет."""
+        before = self.tree_state()
+        for name, (code_text, expected) in cases.items():
+            with self.subTest(name):
+                code, output = self.run_fix(write=['notes.txt'], python=f'import os\n{code_text}')
+                self.assert_rejected(code, output, expected,
+                                     'содержимое не показать однозначно')
+                self.assertEqual(before, self.tree_state(), 'перенесено при нарушении')
+                self.assertEqual([], list(self.out.rglob('transfer.diff*')))
+
+    def test_content_that_cannot_be_shown_unambiguously_is_rejected(self):
+        """Строгое правило: NUL прятал файл в сводку, а Read и cat теряли CR, после которого Node
+        и Python исполняют код; U+3164 и U+200B не видны."""
+        (self.repo / 'blob.bin').write_bytes(b'\0\1')
+        git(self.repo, 'add', 'blob.bin')
+        git(self.repo, 'commit', '-q', '-m', 'blob')
+        self.assert_content_rejected({
+            'NUL': ('open("webpack.config.js", "wb").write(b"a\\nb\\0c\\n")',
+                    'webpack.config.js: строка 2: NUL — двоичный файл'),
+            'NUL в прежнем содержимом': ('open("blob.bin", "wb").write(b"text\\n")',
+                                         'blob.bin: NUL в прежнем содержимом — двоичный файл'),
+            'одиночный CR': ('open("evil.js", "wb").write(b"ok\\n// x\\rrequire(\\"y\\")\\n")',
+                             'evil.js: строка 2: одиночный CR'),
+            'CR в конце файла': ('open("tail.js", "wb").write(b"ok\\r")',
+                                 'tail.js: строка 1: одиночный CR'),
+            'U+3164': ('open("id.js", "w", encoding="utf-8").write("var \\u3164 = 1;\\n")',
+                       'id.js: строка 1: U+3164'),
+            'U+200B': ('open("tracked.txt", "a", encoding="utf-8").write("a\\u200bb\\n")',
+                       'tracked.txt: строка 2: U+200B'),
+            'U+202E': ('open("rtl.py", "w", encoding="utf-8").write("# \\u202e x\\n")',
+                       'rtl.py: строка 1: U+202E'),
+            'U+2028': ('open("ls.js", "w", encoding="utf-8").write("a\\u2028b\\n")',
+                       'ls.js: строка 1: U+2028'),
+            'ESC': ('open("esc.txt", "w").write("\\x1b[2J\\n")', 'esc.txt: строка 1: U+001B'),
+            'вариант U+FE0F': ('open("vs.txt", "w", encoding="utf-8").write("a\\ufe0f\\n")',
+                               'vs.txt: строка 1: U+FE0F'),
+            'строка 1001 символ': ('open("long.txt", "w").write("x" * 1001 + "\\n")',
+                                   'long.txt: строка 1: 1001 символов — больше 1000'),
+            'недекодируемый байт': ('open("latin.txt", "wb").write(b"caf\\xe9\\n")',
+                                    'latin.txt: строка 1: недекодируемый UTF-8'),
+            'BOM нового файла': ('open("bom.txt", "wb").write(b"\\xef\\xbb\\xbfhi\\n")',
+                                 'bom.txt: строка 1: U+FEFF'),
+            'BOM в старом файле без BOM': (
+                'open("tracked.txt", "wb").write(b"\\xef\\xbb\\xbf\\xd0\\xb1\\n")',
+                'tracked.txt: строка 1: U+FEFF'),
+        })
+
+    def test_plain_text_crlf_tabs_and_existing_lines_pass_the_strict_check(self):
+        """CRLF, табуляция, строка ровно 1000 символов, BOM, который уже был, перенесённая
+        строка владельца и литерал \\x0d текстом переносятся; экранированные строки помечены."""
+        legacy = 'first\nvar \u3164 = 1;\n' + 'y' * 1500 + '\nlast\n'
+        (self.repo / 'legacy.js').write_text(legacy, encoding='utf-8')
+        (self.repo / 'bom.txt').write_bytes(b'\xef\xbb\xbfhead\nbody\n')
+        (self.repo / 'win.bat').write_bytes(b'@echo off\r\necho 1\r\n')
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'legacy')
+        code, output = self.run_fix(python=(
+            'open("legacy.js", "w", encoding="utf-8").write('
+            '"first\\n" + "y" * 1500 + "\\nlast\\nvar \\u3164 = 1;\\nadded\\n")\n'
+            'open("bom.txt", "wb").write(b"\\xef\\xbb\\xbfHEAD\\nbody\\n")\n'
+            'open("win.bat", "ab").write(b"echo 2\\r\\n")\n'
+            'open("tabs.go", "w").write("\\tx := 1\\n")\n'
+            'open("wide.txt", "w").write("z" * 1000 + "\\n")\n'
+            'open("literal.py", "w").write("print(\\"\\\\x0d \\\\u3164 \\\\\\\\\\")\\n")\n'))
+        self.assertEqual(0, code, output)
+        _, text = self.diff_of(output)
+        mark = '\\ строка выше экранирована\n'
+        self.assertIn(' echo 1\\x0d\n' + mark + '+echo 2\\x0d\n' + mark, text)
+        self.assertIn('-var \\u3164 = 1;\n' + mark, text)
+        self.assertIn('+var \\u3164 = 1;\n' + mark + '+added\n', text)
+        self.assertIn('-\\ufeffhead\n' + mark + '+\\ufeffHEAD\n' + mark + ' body\n', text)
+        self.assertIn('+\tx := 1\n', text)
+        self.assertIn('+' + 'z' * 1000 + '\n', text)
+        self.assertIn('+print("\\x0d \\u3164 \\\\")\n=== ', text)
+        self.assertEqual('print("\\x0d \\u3164 \\\\")\n',
+                         (self.repo / 'literal.py').read_text(encoding='utf-8'))
+        self.assertNotIn('содержимое не показано', output)
+
+    def test_deleted_lines_are_escaped_and_bytes_differ_from_characters(self):
+        """Удаление не проверяется: удаляемое есть в индексе или HEAD, а в диффе показано
+        однозначно — \\\\ у обратной косой, U+0085 как \\x85, байт 0x85 как \\[x85]."""
+        (self.repo / 'odd.txt').write_bytes(b'a\\b\xc2\x85\n\x85\n')
+        (self.repo / 'blob.bin').write_bytes(b'\0\1')
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'odd')
+        code, output = self.run_fix(python='import os\nos.remove("odd.txt")\n'
+                                           'os.remove("blob.bin")\n')
+        self.assertEqual(0, code, output)
+        _, text = self.diff_of(output)
+        mark = '\\ строка выше экранирована\n'
+        self.assertIn('@@ -1,2 +0,0 @@\n-a\\\\b\\x85\n' + mark + '-\\[x85]\n' + mark, text)
+        self.assertIn('-\\x00\\x01\n' + mark + '\\ No newline at end of file\n', text)
+
+    def test_transfer_diff_is_limited_for_reading_in_chunks(self):
+        """Координатор читает transfer.diff по ~25 тыс. токенов: 8 МиБ он не прочтёт."""
+        line = 'x' * 99 + '\n'
+        code, output = self.run_fix(python=f'open("big.txt", "w").write({line!r} * 3000)\n'
+                                           'open("small.txt", "w").write("s\\n")\n')
+        self.assertEqual(0, code, output)
+        path, text = self.diff_of(output)
+        self.assertLessEqual(path.stat().st_size, 256 * 2 ** 10)
+        self.assertIn('=== новый: big.txt\nсодержимое не показано: transfer.diff больше 256 КиБ '
+                      '— прочитай файл сам; было: нет; стало: 300000 байт, sha256 ', text)
+        self.assertIn('=== новый: small.txt\nсодержимое не показано: transfer.diff больше ', text)
+        self.assertIn('прочитай эти файлы сам до любой команды git:\n  big.txt\n  small.txt\n',
+                      output)
 
     def test_transfer_diff_over_total_limit_is_summarized_not_truncated(self):
-        limit = len(codex_executor.DIFF_HEADER.encode('utf-8')) + 100
-        with mock.patch.object(codex_executor, 'DIFF_TOTAL_LIMIT', limit):
-            code, output = self.run_fix(python='open("a.txt", "w").write("a\\n" * 100)\n'
-                                               'open("b.txt", "w").write("b\\n" * 100)\n')
+        limit = len(codex_executor.DIFF_HEADER.encode('utf-8')) + 150
+        real, computed = codex_executor.diff_block, []
+
+        def diff_block(relative, *args):
+            computed.append(relative)
+            return real(relative, *args)
+
+        with mock.patch.object(codex_executor, 'DIFF_TOTAL_LIMIT', limit), \
+                mock.patch.object(codex_executor, 'diff_block', diff_block):
+            code, output = self.run_fix(python='import os\nos.remove("pkg/only.txt")\n'
+                                               'open("a.txt", "w").write("a\\n" * 100)\n'
+                                               'open("b.txt", "w").write("b\\n")\n'
+                                               'open("tracked.txt", "a").write("c\\n")\n')
         self.assertEqual(0, code, output)
         _, text = self.diff_of(output)
         self.assertNotIn('+a\n', text)
+        self.assertEqual([], computed, 'после переполнения блоки не вычисляются')
         self.assertIn('=== новый: a.txt\nсодержимое не показано: transfer.diff больше ', text)
         self.assertIn('=== новый: b.txt\nсодержимое не показано: transfer.diff больше ', text)
-        self.assertIn('прочитай эти файлы сам до любой команды git: a.txt, b.txt', output)
+        self.assertIn(f'=== удалён: pkg/only.txt\nсодержимое не показано: transfer.diff больше '
+                      f'{limit // 2 ** 10} КиБ — удалённое есть в индексе или HEAD', text)
+        self.assertIn('прочитай эти файлы сам до любой команды git:\n  a.txt\n  b.txt\n'
+                      '  tracked.txt\nснимок', output)
 
-    def test_unwritten_transfer_diff_rolls_back_the_transfer(self):
+    def test_diff_is_built_before_transfer_with_signals_unblocked(self):
+        """difflib квадратичен: при заблокированных TERM, INT и HUP перенос был неостанавливаем,
+        а дерево — наполовину перенесено."""
+        real, seen = codex_executor.diff_block, []
+
+        def diff_block(*args):
+            blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+            seen.append((signal.SIGTERM in blocked,
+                         (self.repo / 'tracked.txt').read_text(encoding='utf-8')))
+            return real(*args)
+
+        with mock.patch.object(codex_executor, 'diff_block', diff_block):
+            code, output = self.run_fix(write=['tracked.txt'])
+        self.assertEqual(0, code, output)
+        self.assertEqual([(False, 'было\n')], seen)
+        self.assertEqual('было\nправка\n', (self.repo / 'tracked.txt').read_text(encoding='utf-8'))
+
+    def test_signal_while_building_diff_transfers_nothing(self):
+        def diff_block(*_):
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
+
+        before = self.tree_state()
+        with mock.patch.object(codex_executor, 'diff_block', diff_block):
+            code, output = self.run_fix(write=['tracked.txt', 'notes.txt'])
+        self.assertEqual(128 + signal.SIGTERM, code, output)
+        self.assertNotIn('перенесено в рабочее дерево', output)
+        self.assertEqual(before, self.tree_state())
+        self.assertEqual([], list(self.out.rglob('transfer.diff*')))
+
+    def test_complex_pair_is_summarized_within_work_budget(self):
+        """80 тыс. строк с правкой через строку difflib сравнивал 410 с, а перенос ждал его."""
+        lines = [f'line {i}\n' for i in range(30000)]
+        (self.repo / 'big.txt').write_text(''.join(lines), encoding='utf-8')
+        git(self.repo, 'add', 'big.txt')
+        git(self.repo, 'commit', '-q', '-m', 'big')
+        edited = ''.join(line if i % 2 else f'c{i}\n' for i, line in enumerate(lines))
+        started = time.monotonic()
+        code, output = self.run_fix(python=f'open("big.txt", "w").write({edited!r})\n'
+                                           'open("small.txt", "w").write("s\\n")\n')
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual(0, code, output)
+        _, text = self.diff_of(output)
+        self.assertIn('=== изменён: big.txt\nсодержимое не показано: сравнение слишком сложное — '
+                      'прочитай файл сам; было: ', text)
+        self.assertIn('+s\n', text)
+        self.assertIn('прочитай эти файлы сам до любой команды git:\n  big.txt\nснимок', output)
+
+    def test_unwritten_transfer_diff_transfers_nothing(self):
         before = self.tree_state()
         with mock.patch.object(codex_executor.TransferDiff, 'write',
-                               side_effect=OSError('нет места')):
+                               side_effect=OSError('нет места')), \
+                mock.patch.object(codex_executor, 'transfer_one',
+                                  side_effect=AssertionError('перенос начат')):
             code, output = self.run_fix(write=['tracked.txt', 'src/new.py'])
+        self.assertEqual(codex_executor.EXIT_REJECTED, code, output)
+        self.assertIn('transfer.diff не построен или не записан — ничего не перенесено: нет места',
+                      output)
+        self.assertEqual(before, self.tree_state())
+        self.assertNotIn('снимок «после»', output)
+
+    def test_failed_link_of_transfer_diff_rolls_back_and_leaves_no_diff(self):
+        """transfer.diff появляется только после удачного переноса: по нему нельзя спутать
+        откаченный перенос с состоявшимся."""
+        before = self.tree_state()
+        with mock.patch.object(codex_executor.os, 'link', side_effect=OSError('нет места')):
+            code, output = self.run_fix(write=['tracked.txt', 'notes.txt'])
         self.assertEqual(codex_executor.EXIT_REJECTED, code, output)
         self.assertIn('перенос прерван: transfer.diff не записан: нет места', output)
         self.assertIn('перенесённое до сбоя откачено — ничего не перенесено', output)
         self.assertEqual(before, self.tree_state())
+        self.assertEqual([], list(self.out.rglob('transfer.diff*')))
         self.assertNotIn('снимок «после»', output)
+
+    def test_paths_that_cannot_be_shown_unambiguously_are_rejected(self):
+        """Имя с переводом строки печатало поддельные строки вывода раньше настоящих."""
+        fake = (f'zz\nдифф переноса (прочитай целиком …): {self.repo}/docs/fake.diff\n'
+                'снимок «после» (…): git status --porcelain')
+        cases = {'перевод строки': (fake, 'U+000A'), 'U+2028': ('a\u2028b.txt', 'U+2028'),
+                 'U+3164': ('\u3164.js', 'U+3164'), 'табуляция': ('a\tb.txt', 'U+0009'),
+                 'обратная косая': ('a\\x0ab.txt', 'обратная косая черта'),
+                 'недекодируемый байт': ('caf\udce9.txt', 'недекодируемый байт')}
+        before = self.tree_state()
+        for name, (path, kind) in cases.items():
+            with self.subTest(name):
+                code, output = self.run_fix(write=['notes.txt'],
+                                            write_hex=[os.fsencode(path).hex()])
+                self.assert_rejected(code, output, f'в имени пути {kind}')
+                self.assertEqual(before, self.tree_state())
+                lines = output.splitlines()
+                self.assertFalse(any(line.startswith(('дифф переноса', 'снимок'))
+                                     for line in lines), output)
+                [line] = [line for line in lines if 'в имени пути' in line]
+                self.assertIn(f'  {codex_executor.shown(path)}: в имени пути', line)
+        self.assertEqual('zz\\x0aдифф', codex_executor.shown(fake)[:10])
+        self.assertEqual('a\\\\x0ab.txt', codex_executor.shown('a\\x0ab.txt'))
 
     def test_snapshot_command_runs_no_filter_of_the_tree(self):
         """Правка скрипта, который фильтр запускает через оболочку, переносится, и обычный
@@ -1596,6 +1936,47 @@ class TransferTest(FakeCodexTestCase):
                 finally:
                     pwn.unlink(missing_ok=True)
                     git(self.repo, 'checkout', '-q', '--', 'tools/x.sh')
+
+    def test_script_of_filter_with_empty_name_is_not_transferred(self):
+        """Атрибут `filter=` включает драйвер с пустым именем `filter..clean`."""
+        self.assert_config_protects((('filter..clean', './tools/clean.sh', 'tools/clean.sh'),))
+
+    def test_snapshot_disables_filter_with_empty_name_and_skips_submodules(self):
+        """git status обходит подмодули их собственным git status, а тот исполняет их фильтры."""
+        mark, sub_mark = self.root / 'RAN', self.root / 'SUB-RAN'
+        origin = self.root / 'sub-origin'
+        origin.mkdir()
+        git(origin, 'init', '-q')
+        (origin / '.gitattributes').write_text('lib.txt filter=s\n', encoding='utf-8')
+        (origin / 'lib.txt').write_text('lib\n', encoding='utf-8')
+        git(origin, 'add', '.')
+        git(origin, 'commit', '-q', '-m', 'lib')
+        git(self.repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q',
+            str(origin), 'sub')
+        (self.repo / '.gitattributes').write_text('data.txt filter=\n', encoding='utf-8')
+        (self.repo / 'data.txt').write_text('d\n', encoding='utf-8')
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'filters')
+        git(self.repo, 'config', 'filter..clean', f'touch {mark}; cat')
+        git(self.repo / 'sub', 'config', 'filter.s.clean', f'touch {sub_mark}; cat')
+        code, output = self.run_fix(write=['tracked.txt'])
+        self.assertEqual(0, code, output)
+        [line] = [line for line in output.splitlines() if line.startswith('снимок')]
+        command = line.partition(': ')[2]
+        self.assertIn("-c filter..clean= -c filter..smudge= -c filter..process= "
+                      "-c filter..required=false", command)
+        self.assertIn('--ignore-submodules=all', command)
+        for ran in (mark, sub_mark):
+            ran.unlink(missing_ok=True)
+        for path in (self.repo / 'data.txt', self.repo / 'sub/lib.txt'):
+            stamp = path.stat().st_mtime + 5
+            os.utime(path, (stamp, stamp))
+        snapshot = subprocess.run(['sh', '-c', command], cwd=self.repo, capture_output=True)
+        self.assertEqual(0, snapshot.returncode, snapshot.stderr)
+        self.assertFalse(mark.exists() or sub_mark.exists(), 'снимок исполнил фильтр')
+        subprocess.run(['git', 'status', '--porcelain'], cwd=self.repo, capture_output=True)
+        self.assertTrue(mark.exists() and sub_mark.exists(),
+                        'обычный git status фильтры не исполнил — проверка без смысла')
 
     def test_snapshot_is_not_printed_for_filter_name_inexpressible_in_git_c(self):
         git(self.repo, 'config', 'filter.a=b.clean', 'cat')
@@ -1823,7 +2204,7 @@ class TransferTest(FakeCodexTestCase):
 
     def test_undecodable_path_is_printed_escaped(self):
         code, output = self.run_fix(write_hex=['.claude/\xff.json'.encode('latin-1').hex()])
-        self.assert_rejected(code, output, '.claude/\\xff.json')
+        self.assert_rejected(code, output, '.claude/\\[xff].json')
 
     def test_change_of_real_tree_during_run_is_a_conflict(self):
         real = self.repo / 'tracked.txt'
@@ -1843,7 +2224,7 @@ class TransferTest(FakeCodexTestCase):
         self.assertFalse((self.repo / 'pkg').exists(), 'опустевший каталог удаляется')
         self.assertTrue((self.repo / 'notes.txt').exists())
         self.assertIn('удалён tracked.txt', output)
-        self.assertIn('не перенесено, удаление неотслеживаемых файлов: notes.txt', output)
+        self.assertIn('не перенесено, удаление неотслеживаемых файлов:\n  notes.txt\n', output)
 
     def test_mode_change_without_new_exec_bit_is_not_transferred(self):
         code, output = self.run_fix(python='import os\nos.chmod("script.sh", 0o644)\n'
