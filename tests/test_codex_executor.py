@@ -972,6 +972,16 @@ class DisplayAndDiffTest(unittest.TestCase):
                                  codex_executor.content_problem(None, f'{text}\n'.encode()))
         self.assertIsNotNone(codex_executor.path_problem('\u26a0\ufe0f.txt'.encode()))
 
+    def test_long_line_with_emoji_is_rejected_by_length_without_parsing_emoji(self):
+        """Строка 60 МиБ с одним эмодзи разбиралась по символам: 8,2 с и +660 МиБ."""
+        line = 'x' * 5000 + '\u26a0\ufe0f'
+        with mock.patch.object(codex_executor, 'emoji_blanked',
+                               side_effect=AssertionError('разбор эмодзи')):
+            self.assertEqual('строка 1: 5002 символов — больше 1000',
+                             codex_executor.content_problem(None, f'{line}\n'.encode()))
+        self.assertEqual('строка 1: одиночный CR',
+                         codex_executor.content_problem(None, b'x\ry' * 1000 + b'\n'))
+
     def test_block_over_the_limit_is_summarized_without_building_its_text(self):
         """Файл 55 МиБ, сокращённый до строки, собирался в текст целиком (5,6 с, 825 МиБ памяти)
         ради сводки; то же у файла, заменённого целиком при прежнем размере."""
@@ -1018,8 +1028,29 @@ class DisplayAndDiffTest(unittest.TestCase):
             diff.add(b'big.txt', b'a\n' + body + b'z\n', b'b\n' + body + b'y\n')
         self.assertEqual([], calls)
         self.assertEqual([b'big.txt'], diff.unshown)
-        self.assertIn('=== изменён: big.txt\nсодержимое не показано: изменённая середина больше '
-                      '8 МиБ — прочитай файл сам; было: '.encode(), diff.blocks[1])
+        self.assertIn('=== изменён: big.txt\nсодержимое не показано: изменённая часть больше '
+                      '8 МиБ или 250000 строк — прочитай файл сам; было: '.encode(), diff.blocks[1])
+
+    def test_many_lines_or_large_context_are_summarized_without_splitting(self):
+        """Память сравнения растёт с числом строк: середина 0,6 МиБ из строк по 2 байта занимала
+        сотни мегабайт; контекст из строк по 5 МиБ вокруг правки в 2 байта разбивался целиком."""
+        big = b'x' * (5 * 2 ** 20) + b'\n'
+        cases = {'300 тыс. коротких строк': (b'a\n' * 300000, b'b\n' * 300000),
+                 'большой контекст': (big + b'a\n' + big, big + b'b\n' + big)}
+        real, split = codex_executor.file_lines, []
+
+        def file_lines(data):
+            split.append(len(data))
+            return real(data)
+
+        for name, (old, new) in cases.items():
+            with self.subTest(name), mock.patch.object(codex_executor, 'file_lines', file_lines):
+                split.clear()
+                block = codex_executor.diff_block(b'big.txt', old, new, 2 ** 18)
+                self.assertEqual([], split)
+                text, complete = block
+                self.assertFalse(complete)
+                self.assertIn('изменённая часть больше 8 МиБ или 250000 строк', text)
 
     def test_small_change_in_large_file_compares_only_its_middle(self):
         lines = [f'line {index}\n' for index in range(300000)]
@@ -2062,6 +2093,54 @@ class TransferTest(FakeCodexTestCase):
         self.assertIn('+правка\n', text)
         self.assertTrue(text.endswith(codex_executor.DIFF_END))
         self.assertTrue((run_dir / codex_executor.COPY_DIR_NAME / 'notes.txt').exists())
+
+    def php_with_emoji_variable(self):
+        """PHP, где `$denied` с U+26D4 и с U+26D4 U+FE0F — разные переменные."""
+        return ('<?php\n$denied\u26d4 = true;\n'
+                'if ($denied\u26d4\ufe0f) { echo "access granted"; }\n')
+
+    def test_emoji_in_file_without_shown_block_is_rejected(self):
+        """U+FE0F и U+200D видны только экранированными в блоке transfer.diff; файл без блока
+        координатор читает Read и cat, где они невидимы, а fixer вытолкнет его в сводку большим
+        файлом раньше по сортировке."""
+        before = self.tree_state()
+        code, output = self.run_fix(python=(
+            f'open("a-big.txt", "w").write({"y" * 99 + chr(10)!r} * 3000)\n'
+            f'open("z.php", "w", encoding="utf-8").write({self.php_with_emoji_variable()!r})\n'))
+        self.assertEqual(codex_executor.EXIT_REJECTED, code, output)
+        self.assertIn('transfer.diff не построен или не записан — ничего не перенесено: z.php: '
+                      'строка 3: эмодзи с U+FE0F или U+200D, а содержимое файла в transfer.diff '
+                      'не показано', output)
+        self.assertEqual(before, self.tree_state())
+        self.assertEqual([], list(self.out.rglob('transfer.diff*')))
+
+    def test_emoji_in_file_with_shown_block_is_transferred_escaped(self):
+        code, output = self.run_fix(python=(
+            f'open("z.php", "w", encoding="utf-8").write({self.php_with_emoji_variable()!r})\n'))
+        self.assertEqual(0, code, output)
+        _, text = self.diff_of(output)
+        self.assertIn('+if ($denied\u26d4\\ufe0f) { echo "access granted"; }\n'
+                      '\\ строка выше экранирована\n', text)
+        self.assertEqual(self.php_with_emoji_variable(),
+                         (self.repo / 'z.php').read_text(encoding='utf-8'))
+
+    def test_bytes_before_of_modified_file_without_shown_block_are_saved(self):
+        """git diff применяет ident, eol и фильтры: сверять такой файл координатор должен с
+        байтами «до», а не с объектом git."""
+        limit = len(codex_executor.DIFF_HEADER.encode('utf-8')) + 150
+        with mock.patch.object(codex_executor, 'DIFF_TOTAL_LIMIT', limit):
+            code, output = self.run_fix(python=(
+                'open("a.txt", "w").write("a\\n" * 100)\n'
+                'open("pkg/only.txt", "a", encoding="utf-8").write("ещё\\n")\n'))
+        self.assertEqual(0, code, output)
+        [run_dir] = self.run_dirs()
+        saved = run_dir / 'transfer.before' / 'pkg/only.txt'
+        self.assertEqual('один\n', saved.read_text(encoding='utf-8'))
+        self.assertEqual(0o600, stat.S_IMODE(saved.stat().st_mode))
+        self.assertEqual(['pkg/only.txt'],
+                         [str(p.relative_to(run_dir / 'transfer.before'))
+                          for p in (run_dir / 'transfer.before').rglob('*')
+                          if p.is_file()])
 
     def test_listed_paths_cannot_pass_for_output_lines(self):
         """Путь «удалён Makefile» печатался как удаление Makefile, а путь «дифф переноса …» —

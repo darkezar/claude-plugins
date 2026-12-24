@@ -125,16 +125,21 @@ MAX_LINE_CHARS = 1000
 # нет: новый или удалённый файл больше остатка сразу идёт сводкой, а изменённый сравнивается
 # по стоимости ниже — его блок содержит только изменённые места.
 DIFF_NAME = 'transfer.diff'
+# Байты «до» изменённых файлов, чьё содержимое в диффе не показано: <каталог прогона>/<это>/<путь>.
+BEFORE_NAME = 'transfer.before'
 DIFF_TOTAL_LIMIT = 256 * 2 ** 10
 # difflib квадратичен и хуже: середину файла (без общих начала и конца) сравнение ведёт с
 # бюджетом работы find_longest_match (matching_blocks), а превысив его — сводка «прочитай сам».
 # Замер на Python 3.12 (23.12.2026): худшие пары — до 160 нс на единицу работы, то есть не больше
 # 1,3 с на файл; 80 тыс. строк с правкой через строку (410 с без бюджета) — сводкой.
 DIFF_COST_LIMIT = 8 * 10 ** 6
-# Изменённая середина (без общих по байтам начала и конца) больше этого — сводка без разбиения на
-# строки и difflib: файл 64 МиБ, заменённый целиком, занимал около 880 МиБ памяти общего сервера
-# (решение владельца 24.12.2026).
+# Изменённая часть (середина без общих по байтам начала и конца, с контекстом) больше этого —
+# сводка без разбиения на строки и difflib: файл 64 МиБ, заменённый целиком, занимал около 880 МиБ
+# памяти общего сервера (решение владельца 24.12.2026).
 DIFF_MIDDLE_LIMIT = 8 * 2 ** 20
+# Память сравнения растёт с числом строк, а не байт: 8 МиБ строк по 2 байта занимали 674 МиБ.
+# 250 тыс. строк — 8 МиБ строк обычной длины, пик сравнения около 80 МиБ (замер 24.12.2026).
+DIFF_MIDDLE_LINES = 250000
 DIFF_CONTEXT = 3
 COMPARE_CHUNK = 2 ** 16
 DIFF_END = '# конец диффа переноса\n'
@@ -233,9 +238,10 @@ ROLE_RULES = {
   конца строки CRLF, управляющие и невидимые символы (U+200B, U+202E, U+3164 и т. п.), BOM,
   строки длиннее 1000 символов и объявление кодировки, кроме UTF-8, в первых двух строках
   (`# -*- coding: ... -*-`, `# vim: set fileencoding=...`). Эмодзи с U+FE0F или U+200D внутри
-  (знак предупреждения, галочка, кейкап, «человек за ноутбуком») в тексте можно; эти символы вне
-  эмодзи — нет. В именах путей — никаких невидимых символов, в том числе эмодзи с ними, и
-  обратной косой черты. Иначе координатор отбросит прогон целиком.
+  (знак предупреждения, галочка, кейкап, «человек за ноутбуком») в тексте можно, кроме больших
+  правок (больше 256 КиБ диффа, 8 МиБ или 250000 строк), которые координатор читает без
+  экранирования; эти символы вне эмодзи — нет. В именах путей — никаких невидимых символов, в
+  том числе эмодзи с ними, и обратной косой черты. Иначе координатор отбросит прогон целиком.
 - Не коммить, не пушь, не переключай ветки, не создавай worktree и не публикуй ничего в PR:
   это делает координатор.
 - Не запускай интерпретаторы, тесты и сборку: зависимостей в копии нет, а кэши отбросят
@@ -1474,10 +1480,11 @@ def content_problem(old, new):
             text = text[1:]
         if '\r' in text:
             return f'строка {number}: одиночный CR'
-        if (index := first_unsafe(emoji_blanked(text), keep='\t')) is not None:
-            return f'строка {number}: {char_kind(text[index])}'
+        # Длина — до разбора эмодзи: он идёт по символам в Python, а длинную строку отвергнет и так.
         if len(text) > MAX_LINE_CHARS:
             return f'строка {number}: {len(text)} символов — больше {MAX_LINE_CHARS}'
+        if (index := first_unsafe(emoji_blanked(text), keep='\t')) is not None:
+            return f'строка {number}: {char_kind(text[index])}'
     return None
 
 
@@ -1839,10 +1846,6 @@ def diff_block(relative, old, new, budget):
     head = block_head(relative, old, new)
     old_bytes, new_bytes = old or b'', new or b''
     start, old_end, new_end = changed_middle(old_bytes, new_bytes)
-    if max(old_end - start, new_end - start) > DIFF_MIDDLE_LIMIT:
-        return head + diff_summary(old, new, f'изменённая середина больше '
-                                             f'{DIFF_MIDDLE_LIMIT // 2 ** 20} МиБ — прочитай файл '
-                                             'сам'), False
     # Сравниваются середина и DIFF_CONTEXT строк вокруг неё; номера строк — от начала файла.
     for _ in range(DIFF_CONTEXT):
         if start:
@@ -1852,6 +1855,12 @@ def diff_block(relative, old, new, budget):
         if old_end + tail < len(old_bytes):
             found = old_bytes.find(b'\n', old_end + tail)
             tail = (found + 1 if found != -1 else len(old_bytes)) - old_end
+    if (max(old_end - start, new_end - start) + tail > DIFF_MIDDLE_LIMIT
+            or max(old_bytes.count(b'\n', start, old_end + tail),
+                   new_bytes.count(b'\n', start, new_end + tail)) > DIFF_MIDDLE_LINES):
+        reason = (f'изменённая часть больше {DIFF_MIDDLE_LIMIT // 2 ** 20} МиБ или '
+                  f'{DIFF_MIDDLE_LINES} строк — прочитай файл сам')
+        return head + diff_summary(old, new, reason), False
     offset = old_bytes.count(b'\n', 0, start)
     before = file_lines(old_bytes[start:old_end + tail])
     after = file_lines(new_bytes[start:new_end + tail])
@@ -1942,9 +1951,14 @@ class TransferDiff:
             block = (block_head(relative, old, new)
                      + diff_summary(old, new, reason)).encode('utf-8')
         if not complete and new is not None:
+            if number := unshown_emoji_line(old, new):
+                raise Blocked(f'{shown(relative)}: строка {number}: эмодзи с U+FE0F или U+200D, а '
+                              f'содержимое файла в {DIFF_NAME} не показано — Read и cat этих '
+                              'символов не покажут')
             self.unshown.append(relative)
         self.blocks.append(block)
         self.size += len(block)
+        return complete
 
     def line_count(self):
         return sum(block.count(b'\n') for block in self.blocks) + DIFF_END.count('\n')
@@ -1963,10 +1977,52 @@ class TransferDiff:
             raise
 
 
-def build_diff(repo, copy, manifest, plan):
+def unshown_emoji_line(old, new):
+    """Номер первой строки new с U+FE0F или U+200D, которой не было в old (с учётом повторов, как
+    в content_problem), или None. Разбирает только строки с этими символами."""
+    marked = marked_lines(new)
+    if not marked:
+        return None
+    known = collections.Counter(marked_lines(old or b'').values())
+    for start, line in sorted(marked.items()):
+        if known[line]:
+            known[line] -= 1
+        else:
+            return new.count(b'\n', 0, start) + 1
+    return None
+
+
+def marked_lines(data):
+    """Строки data с U+FE0F или U+200D: начало строки → строка без перевода."""
+    found = {}
+    for marker in (EMOJI_VARIATION.encode('utf-8'), EMOJI_JOINER.encode('utf-8')):
+        position = data.find(marker)
+        while position != -1:
+            start = data.rfind(b'\n', 0, position) + 1
+            end = data.find(b'\n', position)
+            end = len(data) if end == -1 else end
+            found.setdefault(start, data[start:end])
+            position = data.find(marker, end)
+    return found
+
+
+def save_before(before_dir, relative, data):
+    """Байты «до» файла в before_dir/<relative>: новый файл 0600 без перехода по симлинку,
+    каталоги 0700; сбой — OSError."""
+    path = os.path.join(before_dir, relative)
+    with private_umask():
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, CREATE_FLAGS, 0o600)
+    with open(fd, 'wb') as stream:
+        stream.write(data)
+
+
+def build_diff(repo, copy, manifest, plan, before_dir):
     """Дифф переноса до переноса: «до» — файл настоящего дерева, сверенный с манифестом, «после» —
-    байты копии, сверенные с планом; расхождение — Blocked с путём."""
+    байты копии, сверенные с планом; расхождение — Blocked с путём. Байты «до» изменённого файла,
+    чьё содержимое в диффе не показано, сохраняются в before_dir/<путь> (save_before)."""
     root, copy = os.fsencode(repo.work_tree), os.fsencode(copy)
+    before_dir = os.fsencode(before_dir)
     diff = TransferDiff()
     for relative, planned in sorted(plan.items()):
         parts = relative.split(b'/')
@@ -1984,7 +2040,9 @@ def build_diff(repo, copy, manifest, plan):
                 reason = 'файл копии изменился после сверки'
         if reason:
             raise Blocked(f'{shown(relative)}: {reason}')
-        diff.add(relative, found[0] if found else None, new)
+        old = found[0] if found else None
+        if not diff.add(relative, old, new) and old is not None and new is not None:
+            save_before(before_dir, relative, old)
     return diff
 
 
@@ -2377,7 +2435,7 @@ def finish_fix(repo, copy, manifest, diff_path):
     staged = staged_diff(diff_path)
     blocked = False
     try:
-        diff = build_diff(repo, copy, manifest, plan)
+        diff = build_diff(repo, copy, manifest, plan, diff_path.with_name(BEFORE_NAME))
         diff.write(staged)
         signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
         blocked = True
