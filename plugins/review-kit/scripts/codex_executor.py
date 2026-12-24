@@ -8,6 +8,7 @@
 """
 
 import argparse
+import codecs
 import collections
 import contextlib
 import ctypes
@@ -105,6 +106,17 @@ INVISIBLE_RANGES = (
 INVISIBLE = re.compile('[' + ''.join(f'\\U{low:08x}-\\U{high:08x}'
                                       for low, high in INVISIBLE_RANGES) + ']')
 BOM = '﻿'
+# Эмодзи в содержимом (не в путях): U+FE0F (вид эмодзи) и U+200D (склейка) допустимы только
+# внутри последовательности эмодзи — см. emoji_blanked.
+EMOJI_VARIATION = '\ufe0f'
+EMOJI_JOINER = '\u200d'
+KEYCAP = '\u20e3'
+KEYCAP_BASES = frozenset('0123456789#*')
+SKIN_TONES = frozenset(map(chr, range(0x1F3FB, 0x1F400)))
+# Объявление кодировки исходника Python (PEP 263, в том числе vim `fileencoding=`) в первых двух
+# строках: с `utf-7` или `unicode_escape` текст `+AAo-` или `\x0a` в комментарии — перевод строки,
+# и спрятанный за ним код исполняется. Допустим только UTF-8.
+CODING_DECLARATION = re.compile(rb'^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)')
 # Read показывает строку до 2000 символов: длинную строку он обрезал бы.
 MAX_LINE_CHARS = 1000
 # Дифф переноса. Координатор читает его инструментом Read по 2000 строк (~25 тыс. токенов) за раз:
@@ -119,17 +131,23 @@ DIFF_TOTAL_LIMIT = 256 * 2 ** 10
 # Замер на Python 3.12 (23.12.2026): худшие пары — до 160 нс на единицу работы, то есть не больше
 # 1,3 с на файл; 80 тыс. строк с правкой через строку (410 с без бюджета) — сводкой.
 DIFF_COST_LIMIT = 8 * 10 ** 6
+# Изменённая середина (без общих по байтам начала и конца) больше этого — сводка без разбиения на
+# строки и difflib: файл 64 МиБ, заменённый целиком, занимал около 880 МиБ памяти общего сервера
+# (решение владельца 24.12.2026).
+DIFF_MIDDLE_LIMIT = 8 * 2 ** 20
 DIFF_CONTEXT = 3
+COMPARE_CHUNK = 2 ** 16
 DIFF_END = '# конец диффа переноса\n'
 ESCAPED_MARK = '\\ строка выше экранирована\n'
 DIFF_HEADER = """\
 # Дифф переноса review-kit: байты файлов настоящего дерева до и после переноса, без git —
 # фильтры, атрибуты (ident, eol, working-tree-encoding, -diff, LFS), textconv и внешний diff
 # не применялись. Новые строки записанных файлов прошли строгую проверку: в них нет
-# управляющих и невидимых символов, кроме табуляции, CR в конце строки CRLF и BOM в начале
-# файла, где он уже был, и они не длиннее 1000 символов. Строка, в которой такой символ есть
-# (контекст, удалённая или перенесённая строка, строка CRLF), показана экранированно и помечена
-# следующей строкой «\\ строка выше экранирована»: в ней \\\\ — обратная косая черта, \\xNN,
+# управляющих и невидимых символов, кроме табуляции, CR в конце строки CRLF, BOM в начале
+# файла, где он уже был, и U+FE0F, U+200D внутри эмодзи, и они не длиннее 1000 символов.
+# Строка, в которой такой символ есть (контекст, удалённая или перенесённая строка, строка CRLF,
+# эмодзи с U+FE0F или U+200D), показана экранированно и помечена следующей строкой
+# «\\ строка выше экранирована»: в ней \\\\ — обратная косая черта, \\xNN,
 # \\uNNNN, \\UNNNNNNNN — символ с этим кодом, \\[xNN] — недекодируемый байт. В остальных
 # строках все символы — как есть. Последняя строка файла — «# конец диффа переноса».
 """
@@ -184,6 +202,9 @@ GIT_SAFE_OPTIONS = ('--no-pager', '--no-optional-locks',
                     '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
                     '-c', 'core.useBuiltinFSMonitor=false', '-c', 'protocol.allow=never')
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+# Элемент списка в выводе: прочие строки вывода не начинаются с пробела, поэтому путь в списке
+# не выдаст себя за строку вывода.
+LIST_ITEM = '  - '
 DEFAULT_OUT_DIR = Path.home() / '.cache' / 'review-kit' / 'codex'
 CODEX_CONFIG = Path.home() / '.codex' / 'config.toml'
 
@@ -209,9 +230,12 @@ ROLE_RULES = {
   каталог хуков git, файлы AGENTS*.md, CLAUDE.md, CLAUDE.local.md, .mcp.json, а также
   подмодули и вложенные репозитории.
 - Только текстовые правки в UTF-8: не правь двоичные файлы, не добавляй байт NUL, CR вне
-  конца строки CRLF, управляющие и невидимые символы (U+200B, U+202E, U+3164 и т. п.), BOM и
-  строки длиннее 1000 символов; в именах путей — также обратную косую черту. Иначе координатор
-  отбросит прогон целиком.
+  конца строки CRLF, управляющие и невидимые символы (U+200B, U+202E, U+3164 и т. п.), BOM,
+  строки длиннее 1000 символов и объявление кодировки, кроме UTF-8, в первых двух строках
+  (`# -*- coding: ... -*-`, `# vim: set fileencoding=...`). Эмодзи с U+FE0F или U+200D внутри
+  (знак предупреждения, галочка, кейкап, «человек за ноутбуком») в тексте можно; эти символы вне
+  эмодзи — нет. В именах путей — никаких невидимых символов, в том числе эмодзи с ними, и
+  обратной косой черты. Иначе координатор отбросит прогон целиком.
 - Не коммить, не пушь, не переключай ветки, не создавай worktree и не публикуй ничего в PR:
   это делает координатор.
 - Не запускай интерпретаторы, тесты и сборку: зависимостей в копии нет, а кэши отбросят
@@ -301,6 +325,38 @@ def first_unsafe(text, keep=''):
     if probe.isprintable() and not INVISIBLE.search(probe):
         return None
     return next((index for index, char in enumerate(probe) if unsafe(char)), None)
+
+
+def emoji_blanked(text):
+    """text, где U+FE0F и U+200D внутри эмодзи заменены пробелом (длина та же). U+FE0F — сразу
+    после символа категории So или модификатора цвета кожи, либо в кейкапе [0-9#*] U+FE0F U+20E3;
+    U+200D — между символами So, слева — возможно, с модификатором кожи и U+FE0F после него.
+    Прочие вхождения остаются: их отвергает first_unsafe."""
+    if EMOJI_VARIATION not in text and EMOJI_JOINER not in text:
+        return text
+    chars = list(text)
+    for index, char in enumerate(text):
+        before = text[index - 1] if index else ''
+        if char == EMOJI_VARIATION:
+            allowed = (pictograph(before) or before in SKIN_TONES
+                       or before in KEYCAP_BASES and text[index + 1:index + 2] == KEYCAP)
+        elif char == EMOJI_JOINER:
+            left = index - 1
+            if left >= 0 and text[left] == EMOJI_VARIATION:
+                left -= 1
+            if left >= 0 and text[left] in SKIN_TONES:
+                left -= 1
+            allowed = (left >= 0 and pictograph(text[left])
+                       and pictograph(text[index + 1:index + 2]))
+        else:
+            continue
+        if allowed:
+            chars[index] = ' '
+    return ''.join(chars)
+
+
+def pictograph(char):
+    return len(char) == 1 and unicodedata.category(char) == 'So'
 
 
 def escaped(char):
@@ -683,23 +739,58 @@ def permission_overrides(role, codex, workspace, tree, hidden=(), git_dirs=()):
 
 
 def ignored_secret_files(repo):
-    """Игнорируемые git записи дерева, имя которых после casefold подходит под SECRET_LOCAL_NAMES
-    (файл или каталог, первый такой компонент пути); отслеживаемые не входят."""
+    """Закрытые ревьюеру записи дерева: игнорируемые git, имя которых после casefold подходит под
+    SECRET_LOCAL_NAMES (файл или каталог, первый такой компонент пути; отслеживаемые не входят),
+    и вложенные репозитории и linked worktree целиком — `git ls-files` в них не заходит. В
+    подмодуле с рабочей копией — то же по его собственному git; список не получен — подмодуль
+    закрыт целиком. Сбой списка самого дерева — Unavailable."""
     try:
-        listing = git(repo, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard').stdout
+        return sorted(secret_entries(repo, repo.work_tree, repo.git_dir))
     except OSError as error:
         raise Unavailable(f'git не запускается: {error}') from error
     except subprocess.CalledProcessError as error:
         raise Unavailable('игнорируемые файлы с секретами не найдены: '
                           f'{shown(error.stderr.strip())}') from error
+
+
+def secret_entries(repo, root, git_dir):
+    """Записи для ignored_secret_files в рабочем дереве root с каталогом git (или файлом-указателем
+    .git) git_dir: явные --git-dir и --work-tree, без поиска репозитория вверх по каталогам. Сбой
+    git — OSError или CalledProcessError."""
+    def listing(*options):
+        output = run_git([repo.git, f'--git-dir={git_dir}', f'--work-tree={root}', 'ls-files', '-z',
+                          *options], root).stdout
+        return [os.fsdecode(item) for item in output.split(b'\0') if item]
+
     found = set()
-    for item in filter(None, listing.split(b'\0')):
-        parts = os.fsdecode(item).split('/')
+    ignored = listing('--others', '--ignored', '--exclude-standard')
+    # Вложенный репозиторий (каталог с записью .git) ls-files не раскрывает: он идёт записью
+    # `путь/`.
+    for item in ignored + listing('--others', '--exclude-standard'):
+        if item.endswith('/'):
+            found.add(os.path.join(root, item.rstrip('/')))
+    for item in ignored:
+        parts = item.rstrip('/').split('/')
         for depth, part in enumerate(parts, 1):
             if any(fnmatch.fnmatchcase(part.casefold(), name) for name in SECRET_LOCAL_NAMES):
-                found.add(os.path.join(repo.work_tree, *parts[:depth]))
+                found.add(os.path.join(root, *parts[:depth]))
                 break
-    return sorted(found)
+    for item in listing('--stage'):
+        meta, _, path = item.partition('\t')
+        if not meta.startswith('160000 '):
+            continue
+        submodule = os.path.join(root, path)
+        pointer = os.path.join(submodule, '.git')
+        if not os.path.lexists(pointer):
+            with contextlib.suppress(OSError):
+                if os.listdir(submodule):
+                    found.add(submodule)
+            continue
+        try:
+            found |= secret_entries(repo, submodule, pointer)
+        except (OSError, subprocess.CalledProcessError):
+            found.add(submodule)
+    return found
 
 
 def build_command(codex, model, effort, cwd, last_message, permissions):
@@ -1364,6 +1455,8 @@ def content_problem(old, new):
         return f'строка {line}: NUL — двоичный файл'
     if old is not None and b'\0' in old:
         return 'NUL в прежнем содержимом — двоичный файл'
+    if detail := coding_problem(new):
+        return detail
     known = collections.Counter(old.split(b'\n') if old is not None else ())
     kept_bom = old is not None and old.startswith(BOM.encode('utf-8'))
     lines = new.split(b'\n')
@@ -1381,10 +1474,29 @@ def content_problem(old, new):
             text = text[1:]
         if '\r' in text:
             return f'строка {number}: одиночный CR'
-        if (index := first_unsafe(text, keep='\t')) is not None:
+        if (index := first_unsafe(emoji_blanked(text), keep='\t')) is not None:
             return f'строка {number}: {char_kind(text[index])}'
         if len(text) > MAX_LINE_CHARS:
             return f'строка {number}: {len(text)} символов — больше {MAX_LINE_CHARS}'
+    return None
+
+
+def coding_problem(data):
+    """Строка 1 или 2 data объявляет кодировку исходника не UTF-8 (имя — как читает его Python:
+    `utf-8-unix`, `utf8` — UTF-8; неизвестное — тоже нарушение) — причина, иначе None."""
+    for number, line in enumerate(re.split(rb'\r\n|\r|\n', data, maxsplit=2)[:2], 1):
+        if not (match := CODING_DECLARATION.match(line)):
+            continue
+        name = match[1].decode('ascii', 'replace')
+        normal = name[:12].lower().replace('_', '-')
+        if normal == 'utf-8' or normal.startswith('utf-8-'):
+            continue
+        try:
+            if codecs.lookup(name).name == 'utf-8':
+                continue
+        except LookupError:
+            pass
+        return f'строка {number}: объявление кодировки {shown(name)}'
     return None
 
 
@@ -1718,23 +1830,52 @@ def diff_summary(old, new, reason):
             f'{side_summary("стало", new, "удалён")}\n')
 
 
-def diff_block(relative, old, new):
+def diff_block(relative, old, new, budget):
     """Блок transfer.diff одного файла по байтам до и после (None — файла нет): заголовок и hunks
     по строкам целиком; сравнение дороже DIFF_COST_LIMIT — сводка без содержимого. Возвращает
-    (текст, показано ли содержимое)."""
+    (текст, показано ли содержимое) или None, если показанные строки заведомо больше budget байт:
+    тогда текст не строится."""
     name = shown(relative)
     head = block_head(relative, old, new)
-    before, after = file_lines(old), file_lines(new)
+    old_bytes, new_bytes = old or b'', new or b''
+    start, old_end, new_end = changed_middle(old_bytes, new_bytes)
+    if max(old_end - start, new_end - start) > DIFF_MIDDLE_LIMIT:
+        return head + diff_summary(old, new, f'изменённая середина больше '
+                                             f'{DIFF_MIDDLE_LIMIT // 2 ** 20} МиБ — прочитай файл '
+                                             'сам'), False
+    # Сравниваются середина и DIFF_CONTEXT строк вокруг неё; номера строк — от начала файла.
+    for _ in range(DIFF_CONTEXT):
+        if start:
+            start = old_bytes.rfind(b'\n', 0, start - 1) + 1
+    tail = 0
+    for _ in range(DIFF_CONTEXT):
+        if old_end + tail < len(old_bytes):
+            found = old_bytes.find(b'\n', old_end + tail)
+            tail = (found + 1 if found != -1 else len(old_bytes)) - old_end
+    offset = old_bytes.count(b'\n', 0, start)
+    before = file_lines(old_bytes[start:old_end + tail])
+    after = file_lines(new_bytes[start:new_end + tail])
     codes = diff_opcodes(before, after)
     if codes is None:
         return head + diff_summary(old, new, 'сравнение слишком сложное — прочитай файл сам'), False
+    # Строка в диффе не короче своих байт: сумма показанных строк — нижняя оценка блока, и большой
+    # файл не разворачивается в текст ради сводки.
+    groups = list(hunks(codes))
+    shown_bytes = 0
+    for tag, i1, i2, j1, j2 in (code for group in groups for code in group):
+        shown_bytes += sum(len(before[i]) for i in range(i1, i2))
+        if tag != 'equal':
+            shown_bytes += sum(len(after[j]) for j in range(j1, j2))
+    if shown_bytes > budget:
+        return None
     lines = [head, '--- /dev/null\n' if old is None else f'--- a/{name}\n',
              '+++ /dev/null\n' if new is None else f'+++ b/{name}\n']
-    if not before and not after:
+    if not old and not new:
         lines.append('(пустой файл)\n')
-    for group in hunks(codes):
+    for group in groups:
         first, last = group[0], group[-1]
-        lines.append(f'@@ -{hunk_range(first[1], last[2])} +{hunk_range(first[3], last[4])} @@\n')
+        lines.append(f'@@ -{hunk_range(first[1] + offset, last[2] + offset)} '
+                     f'+{hunk_range(first[3] + offset, last[4] + offset)} @@\n')
         for tag, i1, i2, j1, j2 in group:
             if tag == 'equal':
                 lines += [diff_line(' ', line) for line in before[i1:i2]]
@@ -1742,6 +1883,39 @@ def diff_block(relative, old, new):
                 lines += [diff_line('-', line) for line in before[i1:i2]]
                 lines += [diff_line('+', line) for line in after[j1:j2]]
     return ''.join(lines), True
+
+
+def changed_middle(old, new):
+    """Границы изменённой середины по байтам: (начало, конец в old, конец в new). Общие начало и
+    конец — целыми строками: начало середины — начало строки в обеих сторонах, конец — тоже.
+    Байты сравниваются кусками COMPARE_CHUNK, без копий файлов."""
+    size = min(len(old), len(new))
+    prefix = 0
+    while prefix < size:
+        stop = min(prefix + COMPARE_CHUNK, size)
+        if old[prefix:stop] != new[prefix:stop]:
+            prefix += next(i for i in range(stop - prefix) if old[prefix + i] != new[prefix + i])
+            break
+        prefix = stop
+    start = old.rfind(b'\n', 0, prefix) + 1
+    limit, suffix = size - start, 0
+    while suffix < limit:
+        stop = min(suffix + COMPARE_CHUNK, limit)
+        if old[len(old) - stop:len(old) - suffix] != new[len(new) - stop:len(new) - suffix]:
+            suffix += next(i for i in range(stop - suffix)
+                           if old[len(old) - suffix - 1 - i] != new[len(new) - suffix - 1 - i])
+            break
+        suffix = stop
+    # Общий конец начинается после перевода строки внутри него, если сам он не с начала строки.
+    end = len(old) - suffix
+    if suffix and not (line_start(old, end) and line_start(new, len(new) - suffix)):
+        found = old.find(b'\n', end)
+        suffix = len(old) - found - 1 if found != -1 else 0
+    return start, len(old) - suffix, len(new) - suffix
+
+
+def line_start(data, position):
+    return position == 0 or data[position - 1:position] == b'\n'
 
 
 class TransferDiff:
@@ -1754,12 +1928,14 @@ class TransferDiff:
         self.size, self.unshown, self.full = len(self.blocks[0]), [], False
 
     def add(self, relative, old, new):
-        whole = new if old is None else old if new is None else None
+        left = DIFF_TOTAL_LIMIT - self.size
         block, complete = None, False
-        if not self.full and (whole is None or len(whole) <= DIFF_TOTAL_LIMIT - self.size):
-            text, complete = diff_block(relative, old, new)
+        # Разница размеров сторон — нижняя оценка показанных строк: файлы не сравниваются.
+        if (not self.full and abs(len(old or b'') - len(new or b'')) <= left
+                and (built := diff_block(relative, old, new, left)) is not None):
+            text, complete = built
             block = text.encode('utf-8')
-        if block is None or self.size + len(block) > DIFF_TOTAL_LIMIT:
+        if block is None or len(block) > left:
             self.full, complete = True, False
             reason = f'{DIFF_NAME} больше {DIFF_TOTAL_LIMIT // 2 ** 10} КиБ — ' + (
                 'удалённое есть в индексе или HEAD' if new is None else 'прочитай файл сам')
@@ -1812,8 +1988,9 @@ def build_diff(repo, copy, manifest, plan):
     return diff
 
 
-def roll_back(root, copy, steps, failure):
-    """Откатывает перенесённое после сбоя failure: код 7 и признак «копию не удалять»."""
+def roll_back(root, copy, steps, failure, staged):
+    """Откатывает перенесённое после сбоя failure: код 7 и признак «копию не удалять». Дифф staged
+    удаляется, только если откат удался: иначе он — след непрочитанной правки в дереве."""
     print(f'перенос прерван{failure}')
     failed = []
     for step in reversed(steps):
@@ -1822,10 +1999,12 @@ def roll_back(root, copy, steps, failure):
         except (OSError, Blocked) as undo_error:
             failed.append(f'{shown(step.relative)}: {undo_error}')
     if not failed:
+        with contextlib.suppress(OSError):
+            os.unlink(staged)
         print('перенесённое до сбоя откачено — ничего не перенесено')
         return EXIT_REJECTED, False
     print('откат не удался — эти пути настоящего дерева остались изменёнными:')
-    print('\n'.join(f'  {line}' for line in failed))
+    print('\n'.join(f'{LIST_ITEM}{line}' for line in failed))
     print(f'копия сохранена: {shown(str(copy))}; исходное содержимое — '
           f'git -C {shown(str(copy))} show HEAD:<путь>')
     return EXIT_REJECTED, True
@@ -1834,7 +2013,8 @@ def roll_back(root, copy, steps, failure):
 def transfer(repo, copy, manifest, plan, diff, staged, diff_path):
     """Переносит план в настоящее дерево целиком или никак; затем дифф, заранее записанный в
     staged, получает имя diff_path (link без перезаписи): transfer.diff есть, только если перенос
-    состоялся. Сбой переноса или link откатывает перенесённое.
+    состоялся. Сбой переноса или link откатывает перенесённое; иное исключение (MemoryError) —
+    тоже, и затем идёт дальше. staged удаляется, только когда перенос состоялся или откачен.
 
     Код выхода и признак «копию не удалять»: откат не удался, исходное содержимое — в git копии.
     """
@@ -1845,11 +2025,18 @@ def transfer(repo, copy, manifest, plan, diff, staged, diff_path):
             steps.append(Step(relative, planned, manifest.get(relative)))
             transfer_one(root, copy_root, steps[-1])
     except (OSError, Blocked) as error:
-        return roll_back(root, copy, steps, f' на {shown(steps[-1].relative)}: {error}')
+        return roll_back(root, copy, steps, f' на {shown(steps[-1].relative)}: {error}', staged)
+    except BaseException as error:
+        where = f' на {shown(steps[-1].relative)}' if steps else ''
+        roll_back(root, copy, steps, f'{where}: {shown(f"{type(error).__name__}: {error}")}',
+                  staged)
+        raise
     try:
         os.link(staged, diff_path)
     except OSError as error:
-        return roll_back(root, copy, steps, f': {DIFF_NAME} не записан: {error}')
+        return roll_back(root, copy, steps, f': {DIFF_NAME} не записан: {error}', staged)
+    with contextlib.suppress(OSError):
+        os.unlink(staged)
     for step in steps:
         if step.action == 'delete':
             parts = step.relative.split(b'/')
@@ -1857,15 +2044,19 @@ def transfer(repo, copy, manifest, plan, diff, staged, diff_path):
                 if fds is not None:
                     remove_empty_parents(fds, parts)
     print(f'перенесено в рабочее дерево: {len(steps)}')
-    print('\n'.join(('  удалён ' if step.action == 'delete' else '  ') + shown(step.relative)
-                    for step in steps))
+    print('\n'.join(f'{LIST_ITEM}{transfer_kind(step)}: {shown(step.relative)}' for step in steps))
     print(f'дифф переноса ({diff.line_count()} строк; прочитай целиком до любой команды git в '
           f'дереве и до проверок): {shown(str(diff_path))}')
     if diff.unshown:
         print(f'содержимое не показано в {DIFF_NAME} (сравнение слишком сложное или сверх лимита) '
               '— прочитай эти файлы сам до любой команды git:')
-        print('\n'.join(f'  {shown(path)}' for path in diff.unshown))
+        print('\n'.join(f'{LIST_ITEM}{shown(path)}' for path in diff.unshown))
     return 0, False
+
+
+def transfer_kind(step):
+    """Вид шага в списке переноса — как в заголовке блока transfer.diff."""
+    return 'удалён' if step.action == 'delete' else 'новый' if step.old is None else 'изменён'
 
 
 def remove_copy(copy):
@@ -2150,7 +2341,8 @@ def command_run(args):
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         return code
     finally:
-        if copy is not None and not keep_copy:
+        if (copy is not None and not keep_copy
+                and not os.path.lexists(staged_diff(run_dir / DIFF_NAME))):
             if copy.exists():
                 remove_copy(copy)
             if copy.parent != run_dir:
@@ -2174,30 +2366,38 @@ def finish_fix(repo, copy, manifest, diff_path):
         plan, problems, skipped = {}, [f'сверка копии не удалась: {shown(str(error))}'], []
     if problems:
         print('правки Codex отклонены политикой переноса — ничего не перенесено:')
-        print('\n'.join(f'  {problem}' for problem in problems))
+        print('\n'.join(f'{LIST_ITEM}{problem}' for problem in problems))
         return EXIT_REJECTED, False
     if skipped:
         print('не перенесено, удаление неотслеживаемых файлов:')
-        print('\n'.join(f'  {name}' for name in skipped))
+        print('\n'.join(f'{LIST_ITEM}{name}' for name in skipped))
     if not plan:
         print('правок в копии нет')
         return 0, False
-    staged = diff_path.with_name(f'{DIFF_NAME}.partial')
+    staged = staged_diff(diff_path)
+    blocked = False
     try:
-        try:
-            diff = build_diff(repo, copy, manifest, plan)
-            diff.write(staged)
-        except (OSError, Blocked) as error:
-            print(f'{DIFF_NAME} не построен или не записан — ничего не перенесено: {error}')
-            return EXIT_REJECTED, False
+        diff = build_diff(repo, copy, manifest, plan)
+        diff.write(staged)
         signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
-        code, keep_copy = transfer(repo, copy, manifest, plan, diff, staged, diff_path)
+        blocked = True
+    except (OSError, Blocked) as error:
+        print(f'{DIFF_NAME} не построен или не записан — ничего не перенесено: {error}')
+        return EXIT_REJECTED, False
     finally:
-        with contextlib.suppress(OSError):
-            os.unlink(staged)
+        if not blocked:
+            with contextlib.suppress(OSError):
+                os.unlink(staged)
+    code, keep_copy = transfer(repo, copy, manifest, plan, diff, staged, diff_path)
     if code == 0:
         print(snapshot)
     return code, keep_copy
+
+
+def staged_diff(diff_path):
+    """Временное имя диффа переноса. С начала переноса оно остаётся, пока перенос не состоялся
+    или не откачен: после SIGKILL, сбоя отката или исключения это единственный след правки."""
+    return diff_path.with_name(f'{DIFF_NAME}.partial')
 
 
 def run_verdict(timeout, returncode, log_path, last_message):

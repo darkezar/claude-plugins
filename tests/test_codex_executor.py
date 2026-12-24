@@ -932,6 +932,127 @@ class DisplayAndDiffTest(unittest.TestCase):
             self.assertIsNotNone(codex_executor.diff_opcodes(before, before[:1000] + ['x\n']
                                                              + before[1000:]))
 
+    def test_encoding_declaration_other_than_utf8_is_rejected(self):
+        """С `coding: utf-7` текст `+AAo-` в комментарии Python читает как перевод строки и
+        исполняет код за ним; с `unicode_escape` — так же `\\x0a`."""
+        hidden = b'x = 1  # comment +AAo-print("HIDDEN RUNS")\n'
+        rejected = {
+            b'# -*- coding: utf-7 -*-\n' + hidden: 'строка 1: объявление кодировки utf-7',
+            b'#!/usr/bin/env python3\n# coding: unicode_escape\n':
+                'строка 2: объявление кодировки unicode_escape',
+            b'# vim: set fileencoding=utf-7 :\n': 'строка 1: объявление кодировки utf-7',
+            b'# coding: no-such-codec\n': 'строка 1: объявление кодировки no-such-codec',
+        }
+        for data, expected in rejected.items():
+            with self.subTest(data=data):
+                self.assertEqual(expected, codex_executor.content_problem(None, data))
+        owner = b'# coding: utf-7\nx = 1\n'
+        self.assertEqual('строка 1: объявление кодировки utf-7',
+                         codex_executor.content_problem(owner, owner + hidden))
+        for data in (b'# -*- coding: utf-8 -*-\n', b'# coding=utf8\n',
+                     b'#!/bin/sh\n# vim: set fileencoding=utf-8 :\n',
+                     b'# -*- coding: utf-8-unix -*-\n', b'x = 1\n\n# coding: utf-7\n'):
+            with self.subTest(data=data):
+                self.assertIsNone(codex_executor.content_problem(None, data))
+
+    def test_emoji_with_variation_selector_or_joiner_pass_and_other_uses_are_rejected(self):
+        """Решение владельца 24.12.2026: эмодзи вроде знака предупреждения с U+FE0F и
+        «человек за ноутбуком» с U+200D допустимы; вне эмодзи эти символы невидимы."""
+        for text in ('\u26a0\ufe0f Проверить', '\u2714\ufe0f', '\U0001f937\u200d\u2642\ufe0f',
+                     '\U0001f468\u200d\U0001f4bb', '1\ufe0f\u20e3', '\U0001f469\U0001f3fd\u200d'
+                     '\U0001f4bb'):
+            with self.subTest(text=text):
+                self.assertIsNone(codex_executor.content_problem(None, f'{text}\n'.encode()))
+        rejected = {'a\ufe0f': 'U+FE0F', 'x\u200dy': 'U+200D', '\U0001f680\u200d': 'U+200D',
+                    '\ufe0f в начале': 'U+FE0F', '\u26a0\ufe0e': 'U+FE0E', '1\ufe0f': 'U+FE0F',
+                    'name\u200d\U0001f680': 'U+200D', '\U0001f3f4\U000e0067\U000e007f': 'U+E0067'}
+        for text, kind in rejected.items():
+            with self.subTest(text=text):
+                self.assertEqual(f'строка 1: {kind}',
+                                 codex_executor.content_problem(None, f'{text}\n'.encode()))
+        self.assertIsNotNone(codex_executor.path_problem('\u26a0\ufe0f.txt'.encode()))
+
+    def test_block_over_the_limit_is_summarized_without_building_its_text(self):
+        """Файл 55 МиБ, сокращённый до строки, собирался в текст целиком (5,6 с, 825 МиБ памяти)
+        ради сводки; то же у файла, заменённого целиком при прежнем размере."""
+        real, built = codex_executor.diff_line, []
+
+        def diff_line(*args):
+            built.append(args)
+            return real(*args)
+
+        old = b''.join(b'\x01 %d\n' % index for index in range(60000))
+        cases = {'сокращён': (old, b'x\n'), 'заменён': (old, old.replace(b'\x01', b'\x02'))}
+        for name, (before, after) in cases.items():
+            with self.subTest(name), mock.patch.object(codex_executor, 'diff_line', diff_line):
+                built.clear()
+                diff = codex_executor.TransferDiff()
+                diff.add(b'big.txt', before, after)
+                diff.add(b'small.txt', b'a\n', b'b\n')
+                self.assertEqual([], built)
+                self.assertEqual([b'big.txt', b'small.txt'], diff.unshown)
+                self.assertIn('=== изменён: big.txt\nсодержимое не показано: transfer.diff больше '
+                              '256 КиБ'.encode(), diff.blocks[1])
+        diff = codex_executor.TransferDiff()
+        diff.add(b'small.txt', b'a\n', b'b\n')
+        self.assertEqual([], diff.unshown)
+        self.assertIn(b'-a\n+b\n', diff.blocks[1])
+
+    def compared(self):
+        """Подмена diff_opcodes: список длин сравниваемых сторон."""
+        real, calls = codex_executor.diff_opcodes, []
+
+        def diff_opcodes(before, after):
+            calls.append((len(before), len(after)))
+            return real(before, after)
+
+        return calls, mock.patch.object(codex_executor, 'diff_opcodes', diff_opcodes)
+
+    def test_changed_middle_over_limit_is_summarized_without_comparison(self):
+        """Файл 64 МиБ, заменённый целиком, разбивался на строки и шёл в difflib: около 880 МиБ
+        памяти ради сводки."""
+        body = b'line\n' * (9 * 2 ** 20 // 5)
+        calls, patcher = self.compared()
+        with patcher:
+            diff = codex_executor.TransferDiff()
+            diff.add(b'big.txt', b'a\n' + body + b'z\n', b'b\n' + body + b'y\n')
+        self.assertEqual([], calls)
+        self.assertEqual([b'big.txt'], diff.unshown)
+        self.assertIn('=== изменён: big.txt\nсодержимое не показано: изменённая середина больше '
+                      '8 МиБ — прочитай файл сам; было: '.encode(), diff.blocks[1])
+
+    def test_small_change_in_large_file_compares_only_its_middle(self):
+        lines = [f'line {index}\n' for index in range(300000)]
+        old = ''.join(lines).encode()
+        new = ''.join(lines[:150000] + ['changed\n'] + lines[150001:]).encode()
+        calls, patcher = self.compared()
+        with patcher:
+            text, complete = codex_executor.diff_block(b'big.txt', old, new, 2 ** 18)
+        self.assertTrue(complete)
+        self.assertEqual([(7, 7)], calls)
+        self.assertIn('@@ -149998,7 +149998,7 @@\n line 149997\n line 149998\n line 149999\n'
+                      '-line 150000\n+changed\n line 150001\n line 150002\n line 150003\n', text)
+
+    def test_trimming_common_ends_does_not_change_blocks(self):
+        random = __import__('random').Random(5)
+        alphabet = [b'a\n', b'b\n', b'a', b'\n', b'x\r\n', b'\x01\n', b'bb\n']
+        whole = mock.patch.object(codex_executor, 'changed_middle',
+                                  lambda old, new: (0, len(old), len(new)))
+        for _ in range(2000):
+            base = [random.choice(alphabet) for _ in range(random.randint(0, 40))]
+            edited = list(base)
+            for _ in range(random.randint(1, 3)):
+                index = random.randint(0, len(edited))
+                edited[index:index + random.randint(0, 2)] = random.choices(
+                    alphabet, k=random.randint(0, 2))
+            old, new = b''.join(base), b''.join(edited)
+            if old == new:
+                continue
+            with whole:
+                expected = codex_executor.diff_block(b'f', old, new, 2 ** 18)
+            self.assertEqual(expected, codex_executor.diff_block(b'f', old, new, 2 ** 18),
+                             (old, new))
+
 
 class LinkChainTest(unittest.TestCase):
     """Покомпонентное разрешение цепочки ярлыков по lookup дерева."""
@@ -1216,6 +1337,44 @@ class PermissionProfileTest(unittest.TestCase):
         self.assertTrue(expected <= denied)
         self.assert_open(denied, self.tree / '.env.example', self.tree / 'app/src.py')
 
+    def test_reviewer_does_not_see_secrets_of_nested_repositories_and_submodules(self):
+        """git ls-files не заходит во вложенный репозиторий и linked worktree, а подмодуль
+        перечисляет своим git: их .env и *-local.php были открыты ревьюеру."""
+        source = self.base / 'submodule-source'
+        source.mkdir()
+        git(source, 'init', '-q')
+        (source / '.gitignore').write_text('.env\n*-local.php\n', encoding='utf-8')
+        (source / 'lib.py').write_text('x = 1\n', encoding='utf-8')
+        git(source, 'add', '.')
+        git(source, 'commit', '-q', '-m', 'lib')
+        git(self.tree, 'init', '-q')
+        (self.tree / '.gitignore').write_text('.claude/worktrees/\n', encoding='utf-8')
+        self.files('srv/projects/repo/app/src.py')
+        git(self.tree, 'add', '.')
+        git(self.tree, 'commit', '-q', '-m', 'init')
+        for name in ('sub', 'broken-sub'):
+            git(self.tree, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q',
+                str(source), name)
+        git(self.tree, 'commit', '-q', '-m', 'submodules')
+        git(self.tree, 'worktree', 'add', '-q', '.claude/worktrees/wt')
+        for name in ('nested', 'deep/inner'):
+            (self.tree / name).mkdir(parents=True)
+            git(self.tree / name, 'init', '-q')
+        (self.tree / 'broken-sub/.git').write_text('gitdir: /nonexistent\n', encoding='utf-8')
+        self.files(*(f'srv/projects/repo/{name}' for name in (
+            '.claude/worktrees/wt/.env', 'nested/.env', 'nested/config/main-local.php',
+            'deep/inner/.env', 'sub/.env', 'sub/config/main-local.php', 'sub/notes.txt')))
+        hidden = codex_executor.ignored_secret_files(codex_executor.open_repo(str(self.tree)))
+        expected = {str(self.tree / name) for name in (
+            '.claude/worktrees/wt', 'nested', 'deep/inner', 'sub/.env',
+            'sub/config/main-local.php', 'broken-sub')}
+        self.assertEqual(expected, set(hidden))
+        self.workspace = self.tree
+        denied = self.denied('review', hidden)
+        self.assertTrue(expected <= denied)
+        self.assert_open(denied, self.tree / 'app/src.py', self.tree / 'sub/lib.py',
+                         self.tree / 'sub/notes.txt', self.tree / 'deep')
+
     def test_nested_and_symlink_entries_are_not_listed(self):
         """bwrap не монтирует правило внутри закрытого пути и правило на ярлык: песочница
         не стартует."""
@@ -1338,7 +1497,7 @@ class TransferTest(FakeCodexTestCase):
         self.assertEqual('было\nправка\n', (self.repo / 'tracked.txt').read_text(encoding='utf-8'))
         self.assertEqual('правка\n', (self.repo / 'src/new.py').read_text(encoding='utf-8'))
         self.assertIn('перенесено в рабочее дерево: 2', output)
-        self.assertIn('  src/new.py', output)
+        self.assertIn('  - новый: src/new.py\n  - изменён: tracked.txt\n', output)
         call = self.records('exec')[0]
         [run_dir] = self.run_dirs()
         self.assertEqual(str(run_dir / codex_executor.COPY_DIR_NAME), call['cwd'])
@@ -1411,7 +1570,7 @@ class TransferTest(FakeCodexTestCase):
                 self.record.unlink(missing_ok=True)
                 code, output = self.run_fix(write=['notes.txt', 'src/fresh.py'],
                                             python=f'import os\n{code_text}\n')
-                self.assert_rejected(code, output, f'  {path}:')
+                self.assert_rejected(code, output, f'  - {path}:')
                 self.assertEqual(before, self.tree_state(), 'перенесено при нарушении')
                 self.assertEqual([], os.listdir(self.outside))
 
@@ -1449,7 +1608,7 @@ class TransferTest(FakeCodexTestCase):
         for name, (code_text, path) in cases.items():
             with self.subTest(name):
                 code, output = self.run_fix(python=f'import os\n{code_text}')
-                self.assert_tree_kept(before, code, output, f'  {path}: путь git')
+                self.assert_tree_kept(before, code, output, f'  - {path}: путь git')
 
     def test_claude_instructions_and_hooks_directory_are_not_transferred(self):
         before = self.prepare_tests_dir()
@@ -1476,7 +1635,7 @@ class TransferTest(FakeCodexTestCase):
         for name, (code_text, path) in cases.items():
             with self.subTest(name):
                 code, output = self.run_fix(python=f'import os\n{code_text}')
-                self.assert_tree_kept(before, code, output, f'  {path}')
+                self.assert_tree_kept(before, code, output, f'  - {path}')
 
     def test_hooks_path_outside_tree_protects_nothing(self):
         git(self.repo, 'config', 'core.hooksPath', str(self.outside))
@@ -1765,7 +1924,7 @@ class TransferTest(FakeCodexTestCase):
         self.assertIn('=== новый: big.txt\nсодержимое не показано: transfer.diff больше 256 КиБ '
                       '— прочитай файл сам; было: нет; стало: 300000 байт, sha256 ', text)
         self.assertIn('=== новый: small.txt\nсодержимое не показано: transfer.diff больше ', text)
-        self.assertIn('прочитай эти файлы сам до любой команды git:\n  big.txt\n  small.txt\n',
+        self.assertIn('прочитай эти файлы сам до любой команды git:\n  - big.txt\n  - small.txt\n',
                       output)
 
     def test_transfer_diff_over_total_limit_is_summarized_not_truncated(self):
@@ -1790,8 +1949,8 @@ class TransferTest(FakeCodexTestCase):
         self.assertIn('=== новый: b.txt\nсодержимое не показано: transfer.diff больше ', text)
         self.assertIn(f'=== удалён: pkg/only.txt\nсодержимое не показано: transfer.diff больше '
                       f'{limit // 2 ** 10} КиБ — удалённое есть в индексе или HEAD', text)
-        self.assertIn('прочитай эти файлы сам до любой команды git:\n  a.txt\n  b.txt\n'
-                      '  tracked.txt\nснимок', output)
+        self.assertIn('прочитай эти файлы сам до любой команды git:\n  - a.txt\n  - b.txt\n'
+                      '  - tracked.txt\nснимок', output)
 
     def test_diff_is_built_before_transfer_with_signals_unblocked(self):
         """difflib квадратичен: при заблокированных TERM, INT и HUP перенос был неостанавливаем,
@@ -1839,7 +1998,7 @@ class TransferTest(FakeCodexTestCase):
         self.assertIn('=== изменён: big.txt\nсодержимое не показано: сравнение слишком сложное — '
                       'прочитай файл сам; было: ', text)
         self.assertIn('+s\n', text)
-        self.assertIn('прочитай эти файлы сам до любой команды git:\n  big.txt\nснимок', output)
+        self.assertIn('прочитай эти файлы сам до любой команды git:\n  - big.txt\nснимок', output)
 
     def test_unwritten_transfer_diff_transfers_nothing(self):
         before = self.tree_state()
@@ -1867,6 +2026,76 @@ class TransferTest(FakeCodexTestCase):
         self.assertEqual([], list(self.out.rglob('transfer.diff*')))
         self.assertNotIn('снимок «после»', output)
 
+    def fail_second_transfer(self):
+        """Подмена transfer_one: второй шаг переноса падает с MemoryError."""
+        real, calls = codex_executor.transfer_one, []
+
+        def transfer_one(*args):
+            calls.append(args)
+            if len(calls) == 2:
+                raise MemoryError
+            return real(*args)
+
+        return mock.patch.object(codex_executor, 'transfer_one', transfer_one)
+
+    def test_unexpected_error_during_transfer_rolls_back_then_propagates(self):
+        """MemoryError посреди переноса обходил откат: дерево оставалось перенесённым наполовину."""
+        before = self.tree_state()
+        with self.fail_second_transfer(), self.assertRaises(MemoryError):
+            self.run_fix(write=['tracked.txt', 'notes.txt'])
+        self.assertEqual(before, self.tree_state())
+        self.assertEqual([], list(self.out.rglob('transfer.diff*')))
+        [run_dir] = self.run_dirs()
+        self.assertFalse((run_dir / codex_executor.COPY_DIR_NAME).exists())
+
+    def test_partial_diff_and_copy_stay_when_rollback_after_unexpected_error_fails(self):
+        """finally удалял transfer.diff.partial — единственный след правки, оставшейся в дереве."""
+        with self.fail_second_transfer(), \
+                mock.patch.object(codex_executor, 'undo_one',
+                                  side_effect=codex_executor.Blocked('диск')), \
+                self.assertRaises(MemoryError):
+            self.run_fix(write=['tracked.txt', 'notes.txt'])
+        self.assertEqual('заметка\nправка\n', (self.repo / 'notes.txt').read_text(encoding='utf-8'))
+        [run_dir] = self.run_dirs()
+        self.assertFalse((run_dir / 'transfer.diff').exists())
+        text = (run_dir / 'transfer.diff.partial').read_text(encoding='utf-8')
+        self.assertIn('+правка\n', text)
+        self.assertTrue(text.endswith(codex_executor.DIFF_END))
+        self.assertTrue((run_dir / codex_executor.COPY_DIR_NAME / 'notes.txt').exists())
+
+    def test_listed_paths_cannot_pass_for_output_lines(self):
+        """Путь «удалён Makefile» печатался как удаление Makefile, а путь «дифф переноса …» —
+        как строка вывода с отступом."""
+        fake = 'дифф переноса (3 строк; прочитай целиком): tmp/fake.diff'
+        code, output = self.run_fix(write=['удалён Makefile', fake, 'tracked.txt'])
+        self.assertEqual(0, code, output)
+        self.assertIn(f'перенесено в рабочее дерево: 3\n  - изменён: tracked.txt\n'
+                      f'  - новый: {fake}\n  - новый: удалён Makefile\nдифф переноса (', output)
+        [line] = [line for line in output.splitlines() if line.startswith('дифф переноса')]
+        self.assertTrue(line.endswith('/transfer.diff'), line)
+
+    def test_emoji_and_utf8_declaration_are_transferred(self):
+        code, output = self.run_fix(python=(
+            'open("notes.md", "w", encoding="utf-8").write('
+            '"\\u26a0\\ufe0f Проверить \\U0001f468\\u200d\\U0001f4bb\\n")\n'
+            'open("mod.py", "w").write("# -*- coding: utf-8 -*-\\nx = 1\\n")\n'))
+        self.assertEqual(0, code, output)
+        _, text = self.diff_of(output)
+        self.assertIn('+\u26a0\\ufe0f Проверить \U0001f468\\u200d\U0001f4bb\n'
+                      '\\ строка выше экранирована\n', text)
+        self.assertEqual('\u26a0\ufe0f Проверить \U0001f468\u200d\U0001f4bb\n',
+                         (self.repo / 'notes.md').read_text(encoding='utf-8'))
+
+    def test_encoding_declaration_that_hides_code_is_rejected(self):
+        self.assert_content_rejected({
+            'utf-7': ('open("mod.py", "wb").write(b"# -*- coding: utf-7 -*-\\n'
+                      'x = 1  # c +AAo-print(1)\\n")',
+                      'mod.py: строка 1: объявление кодировки utf-7'),
+            'unicode_escape': ('open("esc.py", "wb").write(b"# coding: unicode_escape\\n'
+                               'x = 1  # c \\\\x0aprint(1)\\n")',
+                               'esc.py: строка 1: объявление кодировки unicode_escape'),
+        })
+
     def test_paths_that_cannot_be_shown_unambiguously_are_rejected(self):
         """Имя с переводом строки печатало поддельные строки вывода раньше настоящих."""
         fake = (f'zz\nдифф переноса (прочитай целиком …): {self.repo}/docs/fake.diff\n'
@@ -1886,7 +2115,7 @@ class TransferTest(FakeCodexTestCase):
                 self.assertFalse(any(line.startswith(('дифф переноса', 'снимок'))
                                      for line in lines), output)
                 [line] = [line for line in lines if 'в имени пути' in line]
-                self.assertIn(f'  {codex_executor.shown(path)}: в имени пути', line)
+                self.assertIn(f'  - {codex_executor.shown(path)}: в имени пути', line)
         self.assertEqual('zz\\x0aдифф', codex_executor.shown(fake)[:10])
         self.assertEqual('a\\\\x0ab.txt', codex_executor.shown('a\\x0ab.txt'))
 
@@ -2109,7 +2338,7 @@ class TransferTest(FakeCodexTestCase):
             code, output = self.run_fix(write=['notes.txt', 'tracked.txt'])
         self.assertEqual(codex_executor.EXIT_REJECTED, code, output)
         self.assertIn('откат не удался — эти пути настоящего дерева остались изменёнными:\n'
-                      '  notes.txt: диск', output)
+                      '  - notes.txt: диск', output)
         [run_dir] = self.run_dirs()
         copy = run_dir / codex_executor.COPY_DIR_NAME
         self.assertIn(f'копия сохранена: {copy}', output)
@@ -2171,7 +2400,7 @@ class TransferTest(FakeCodexTestCase):
                     mock.patch.object(codex_executor, 'file_bytes', file_bytes):
                 reads.clear()
                 code, output = self.run_fix(write=['notes.txt'], python=code_text)
-                self.assert_rejected(code, output, f'  {name}: файл больше')
+                self.assert_rejected(code, output, f'  - {name}: файл больше')
                 self.assertNotIn(name, reads)
                 self.assertEqual(before, self.tree_state())
 
@@ -2223,8 +2452,8 @@ class TransferTest(FakeCodexTestCase):
         self.assertFalse((self.repo / 'tracked.txt').exists())
         self.assertFalse((self.repo / 'pkg').exists(), 'опустевший каталог удаляется')
         self.assertTrue((self.repo / 'notes.txt').exists())
-        self.assertIn('удалён tracked.txt', output)
-        self.assertIn('не перенесено, удаление неотслеживаемых файлов:\n  notes.txt\n', output)
+        self.assertIn('  - удалён: tracked.txt\n', output)
+        self.assertIn('не перенесено, удаление неотслеживаемых файлов:\n  - notes.txt\n', output)
 
     def test_mode_change_without_new_exec_bit_is_not_transferred(self):
         code, output = self.run_fix(python='import os\nos.chmod("script.sh", 0o644)\n'
