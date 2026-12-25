@@ -117,6 +117,7 @@ SKIN_TONES = frozenset(map(chr, range(0x1F3FB, 0x1F400)))
 # строках: с `utf-7` или `unicode_escape` текст `+AAo-` или `\x0a` в комментарии — перевод строки,
 # и спрятанный за ним код исполняется. Допустим только UTF-8.
 CODING_DECLARATION = re.compile(rb'^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)')
+LINE_END = re.compile(rb'\r\n|\r|\n')
 # Read показывает строку до 2000 символов: длинную строку он обрезал бы.
 MAX_LINE_CHARS = 1000
 # Дифф переноса. Координатор читает его инструментом Read по 2000 строк (~25 тыс. токенов) за раз:
@@ -133,12 +134,13 @@ DIFF_TOTAL_LIMIT = 256 * 2 ** 10
 # Замер на Python 3.12 (23.12.2026): худшие пары — до 160 нс на единицу работы, то есть не больше
 # 1,3 с на файл; 80 тыс. строк с правкой через строку (410 с без бюджета) — сводкой.
 DIFF_COST_LIMIT = 8 * 10 ** 6
-# Изменённая часть (середина без общих по байтам начала и конца, с контекстом) больше этого —
-# сводка без разбиения на строки и difflib: файл 64 МиБ, заменённый целиком, занимал около 880 МиБ
-# памяти общего сервера (решение владельца 24.12.2026).
+# Изменённая часть записываемого файла (changed_span) любой стороны больше этого — отказ
+# переноса (решение владельца 25.12.2026): построчная обработка файла до 64 МиБ — проверка
+# содержимого, сравнение, поиск эмодзи — съедала сотни мегабайт памяти общего сервера, и предел
+# держится в одном месте, а дальше всё построчное ограничено изменённой частью.
 DIFF_MIDDLE_LIMIT = 8 * 2 ** 20
-# Память сравнения растёт с числом строк, а не байт: 8 МиБ строк по 2 байта занимали 674 МиБ.
-# 250 тыс. строк — 8 МиБ строк обычной длины, пик сравнения около 80 МиБ (замер 24.12.2026).
+# Память растёт с числом строк, а не байт: 8 МиБ строк по 2 байта занимали 674 МиБ. 250 тыс.
+# строк — 8 МиБ строк обычной длины, пик сравнения около 80 МиБ (замер 24.12.2026).
 DIFF_MIDDLE_LINES = 250000
 DIFF_CONTEXT = 3
 COMPARE_CHUNK = 2 ** 16
@@ -235,13 +237,17 @@ ROLE_RULES = {
   каталог хуков git, файлы AGENTS*.md, CLAUDE.md, CLAUDE.local.md, .mcp.json, а также
   подмодули и вложенные репозитории.
 - Только текстовые правки в UTF-8: не правь двоичные файлы, не добавляй байт NUL, CR вне
-  конца строки CRLF, управляющие и невидимые символы (U+200B, U+202E, U+3164 и т. п.), BOM,
+  конца строки CRLF, управляющие и невидимые символы (U+200B, U+202E, U+3164 и т. п.),
+  неразрывный пробел U+00A0 и прочие особые пробелы (U+2000–200A, U+202F, U+3000…), BOM,
   строки длиннее 1000 символов и объявление кодировки, кроме UTF-8, в первых двух строках
-  (`# -*- coding: ... -*-`, `# vim: set fileencoding=...`). Эмодзи с U+FE0F или U+200D внутри
-  (знак предупреждения, галочка, кейкап, «человек за ноутбуком») в тексте можно, кроме больших
-  правок (больше 256 КиБ диффа, 8 МиБ или 250000 строк), которые координатор читает без
-  экранирования; эти символы вне эмодзи — нет. В именах путей — никаких невидимых символов, в
-  том числе эмодзи с ними, и обратной косой черты. Иначе координатор отбросит прогон целиком.
+  (`# -*- coding: ... -*-`, `# vim: set fileencoding=...`). Не делай правок, меняющих больше
+  8 МиБ или 250 000 строк одного файла (считая три строки вокруг изменённого места): такую
+  правку делает агент Claude. Эмодзи с U+FE0F или U+200D внутри (знак предупреждения, галочка,
+  кейкап, «человек за ноутбуком») можно только в файлах, чью правку координатор увидит в диффе
+  переноса: не при правке на тысячи перемешанных строк (сравнение слишком сложное) и не когда
+  дифф всех правленых файлов вместе больше 256 КиБ; вне эмодзи эти символы — нет. В именах
+  путей — никаких невидимых символов и особых пробелов, в том числе эмодзи с ними, и обратной
+  косой черты. Иначе координатор отбросит прогон целиком.
 - Не коммить, не пушь, не переключай ветки, не создавай worktree и не публикуй ничего в PR:
   это делает координатор.
 - Не запускай интерпретаторы, тесты и сборку: зависимостей в копии нет, а кэши отбросят
@@ -319,8 +325,11 @@ def stop_on_signals():
 def unsafe(char):
     """Символ, который нельзя показать как есть: категории UNSAFE_CATEGORIES (управляющие,
     форматные, разделители строк, частные, суррогаты — в том числе недекодируемые байты после
-    surrogateescape, неназначенные) и INVISIBLE_RANGES."""
-    return unicodedata.category(char) in UNSAFE_CATEGORIES or INVISIBLE.match(char) is not None
+    surrogateescape, неназначенные), пробелы Zs, кроме обычного (неразрывный U+00A0, U+2000–200A,
+    U+3000…: в PHP `$denied` с U+00A0 — другая переменная), и INVISIBLE_RANGES."""
+    category = unicodedata.category(char)
+    return (category in UNSAFE_CATEGORIES or category == 'Zs' and char != ' '
+            or INVISIBLE.match(char) is not None)
 
 
 def first_unsafe(text, keep=''):
@@ -1447,14 +1456,20 @@ def path_problem(relative):
     return None
 
 
-def content_problem(old, new):
+def content_problem(old, new, span=None):
     """Почему содержимое new нельзя переносить по строгому правилу (или None).
 
     Байт NUL в любой стороне — двоичный файл. В строках new, которых не было в old (с учётом
     повторов: перенос строки на другое место не в счёт; у нового файла old — None, проверяется
     всё): недекодируемый UTF-8, CR не в конце строки CRLF, символ по unsafe, кроме табуляции,
     BOM (допустим только в начале файла, если old тоже начинался с него), строка длиннее
-    MAX_LINE_CHARS символов. Причина — номер строки и вид символа, без самого содержимого.
+    MAX_LINE_CHARS символов. Причина — номер строки (от начала файла) и вид символа, без самого
+    содержимого.
+
+    Строки разбираются только в изменённой части span (changed_span; по умолчанию вычисляется):
+    общие начало и конец — одинаковые целые строки обеих сторон, без них разность «new без old»
+    та же, и отказ тот же; строка, повторённая в общем конце, считается новой в изменённой части,
+    поэтому при нескольких нарушениях первым может быть названо другое, чем при разборе всего файла.
     """
     if b'\0' in new:
         line = new.count(b'\n', 0, new.index(b'\0')) + 1
@@ -1463,14 +1478,19 @@ def content_problem(old, new):
         return 'NUL в прежнем содержимом — двоичный файл'
     if detail := coding_problem(new):
         return detail
-    known = collections.Counter(old.split(b'\n') if old is not None else ())
+    start, old_stop, new_stop = span or changed_span(old or b'', new)
+    known = collections.Counter(old[start:old_stop].split(b'\n') if old is not None else ())
     kept_bom = old is not None and old.startswith(BOM.encode('utf-8'))
-    lines = new.split(b'\n')
-    for number, line in enumerate(lines, 1):
+    lines = new[start:new_stop].split(b'\n')
+    offset = new.count(b'\n', 0, start)
+    # Последний кусок — последняя строка файла, только если часть доходит до конца файла.
+    last = len(lines) if new_stop == len(new) else len(lines) + 1
+    for index, line in enumerate(lines, 1):
+        number = offset + index
         if known[line]:
             known[line] -= 1
             continue
-        if number < len(lines) and line.endswith(b'\r'):
+        if index < last and line.endswith(b'\r'):
             line = line[:-1]
         try:
             text = line.decode('utf-8')
@@ -1491,7 +1511,9 @@ def content_problem(old, new):
 def coding_problem(data):
     """Строка 1 или 2 data объявляет кодировку исходника не UTF-8 (имя — как читает его Python:
     `utf-8-unix`, `utf8` — UTF-8; неизвестное — тоже нарушение) — причина, иначе None."""
-    for number, line in enumerate(re.split(rb'\r\n|\r|\n', data, maxsplit=2)[:2], 1):
+    ends = [match.end() for match, _ in zip(LINE_END.finditer(data), range(2))]
+    head = data[:ends[-1]] if len(ends) == 2 else data
+    for number, line in enumerate(LINE_END.split(head)[:2], 1):
         if not (match := CODING_DECLARATION.match(line)):
             continue
         name = match[1].decode('ascii', 'replace')
@@ -1532,9 +1554,14 @@ def conflicts(repo, copy, manifest, plan):
             reason = f'путь в настоящем дереве не переносится: {error}'
         if not reason and planned.action == 'write':
             new = file_bytes(os.path.join(copy, relative), MAX_TRANSFER_BYTES)
+            old = found[0] if found else None
+            span = changed_span(old or b'', new)
             if digest(new) != planned.digest:
                 reason = 'файл копии изменился после сверки'
-            elif detail := content_problem(found[0] if found else None, new):
+            elif span_too_large(old or b'', new, span):
+                reason = (f'изменённая часть больше {DIFF_MIDDLE_LIMIT // 2 ** 20} МиБ или '
+                          f'{DIFF_MIDDLE_LINES} строк — такую правку делает агент Claude')
+            elif detail := content_problem(old, new, span):
                 reason = (f'{detail} — содержимое не показать однозначно, Codex правит только '
                           'обычный текст')
         if reason:
@@ -1845,25 +1872,12 @@ def diff_block(relative, old, new, budget):
     name = shown(relative)
     head = block_head(relative, old, new)
     old_bytes, new_bytes = old or b'', new or b''
-    start, old_end, new_end = changed_middle(old_bytes, new_bytes)
-    # Сравниваются середина и DIFF_CONTEXT строк вокруг неё; номера строк — от начала файла.
-    for _ in range(DIFF_CONTEXT):
-        if start:
-            start = old_bytes.rfind(b'\n', 0, start - 1) + 1
-    tail = 0
-    for _ in range(DIFF_CONTEXT):
-        if old_end + tail < len(old_bytes):
-            found = old_bytes.find(b'\n', old_end + tail)
-            tail = (found + 1 if found != -1 else len(old_bytes)) - old_end
-    if (max(old_end - start, new_end - start) + tail > DIFF_MIDDLE_LIMIT
-            or max(old_bytes.count(b'\n', start, old_end + tail),
-                   new_bytes.count(b'\n', start, new_end + tail)) > DIFF_MIDDLE_LINES):
-        reason = (f'изменённая часть больше {DIFF_MIDDLE_LIMIT // 2 ** 20} МиБ или '
-                  f'{DIFF_MIDDLE_LINES} строк — прочитай файл сам')
-        return head + diff_summary(old, new, reason), False
+    # Сравнивается только изменённая часть: её размер ограничен (span_too_large) ещё в conflicts,
+    # а удалённый или новый файл больше остатка сюда не попадает; номера строк — от начала файла.
+    start, old_stop, new_stop = changed_span(old_bytes, new_bytes)
     offset = old_bytes.count(b'\n', 0, start)
-    before = file_lines(old_bytes[start:old_end + tail])
-    after = file_lines(new_bytes[start:new_end + tail])
+    before = file_lines(old_bytes[start:old_stop])
+    after = file_lines(new_bytes[start:new_stop])
     codes = diff_opcodes(before, after)
     if codes is None:
         return head + diff_summary(old, new, 'сравнение слишком сложное — прочитай файл сам'), False
@@ -1927,6 +1941,29 @@ def line_start(data, position):
     return position == 0 or data[position - 1:position] == b'\n'
 
 
+def changed_span(old, new):
+    """Изменённая часть: changed_middle и DIFF_CONTEXT строк вокруг (они одинаковы в обеих
+    сторонах) — (начало, конец в old, конец в new). У нового файла — весь файл."""
+    start, old_end, new_end = changed_middle(old, new)
+    for _ in range(DIFF_CONTEXT):
+        if start:
+            start = old.rfind(b'\n', 0, start - 1) + 1
+    tail = 0
+    for _ in range(DIFF_CONTEXT):
+        if old_end + tail < len(old):
+            found = old.find(b'\n', old_end + tail)
+            tail = (found + 1 if found != -1 else len(old)) - old_end
+    return start, old_end + tail, new_end + tail
+
+
+def span_too_large(old, new, span):
+    """Изменённая часть любой стороны больше DIFF_MIDDLE_LIMIT байт или DIFF_MIDDLE_LINES строк."""
+    start, old_stop, new_stop = span
+    return (max(old_stop, new_stop) - start > DIFF_MIDDLE_LIMIT
+            or max(old.count(b'\n', start, old_stop),
+                   new.count(b'\n', start, new_stop)) > DIFF_MIDDLE_LINES)
+
+
 class TransferDiff:
     """Дифф переноса: блоки файлов в байтах UTF-8 и пути записанных файлов, чьё содержимое в нём
     не показано. С первого блока, который не поместился в DIFF_TOTAL_LIMIT, — только сводки, без
@@ -1951,14 +1988,13 @@ class TransferDiff:
             block = (block_head(relative, old, new)
                      + diff_summary(old, new, reason)).encode('utf-8')
         if not complete and new is not None:
-            if number := unshown_emoji_line(old, new):
+            if number := unshown_emoji_line(old or b'', new):
                 raise Blocked(f'{shown(relative)}: строка {number}: эмодзи с U+FE0F или U+200D, а '
                               f'содержимое файла в {DIFF_NAME} не показано — Read и cat этих '
                               'символов не покажут')
             self.unshown.append(relative)
         self.blocks.append(block)
         self.size += len(block)
-        return complete
 
     def line_count(self):
         return sum(block.count(b'\n') for block in self.blocks) + DIFF_END.count('\n')
@@ -1978,32 +2014,12 @@ class TransferDiff:
 
 
 def unshown_emoji_line(old, new):
-    """Номер первой строки new с U+FE0F или U+200D, которой не было в old (с учётом повторов, как
-    в content_problem), или None. Разбирает только строки с этими символами."""
-    marked = marked_lines(new)
-    if not marked:
-        return None
-    known = collections.Counter(marked_lines(old or b'').values())
-    for start, line in sorted(marked.items()):
-        if known[line]:
-            known[line] -= 1
-        else:
-            return new.count(b'\n', 0, start) + 1
-    return None
-
-
-def marked_lines(data):
-    """Строки data с U+FE0F или U+200D: начало строки → строка без перевода."""
-    found = {}
-    for marker in (EMOJI_VARIATION.encode('utf-8'), EMOJI_JOINER.encode('utf-8')):
-        position = data.find(marker)
-        while position != -1:
-            start = data.rfind(b'\n', 0, position) + 1
-            end = data.find(b'\n', position)
-            end = len(data) if end == -1 else end
-            found.setdefault(start, data[start:end])
-            position = data.find(marker, end)
-    return found
+    """Номер первой строки изменённой середины new (changed_middle) с U+FE0F или U+200D, или None.
+    Строже content_problem: перенесённая внутри середины строка владельца тоже в счёт."""
+    start, _, new_end = changed_middle(old, new)
+    found = [position for marker in (EMOJI_VARIATION, EMOJI_JOINER)
+             if (position := new.find(marker.encode('utf-8'), start, new_end)) != -1]
+    return new.count(b'\n', 0, min(found)) + 1 if found else None
 
 
 def save_before(before_dir, relative, data):
@@ -2019,8 +2035,9 @@ def save_before(before_dir, relative, data):
 
 def build_diff(repo, copy, manifest, plan, before_dir):
     """Дифф переноса до переноса: «до» — файл настоящего дерева, сверенный с манифестом, «после» —
-    байты копии, сверенные с планом; расхождение — Blocked с путём. Байты «до» изменённого файла,
-    чьё содержимое в диффе не показано, сохраняются в before_dir/<путь> (save_before)."""
+    байты копии, сверенные с планом; расхождение — Blocked с путём. Байты «до» каждого
+    изменённого и удалённого файла сохраняются в before_dir/<путь> (save_before): по ним
+    координатор сверяет непоказанную правку и восстанавливает дерево вручную."""
     root, copy = os.fsencode(repo.work_tree), os.fsencode(copy)
     before_dir = os.fsencode(before_dir)
     diff = TransferDiff()
@@ -2041,7 +2058,8 @@ def build_diff(repo, copy, manifest, plan, before_dir):
         if reason:
             raise Blocked(f'{shown(relative)}: {reason}')
         old = found[0] if found else None
-        if not diff.add(relative, old, new) and old is not None and new is not None:
+        diff.add(relative, old, new)
+        if old is not None:
             save_before(before_dir, relative, old)
     return diff
 
@@ -2063,8 +2081,9 @@ def roll_back(root, copy, steps, failure, staged):
         return EXIT_REJECTED, False
     print('откат не удался — эти пути настоящего дерева остались изменёнными:')
     print('\n'.join(f'{LIST_ITEM}{line}' for line in failed))
-    print(f'копия сохранена: {shown(str(copy))}; исходное содержимое — '
-          f'git -C {shown(str(copy))} show HEAD:<путь>')
+    print(f'копия сохранена: {shown(str(copy))}; исходные байты изменённых и удалённых файлов — '
+          f'{shown(str(staged.with_name(BEFORE_NAME)))}/<путь> (права — как у файла до переноса), '
+          'новый файл — удалить')
     return EXIT_REJECTED, True
 
 

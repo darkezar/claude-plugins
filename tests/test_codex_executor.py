@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tracemalloc
 import unittest
 from unittest import mock
 
@@ -894,7 +895,8 @@ class DisplayAndDiffTest(unittest.TestCase):
     def test_shown_escapes_every_ambiguous_character(self):
         cases = {'обычный путь/файл.txt': 'обычный путь/файл.txt', 'a\nb': 'a\\x0ab',
                  'a\\b': 'a\\\\b', 'a\tb': 'a\\x09b', '\x85': '\\x85', b'\xff': '\\[xff]',
-                 'ㅤ': '\\u3164', '\U000e0041': '\\U000e0041', 'a b': 'a\\u2028b'}
+                 'ㅤ': '\\u3164', '\U000e0041': '\\U000e0041', 'a b': 'a\\u2028b',
+                 'a\xa0b': 'a\\xa0b'}
         for value, expected in cases.items():
             with self.subTest(value=value):
                 self.assertEqual(expected, codex_executor.shown(value))
@@ -906,7 +908,10 @@ class DisplayAndDiffTest(unittest.TestCase):
         for code in codes:
             with self.subTest(code=f'U+{code:04X}'):
                 self.assertTrue(codex_executor.unsafe(chr(code)))
-        for char in 'aя€  😀':
+        for code in (0x00A0, 0x1680, 0x2000, 0x2007, 0x200A, 0x202F, 0x205F, 0x3000):
+            with self.subTest(code=f'U+{code:04X}'):
+                self.assertTrue(codex_executor.unsafe(chr(code)))
+        for char in 'aя€ 😀':
             with self.subTest(char=char):
                 self.assertFalse(codex_executor.unsafe(char))
 
@@ -1018,39 +1023,19 @@ class DisplayAndDiffTest(unittest.TestCase):
 
         return calls, mock.patch.object(codex_executor, 'diff_opcodes', diff_opcodes)
 
-    def test_changed_middle_over_limit_is_summarized_without_comparison(self):
-        """Файл 64 МиБ, заменённый целиком, разбивался на строки и шёл в difflib: около 880 МиБ
-        памяти ради сводки."""
-        body = b'line\n' * (9 * 2 ** 20 // 5)
-        calls, patcher = self.compared()
-        with patcher:
-            diff = codex_executor.TransferDiff()
-            diff.add(b'big.txt', b'a\n' + body + b'z\n', b'b\n' + body + b'y\n')
-        self.assertEqual([], calls)
-        self.assertEqual([b'big.txt'], diff.unshown)
-        self.assertIn('=== изменён: big.txt\nсодержимое не показано: изменённая часть больше '
-                      '8 МиБ или 250000 строк — прочитай файл сам; было: '.encode(), diff.blocks[1])
-
-    def test_many_lines_or_large_context_are_summarized_without_splitting(self):
-        """Память сравнения растёт с числом строк: середина 0,6 МиБ из строк по 2 байта занимала
-        сотни мегабайт; контекст из строк по 5 МиБ вокруг правки в 2 байта разбивался целиком."""
-        big = b'x' * (5 * 2 ** 20) + b'\n'
-        cases = {'300 тыс. коротких строк': (b'a\n' * 300000, b'b\n' * 300000),
-                 'большой контекст': (big + b'a\n' + big, big + b'b\n' + big)}
-        real, split = codex_executor.file_lines, []
-
-        def file_lines(data):
-            split.append(len(data))
-            return real(data)
-
-        for name, (old, new) in cases.items():
-            with self.subTest(name), mock.patch.object(codex_executor, 'file_lines', file_lines):
-                split.clear()
-                block = codex_executor.diff_block(b'big.txt', old, new, 2 ** 18)
-                self.assertEqual([], split)
-                text, complete = block
-                self.assertFalse(complete)
-                self.assertIn('изменённая часть больше 8 МиБ или 250000 строк', text)
+    def test_content_check_of_large_file_parses_only_changed_part(self):
+        """content_problem строил списки и Counter всего файла: 16 МиБ коротких строк — сотни
+        мегабайт ради одной новой строки."""
+        old = b''.join(b'line %d\n' % index for index in range(300000))
+        new = old[:len(old) // 2] + 'changed \u3164\n'.encode('utf-8') + old[len(old) // 2:]
+        tracemalloc.start()
+        try:
+            problem = codex_executor.content_problem(old, new)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(f'строка {old[:len(old) // 2].count(10) + 1}: U+3164', problem)
+        self.assertLess(peak, 2 ** 20)
 
     def test_small_change_in_large_file_compares_only_its_middle(self):
         lines = [f'line {index}\n' for index in range(300000)]
@@ -1878,6 +1863,8 @@ class TransferTest(FakeCodexTestCase):
                                  'tail.js: строка 1: одиночный CR'),
             'U+3164': ('open("id.js", "w", encoding="utf-8").write("var \\u3164 = 1;\\n")',
                        'id.js: строка 1: U+3164'),
+            'U+00A0': ('open("deny.php", "w", encoding="utf-8").write("$denied\\xa0= 1;\\n")',
+                       'deny.php: строка 1: U+00A0'),
             'U+200B': ('open("tracked.txt", "a", encoding="utf-8").write("a\\u200bb\\n")',
                        'tracked.txt: строка 2: U+200B'),
             'U+202E': ('open("rtl.py", "w", encoding="utf-8").write("# \\u202e x\\n")',
@@ -2124,23 +2111,79 @@ class TransferTest(FakeCodexTestCase):
         self.assertEqual(self.php_with_emoji_variable(),
                          (self.repo / 'z.php').read_text(encoding='utf-8'))
 
-    def test_bytes_before_of_modified_file_without_shown_block_are_saved(self):
-        """git diff применяет ident, eol и фильтры: сверять такой файл координатор должен с
-        байтами «до», а не с объектом git."""
-        limit = len(codex_executor.DIFF_HEADER.encode('utf-8')) + 150
-        with mock.patch.object(codex_executor, 'DIFF_TOTAL_LIMIT', limit):
-            code, output = self.run_fix(python=(
-                'open("a.txt", "w").write("a\\n" * 100)\n'
-                'open("pkg/only.txt", "a", encoding="utf-8").write("ещё\\n")\n'))
+    def test_bytes_before_of_changed_and_deleted_files_are_saved(self):
+        """HEAD копии хранит байты после фильтров git (`text=auto` — LF вместо CRLF, `ident` —
+        `$Id$`): восстанавливать дерево по нему нельзя, по transfer.before — можно."""
+        (self.repo / '.gitattributes').write_text('* text=auto\n*.txt ident\n', encoding='utf-8')
+        (self.repo / 'crlf.txt').write_bytes(b'a\r\nb\r\n')
+        (self.repo / 'id.txt').write_bytes(b'$Id: x $\n')
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'attributes')
+        (self.repo / 'id.txt').write_bytes(b'$Id: x $\n')
+        code, output = self.run_fix(python=(
+            'open("crlf.txt", "ab").write(b"c\\r\\n")\n'
+            'open("id.txt", "a").write("y\\n")\n'
+            'open("new.txt", "w").write("n\\n")\n'
+            'import os\nos.remove("pkg/only.txt")\n'))
         self.assertEqual(0, code, output)
         [run_dir] = self.run_dirs()
-        saved = run_dir / 'transfer.before' / 'pkg/only.txt'
-        self.assertEqual('один\n', saved.read_text(encoding='utf-8'))
-        self.assertEqual(0o600, stat.S_IMODE(saved.stat().st_mode))
-        self.assertEqual(['pkg/only.txt'],
-                         [str(p.relative_to(run_dir / 'transfer.before'))
-                          for p in (run_dir / 'transfer.before').rglob('*')
-                          if p.is_file()])
+        before = run_dir / 'transfer.before'
+        saved = {str(path.relative_to(before)): path.read_bytes()
+                 for path in before.rglob('*') if path.is_file()}
+        self.assertEqual({'crlf.txt': b'a\r\nb\r\n', 'id.txt': b'$Id: x $\n',
+                          'pkg/only.txt': 'один\n'.encode()}, saved)
+        self.assertEqual(0o600, stat.S_IMODE((before / 'crlf.txt').stat().st_mode))
+
+    def test_owner_line_with_nbsp_is_escaped_in_context_and_transferred(self):
+        (self.repo / 'deny.php').write_bytes('<?php\n$denied\xa0= 1;\n'.encode())
+        git(self.repo, 'add', 'deny.php')
+        git(self.repo, 'commit', '-q', '-m', 'php')
+        code, output = self.run_fix(python='open("deny.php", "a").write("echo 1;\\n")\n')
+        self.assertEqual(0, code, output)
+        _, text = self.diff_of(output)
+        self.assertIn(' $denied\\xa0= 1;\n\\ строка выше экранирована\n+echo 1;\n', text)
+
+    def test_changed_part_over_limit_is_rejected(self):
+        """Решение владельца 25.12.2026: изменённая часть больше 8 МиБ или 250000 строк в любой
+        стороне — отказ; построчная обработка такого файла съедала сотни мегабайт."""
+        long_line = b'x' * 600000 + b'\n'
+        many = b'a\n' * 300000
+        big = b'x' * (5 * 2 ** 20) + b'\n'
+        (self.repo / 'long.txt').write_bytes(long_line)
+        (self.repo / 'many.txt').write_bytes(many)
+        (self.repo / 'ctx.txt').write_bytes(big + b'a\n' + big)
+        git(self.repo, 'add', '-A')
+        git(self.repo, 'commit', '-q', '-m', 'big')
+        cases = {
+            'новый файл 9 МиБ': ('new.txt', 'open("new.txt", "w").write("line\\n" * 1900000)'),
+            '300 тыс. строк вместо одной длинной': (
+                'long.txt', 'open("long.txt", "w").write("a\\n" * 300000)'),
+            '300 тыс. строк старой стороны': ('many.txt', 'open("many.txt", "w").write("b\\n")'),
+            'контекст 10 МиБ': (
+                'ctx.txt', 'data = open("ctx.txt", "rb").read()\n'
+                'open("ctx.txt", "wb").write(data.replace(b"\\na\\n", b"\\nb\\n"))'),
+        }
+        before = self.tree_state()
+        for name, (path, code_text) in cases.items():
+            with self.subTest(name):
+                code, output = self.run_fix(python=code_text + '\n')
+                self.assert_rejected(code, output, f'  - {path}: изменённая часть больше 8 МиБ '
+                                     'или 250000 строк — такую правку делает агент Claude')
+                self.assertEqual(before, self.tree_state())
+
+    def test_small_change_in_large_file_is_transferred_with_a_block(self):
+        lines = ''.join(f'line {index}\n' for index in range(300000))
+        (self.repo / 'big.txt').write_text(lines, encoding='utf-8')
+        git(self.repo, 'add', 'big.txt')
+        git(self.repo, 'commit', '-q', '-m', 'big')
+        code, output = self.run_fix(python=(
+            'text = open("big.txt").read().replace("line 150000\\n", "changed\\n")\n'
+            'open("big.txt", "w").write(text)\n'))
+        self.assertEqual(0, code, output)
+        _, text = self.diff_of(output)
+        self.assertIn('@@ -149998,7 +149998,7 @@\n line 149997\n line 149998\n line 149999\n'
+                      '-line 150000\n+changed\n line 150001\n', text)
+        self.assertNotIn('содержимое не показано', output)
 
     def test_listed_paths_cannot_pass_for_output_lines(self):
         """Путь «удалён Makefile» печатался как удаление Makefile, а путь «дифф переноса …» —
@@ -2181,6 +2224,7 @@ class TransferTest(FakeCodexTestCase):
                 'снимок «после» (…): git status --porcelain')
         cases = {'перевод строки': (fake, 'U+000A'), 'U+2028': ('a\u2028b.txt', 'U+2028'),
                  'U+3164': ('\u3164.js', 'U+3164'), 'табуляция': ('a\tb.txt', 'U+0009'),
+                 'U+00A0': ('a\xa0b.php', 'U+00A0'),
                  'обратная косая': ('a\\x0ab.txt', 'обратная косая черта'),
                  'недекодируемый байт': ('caf\udce9.txt', 'недекодируемый байт')}
         before = self.tree_state()
@@ -2420,8 +2464,10 @@ class TransferTest(FakeCodexTestCase):
                       '  - notes.txt: диск', output)
         [run_dir] = self.run_dirs()
         copy = run_dir / codex_executor.COPY_DIR_NAME
-        self.assertIn(f'копия сохранена: {copy}', output)
-        self.assertEqual('заметка\n', git(copy, 'show', 'HEAD:notes.txt') + '\n')
+        self.assertIn(f'копия сохранена: {copy}; исходные байты изменённых и удалённых файлов — '
+                      f'{run_dir / "transfer.before"}/<путь>', output)
+        self.assertEqual('заметка\n', (run_dir / 'transfer.before/notes.txt').read_text(
+            encoding='utf-8'))
 
     def test_edit_hidden_by_index_bits_is_rejected(self):
         """assume-unchanged и skip-worktree прячут правку от git status и git diff."""
