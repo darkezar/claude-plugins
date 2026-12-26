@@ -1,0 +1,3 @@
+interface:
+  display_name: "Проверка типов"
+  short_description: "TypeScript, PHPStan и другое, что настроено в проекте"

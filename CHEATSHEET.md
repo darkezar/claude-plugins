@@ -4,12 +4,13 @@
 
 ## Установка на новой машине
 
-**Codex** — полный review-kit и аудит/обновление `AGENTS.md` из context-kit:
+**Codex** — все плагины, кроме `show-kit` и `workflow-gate`:
 
 ```bash
 codex plugin marketplace add darkezar/claude-plugins
-codex plugin add review-kit@darkezar
-codex plugin add context-kit@darkezar
+for p in review-kit context-kit tooling-kit debug-kit git-kit upgrade-kit explain-kit; do
+  codex plugin add "$p@darkezar"
+done
 ```
 
 Открой новый чат в проекте. Примеры сообщений:
@@ -34,9 +35,18 @@ $review-kit:simplify-review Найди возможности упрощения
 $review-kit:i18n-sync --check
 $review-kit:i18n-sync Синхронизируй недостающие ключи
 $review-kit:detect-stack Определи базу и стеки проекта
+$context-kit:context-init Создай AGENTS.md для проекта
 $context-kit:context-audit Проверь AGENTS.md без правок
 $context-kit:context-refresh Обнови AGENTS.md по фактам проекта
 $context-kit:context-refresh backend/AGENTS.md
+$tooling-kit:test backend/tests/Unit/BookingTest.php
+$tooling-kit:lint
+$tooling-kit:typecheck
+$tooling-kit:fmt только проверь
+$debug-kit:debug После отмены брони слот не освобождается
+$git-kit:git-state
+$upgrade-kit:upgrade-check
+$explain-kit:explain 14343
 ```
 
 При необходимости выбери навык из Review Kit в селекторе. Повторная проверка — тем же
@@ -51,17 +61,19 @@ $context-kit:context-refresh backend/AGENTS.md
 Служебные `stack-laravel`, `stack-yii2`, `stack-nextjs`, `stack-react-spa`, `stack-expo-rn`
 тоже доступны как навыки: вместе с `detect-stack` и командами выше их **18**.
 
-У Context Kit два отдельных навыка: аудит только сообщает о расхождениях, обновление правит
-однозначные ошибки и согласовывает спорные правила. Для Codex используется `AGENTS.md`,
-для Claude Code — `CLAUDE.md`. Создание через `/context-init` остаётся только в Claude Code;
-в Codex для нового `AGENTS.md` есть встроенный `/init`.
+У Context Kit три навыка: создание пишет отсутствующий файл после вопросов и показа черновика,
+аудит только сообщает о расхождениях, обновление правит однозначные ошибки и согласовывает
+спорные правила. Для Codex используется `AGENTS.md`, для Claude Code — `CLAUDE.md`.
+
+Tooling, Debug, Git, Upgrade и Explain Kit в Codex — те же команды Claude Code навыками:
+`$tooling-kit:test` вместо `/test`, `$git-kit:git-state` вместо `/git-state` и так далее.
+`fmt` и `context-init` вызываются только явно.
 
 Обновление установленной копии:
 
 ```bash
 codex plugin marketplace upgrade darkezar
-codex plugin add review-kit@darkezar
-codex plugin add context-kit@darkezar
+codex plugin add review-kit@darkezar   # и каждый другой установленный плагин
 ```
 
 После обновления открой новый чат, при необходимости перезапусти клиент.
@@ -267,7 +279,7 @@ codex plugin add context-kit@darkezar
 plugins/
 ├── review-kit/     ревью: 7 агентов, картриджи стека, починка
 ├── tooling-kit/    как запускать тесты и линтеры в этом проекте
-├── context-kit/    CLAUDE.md в Claude Code; аудит и обновление AGENTS.md в Codex
+├── context-kit/    CLAUDE.md в Claude Code; AGENTS.md в Codex
 ├── debug-kit/      разбор бага через историю репозитория
 ├── upgrade-kit/    зависимости: инвентаризация и план
 ├── git-kit/        где HEAD и что подвисло, когда git не видно

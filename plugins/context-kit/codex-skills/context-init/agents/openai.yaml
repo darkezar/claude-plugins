@@ -1,0 +1,6 @@
+interface:
+  display_name: "Создать AGENTS.md"
+  short_description: "Черновик инструкций проекта из кода и вопросов человеку"
+
+policy:
+  allow_implicit_invocation: false

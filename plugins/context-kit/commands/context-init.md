@@ -4,6 +4,8 @@ description: Собрать CLAUDE.md проекта — черновик из �
 
 # Context Init
 
+Аргументы: $ARGUMENTS
+
 Создай `CLAUDE.md` проекта.
 
 Если файл уже есть — **не перезаписывай**. Скажи об этом и предложи `/context-refresh`.

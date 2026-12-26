@@ -1,0 +1,21 @@
+{
+  "name": "git-kit",
+  "version": "0.2.0",
+  "description": "Git Kit для Codex: где HEAD, что не закоммичено, что существует только на этом диске, какие ветки забыты и что лежит в стешах — с сортировкой по риску потери. Общие инструкции с Claude Code.",
+  "author": {
+    "name": "darkezar"
+  },
+  "repository": "https://github.com/darkezar/claude-plugins",
+  "requires_local_executor": true,
+  "skills": "./codex-skills/",
+  "interface": {
+    "displayName": "Git Kit",
+    "shortDescription": "Состояние репозитория и риск потери работы",
+    "longDescription": "Два навыка: git-inventory снимает состояние репозитория одним проходом, git-state сортирует находки по риску потери и предлагает действия. Удаляет и коммитит только по явной просьбе.",
+    "developerName": "darkezar",
+    "category": "Productivity",
+    "capabilities": ["Read", "Write"],
+    "websiteURL": "https://github.com/darkezar/claude-plugins",
+    "defaultPrompt": ["Покажи состояние репозитория с помощью Git Kit"]
+  }
+}
