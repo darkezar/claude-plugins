@@ -10,8 +10,8 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins/review-kit"
 CONTEXT_PLUGIN = ROOT / "plugins/context-kit"
-# Плагины каталога, которые ещё не перенесены в Codex. Новый плагин без Codex-пакета
-# тест не пропустит, а перенесённый надо убрать отсюда.
+# Плагины каталога без пакета Codex. Новый плагин без него тест не пропустит.
+# workflow-gate закрывает инструмент Workflow Claude Code, которого в Codex нет.
 CLAUDE_ONLY = {"workflow-gate"}
 
 

@@ -2,7 +2,7 @@
 
 Личный каталог плагинов Claude Code и Codex. В Codex работают **review-kit**, **context-kit**,
 **tooling-kit**, **debug-kit**, **git-kit**, **upgrade-kit**, **explain-kit** и **show-kit**;
-**workflow-gate** пока только в Claude Code.
+**workflow-gate** — только в Claude Code: в Codex нет инструмента Workflow, который он закрывает.
 
 **[Памятка](CHEATSHEET.md)** — что набирать и когда. **[Изменения](CHANGELOG.md)** — что менялось.
 Ниже — как это устроено.
@@ -246,7 +246,11 @@ $show-kit:showme Табель после выдачи, до и после
 выбирает их сам по смыслу запроса.
 
 Обновление: `codex plugin marketplace upgrade darkezar`, затем `codex plugin add <плагин>@darkezar`
-для каждого установленного плагина и новый чат. `workflow-gate` пока предназначен для Claude Code.
+для каждого установленного плагина и новый чат.
+
+`workflow-gate` в Codex не переносится: он закрывает инструмент Workflow Claude Code (скрипт,
+который разворачивает много агентов), а в Codex такого инструмента нет. Подагенты Codex
+(`spawn_agent`) — аналог инструмента Agent, который и в Claude Code ворота не закрывают.
 
 `showme` в Codex снимает экран тем же способом — Playwright, Docker-образ или MCP-браузер, — но
 браузер, Docker и сервер подставки запускает вне песочницы, по одобрению в этой сессии; без
