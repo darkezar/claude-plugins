@@ -4,11 +4,11 @@
 
 ## Установка на новой машине
 
-**Codex** — все плагины, кроме `show-kit` и `workflow-gate`:
+**Codex** — все плагины, кроме `workflow-gate`:
 
 ```bash
 codex plugin marketplace add darkezar/claude-plugins
-for p in review-kit context-kit tooling-kit debug-kit git-kit upgrade-kit explain-kit; do
+for p in review-kit context-kit tooling-kit debug-kit git-kit upgrade-kit explain-kit show-kit; do
   codex plugin add "$p@darkezar"
 done
 ```
@@ -47,6 +47,7 @@ $debug-kit:debug После отмены брони слот не освобож
 $git-kit:git-state
 $upgrade-kit:upgrade-check
 $explain-kit:explain 14343
+$show-kit:showme Табель после выдачи
 ```
 
 При необходимости выбери навык из Review Kit в селекторе. Повторная проверка — тем же
@@ -65,9 +66,10 @@ $explain-kit:explain 14343
 аудит только сообщает о расхождениях, обновление правит однозначные ошибки и согласовывает
 спорные правила. Для Codex используется `AGENTS.md`, для Claude Code — `CLAUDE.md`.
 
-Tooling, Debug, Git, Upgrade и Explain Kit в Codex — те же команды Claude Code навыками:
+Tooling, Debug, Git, Upgrade, Explain и Show Kit в Codex — те же команды Claude Code навыками:
 `$tooling-kit:test` вместо `/test`, `$git-kit:git-state` вместо `/git-state` и так далее.
-`fmt` и `context-init` вызываются только явно.
+`fmt`, `context-init` и `showme` вызываются только явно. `showme` в Codex отдаёт локальную
+страницу и путь к ней, а браузер запускает вне песочницы по одобрению.
 
 Обновление установленной копии:
 

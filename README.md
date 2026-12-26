@@ -1,7 +1,7 @@
 # claude-plugins
 
 Личный каталог плагинов Claude Code и Codex. В Codex работают **review-kit**, **context-kit**,
-**tooling-kit**, **debug-kit**, **git-kit**, **upgrade-kit** и **explain-kit**; **show-kit** и
+**tooling-kit**, **debug-kit**, **git-kit**, **upgrade-kit**, **explain-kit** и **show-kit**;
 **workflow-gate** пока только в Claude Code.
 
 **[Памятка](CHEATSHEET.md)** — что набирать и когда. **[Изменения](CHANGELOG.md)** — что менялось.
@@ -70,6 +70,7 @@ codex plugin add debug-kit@darkezar
 codex plugin add git-kit@darkezar
 codex plugin add upgrade-kit@darkezar
 codex plugin add explain-kit@darkezar
+codex plugin add show-kit@darkezar
 ```
 
 Открой новый чат Codex в нужном проекте. Если список навыков не обновился, перезапусти клиент.
@@ -208,7 +209,7 @@ $context-kit:context-refresh backend/AGENTS.md
 `tooling-kit` и `review-kit` для них не требуются. Claude Code сохраняет `/context-init`,
 `/context-refresh` и `context-audit` для `CLAUDE.md`.
 
-Остальные пять плагинов в Codex — те же инструкции, что в Claude Code, с поправками на
+Остальные шесть плагинов в Codex — те же инструкции, что в Claude Code, с поправками на
 песочницу Codex и неинтерактивный `codex exec`:
 
 ```text
@@ -220,6 +221,7 @@ $debug-kit:debug После отмены брони слот не освобож
 $git-kit:git-state
 $upgrade-kit:upgrade-check
 $explain-kit:explain 14343
+$show-kit:showme Табель после выдачи, до и после
 ```
 
 | Плагин | Навыки Codex |
@@ -229,19 +231,25 @@ $explain-kit:explain 14343
 | git-kit | `git-state`, `git-inventory` |
 | upgrade-kit | `upgrade-check` |
 | explain-kit | `explain`, `plain-language` |
+| show-kit | `showme`, `screen-capture` |
 
 Навыки, которые в Claude Code опираются на соседний плагин (`detect-stack` из review-kit,
 `detect-tooling` из tooling-kit), в Codex вызывают его, если он установлен, а без него
 находят то же по манифестам и `Makefile`. Ссылки на команды Claude (`/ship`, `/debug`,
 `/agent-full-review`) в Codex означают навыки `$review-kit:ship`, `$debug-kit:debug` и
 `$review-kit:agent-full-review`. Прогон, который упёрся в песочницу Codex (docker-сокет, сеть),
-называется причиной «не запустилось», а не результатом проверки. `fmt`, `context-init`,
+называется причиной «не запустилось», а не результатом проверки. `fmt`, `context-init`, `showme`,
 `agent-full-review`, `apply-fixes`, `pr-comments` и `ship` вызываются только явно: Codex не
 выбирает их сам по смыслу запроса.
 
 Обновление: `codex plugin marketplace upgrade darkezar`, затем `codex plugin add <плагин>@darkezar`
-для каждого установленного плагина и новый чат. `show-kit` и `workflow-gate` пока предназначены
-для Claude Code.
+для каждого установленного плагина и новый чат. `workflow-gate` пока предназначен для Claude Code.
+
+`showme` в Codex снимает экран тем же способом — Playwright, Docker-образ или MCP-браузер, — но
+браузер, Docker и сервер подставки запускает вне песочницы, по одобрению в этой сессии; без
+одобрения показывает текстовый вывод и говорит, почему снимка нет. Приватной страницы Artifact
+в Codex нет: та же страница собирается локальным HTML-файлом, пользователю — путь к ней и
+команда скачать.
 
 ## Что набирать
 
@@ -965,7 +973,7 @@ Codex, где эти хуки пока не проверяют правки `app
 
 Нативный каталог Codex — `.agents/plugins/marketplace.json`. Каталоги Codex и Claude
 ссылаются на одни и те же каталоги `plugins/<плагин>`; в Codex перечислены все плагины, кроме
-`show-kit` и `workflow-gate`. Codex читает
+`workflow-gate`. Codex читает
 `.codex-plugin/plugin.json` и навыки из `codex-skills/`, Claude Code — `.claude-plugin/plugin.json`
 и `skills/`.
 Содержимое `agents/` и картриджей стека общее и поставляется внутри пакета: внешних ссылок

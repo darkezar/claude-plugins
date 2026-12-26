@@ -12,7 +12,7 @@ PLUGIN = ROOT / "plugins/review-kit"
 CONTEXT_PLUGIN = ROOT / "plugins/context-kit"
 # Плагины каталога, которые ещё не перенесены в Codex. Новый плагин без Codex-пакета
 # тест не пропустит, а перенесённый надо убрать отсюда.
-CLAUDE_ONLY = {"show-kit", "workflow-gate"}
+CLAUDE_ONLY = {"workflow-gate"}
 
 
 def catalog_plugins():
