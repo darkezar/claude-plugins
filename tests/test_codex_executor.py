@@ -960,6 +960,38 @@ class DisplayAndDiffTest(unittest.TestCase):
             with self.subTest(data=data):
                 self.assertIsNone(codex_executor.content_problem(None, data))
 
+    def test_encoding_declaration_check_does_not_copy_long_first_lines(self):
+        """Строки 1–2 копировались целиком: строка 1 в 60 МиБ при правке дальше — +120 МиБ."""
+        long = b'x' * (4 * 2 ** 20)
+        cases = {long + b'\n# coding: utf-7\n' + long: 'строка 2: объявление кодировки utf-7',
+                 b'# coding: utf-7 ' + long + b'\n' + long: 'строка 1: объявление кодировки utf-7',
+                 b'#!/bin/sh\n' + long: None, long + b'\r' + long: None}
+        for data, expected in cases.items():
+            with self.subTest(expected=expected, size=len(data)):
+                tracemalloc.start()
+                try:
+                    problem = codex_executor.coding_problem(data)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual(expected, problem)
+                self.assertLess(peak, 2 ** 20)
+
+    def test_emoji_search_of_large_file_does_not_copy_lines(self):
+        """Изменённая середина в мегабайты (до 8 МиБ допустимы) ищется без копий строк."""
+        old = b''.join(b'line %d\n' % index for index in range(600000))
+        first, emoji, last = (old.index(b'line %d\n' % index) for index in (100000, 300000, 400000))
+        new = (old[:first] + old[first:emoji].upper() + '\u26a0\ufe0f\n'.encode()
+               + old[emoji:last].upper() + old[last:])
+        tracemalloc.start()
+        try:
+            number = codex_executor.unshown_emoji_line(old, new)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(300001, number)
+        self.assertLess(peak, 2 ** 20)
+
     def test_emoji_with_variation_selector_or_joiner_pass_and_other_uses_are_rejected(self):
         """Решение владельца 24.12.2026: эмодзи вроде знака предупреждения с U+FE0F и
         «человек за ноутбуком» с U+200D допустимы; вне эмодзи эти символы невидимы."""
@@ -2101,6 +2133,34 @@ class TransferTest(FakeCodexTestCase):
         self.assertEqual(before, self.tree_state())
         self.assertEqual([], list(self.out.rglob('transfer.diff*')))
 
+    def push_out_of_diff(self):
+        """Код fixer: большой новый файл раньше по сортировке — следующие файлы идут сводкой."""
+        return f'open("a-big.txt", "w").write({"y" * 99 + chr(10)!r} * 3000)\n'
+
+    def test_owner_emoji_outside_changed_part_of_summarized_file_is_transferred(self):
+        """Эмодзи владельца с U+FE0F в неизменённых строках вне изменённой части файла со сводкой
+        не мешает переносу: его нет в изменённой середине."""
+        owner = '\u26a0\ufe0f владелец\n' + ''.join(f'строка {index}\n' for index in range(20))
+        (self.repo / 'z.txt').write_text(owner, encoding='utf-8')
+        code, output = self.run_fix(python=self.push_out_of_diff()
+                                    + 'open("z.txt", "a").write("в конце\\n")\n')
+        self.assertEqual(0, code, output)
+        self.assertIn('  - z.txt\n', output.partition('прочитай эти файлы сам')[2])
+        self.assertEqual(owner + 'в конце\n', (self.repo / 'z.txt').read_text(encoding='utf-8'))
+
+    def test_emoji_line_number_in_summarized_file_counts_from_file_start(self):
+        lines = ''.join(f'строка {index}\n' for index in range(1, 2001))
+        (self.repo / 'z.txt').write_text(lines, encoding='utf-8')
+        before = self.tree_state()
+        code, output = self.run_fix(python=self.push_out_of_diff() + (
+            'lines = open("z.txt", encoding="utf-8").readlines()\n'
+            'lines.insert(1000, "\\u26a0\\ufe0f новая\\n")\n'
+            'open("z.txt", "w", encoding="utf-8").write("".join(lines))\n'))
+        self.assertEqual(codex_executor.EXIT_REJECTED, code, output)
+        self.assertIn('ничего не перенесено: z.txt: строка 1001: эмодзи с U+FE0F или U+200D',
+                      output)
+        self.assertEqual(before, self.tree_state())
+
     def test_emoji_in_file_with_shown_block_is_transferred_escaped(self):
         code, output = self.run_fix(python=(
             f'open("z.php", "w", encoding="utf-8").write({self.php_with_emoji_variable()!r})\n'))
@@ -2528,6 +2588,55 @@ class TransferTest(FakeCodexTestCase):
                 self.assert_rejected(code, output, f'  - {name}: файл больше')
                 self.assertNotIn(name, reads)
                 self.assertEqual(before, self.tree_state())
+
+    def tree_reads(self):
+        """Имена файлов, которые read_file читает при сверке и переносе (после прогона Codex)."""
+        real_finish, real_read, reads = codex_executor.finish_fix, codex_executor.read_file, []
+
+        def read_file(name, *args):
+            reads.append(os.fsdecode(name))
+            return real_read(name, *args)
+
+        def finish_fix(*args):
+            with mock.patch.object(codex_executor, 'read_file', read_file):
+                return real_finish(*args)
+
+        return reads, mock.patch.object(codex_executor, 'finish_fix', finish_fix)
+
+    def test_oversized_original_is_not_read_for_change_or_deletion(self):
+        """Прежние версии держатся в памяти до конца переноса ради отката: файл дерева больше
+        предела не читается (решение владельца 26.12.2026)."""
+        before = self.tree_state()
+        reads, patcher = self.tree_reads()
+        limit = len('было\n'.encode()) - 1
+        cases = {'изменение': {'write': ['tracked.txt']},
+                 'удаление': {'python': 'import os\nos.remove("tracked.txt")\n'}}
+        for name, behaviour in cases.items():
+            with self.subTest(name), patcher, \
+                    mock.patch.object(codex_executor, 'MAX_ORIGINAL_BYTES', limit):
+                reads.clear()
+                code, output = self.run_fix(**behaviour)
+                self.assert_rejected(code, output, '  - tracked.txt: файл настоящего дерева больше')
+                self.assertNotIn('tracked.txt', reads)
+                self.assertEqual(before, self.tree_state())
+
+    def test_batch_over_total_of_original_versions_is_rejected_before_reading(self):
+        behaviour = {'write': ['tracked.txt', 'new.txt'],
+                     'python': 'import os\nos.remove("pkg/only.txt")\n'}
+        total = len('было\n'.encode()) + len('один\n'.encode())
+        before = self.tree_state()
+        reads, patcher = self.tree_reads()
+        with patcher, mock.patch.object(codex_executor, 'MAX_ORIGINALS_TOTAL_BYTES', total - 1):
+            code, output = self.run_fix(**behaviour)
+        self.assert_rejected(code, output, '  - прежние версии изменяемых и удаляемых файлов '
+                             'вместе больше')
+        self.assertEqual([], reads)
+        self.assertEqual(before, self.tree_state())
+        with mock.patch.object(codex_executor, 'MAX_ORIGINALS_TOTAL_BYTES', total):
+            code, output = self.run_fix(**behaviour)
+        self.assertEqual(0, code, output)
+        self.assertIn('перенесено в рабочее дерево: 3', output)
+        self.assertFalse((self.repo / 'pkg/only.txt').exists())
 
     def test_signal_after_failed_rollback_keeps_the_copy(self):
         """Сигнал, отложенный на время переноса, не теряет признак «копию не удалять»."""

@@ -89,6 +89,11 @@ NEW_FILE_MODE = 0o644
 # Больше этого файл копии не читается и не переносится: разреженный файл в десятки гигабайт
 # fixer создаёт без места на диске, а чтение целиком съело бы память общего сервера.
 MAX_TRANSFER_BYTES = 64 * 2 ** 20
+# Прежние версии изменяемых и удаляемых файлов настоящего дерева держатся в памяти до конца
+# переноса (для отката): больше этого по одному файлу или по всей пачке — код 7 по размеру, до
+# чтения (память общего сервера, решение владельца 26.12.2026).
+MAX_ORIGINAL_BYTES = 64 * 2 ** 20
+MAX_ORIGINALS_TOTAL_BYTES = 128 * 2 ** 20
 # Строгое правило содержимого: новые строки записываемого файла без этих символов (кроме
 # табуляции, CR в конце строки CRLF и BOM в начале файла, где он уже был) и не длиннее
 # MAX_LINE_CHARS символов — тогда transfer.diff, Read и cat показывают правку без потерь.
@@ -116,7 +121,7 @@ SKIN_TONES = frozenset(map(chr, range(0x1F3FB, 0x1F400)))
 # Объявление кодировки исходника Python (PEP 263, в том числе vim `fileencoding=`) в первых двух
 # строках: с `utf-7` или `unicode_escape` текст `+AAo-` или `\x0a` в комментарии — перевод строки,
 # и спрятанный за ним код исполняется. Допустим только UTF-8.
-CODING_DECLARATION = re.compile(rb'^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)')
+CODING_DECLARATION = re.compile(rb'[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)')
 LINE_END = re.compile(rb'\r\n|\r|\n')
 # Read показывает строку до 2000 символов: длинную строку он обрезал бы.
 MAX_LINE_CHARS = 1000
@@ -241,13 +246,15 @@ ROLE_RULES = {
   неразрывный пробел U+00A0 и прочие особые пробелы (U+2000–200A, U+202F, U+3000…), BOM,
   строки длиннее 1000 символов и объявление кодировки, кроме UTF-8, в первых двух строках
   (`# -*- coding: ... -*-`, `# vim: set fileencoding=...`). Не делай правок, меняющих больше
-  8 МиБ или 250 000 строк одного файла (считая три строки вокруг изменённого места): такую
-  правку делает агент Claude. Эмодзи с U+FE0F или U+200D внутри (знак предупреждения, галочка,
-  кейкап, «человек за ноутбуком») можно только в файлах, чью правку координатор увидит в диффе
-  переноса: не при правке на тысячи перемешанных строк (сравнение слишком сложное) и не когда
-  дифф всех правленых файлов вместе больше 256 КиБ; вне эмодзи эти символы — нет. В именах
-  путей — никаких невидимых символов и особых пробелов, в том числе эмодзи с ними, и обратной
-  косой черты. Иначе координатор отбросит прогон целиком.
+  8 МиБ или 250 000 строк одного файла (от первой до последней правки в файле плюс три строки
+  вокруг; две мелкие правки в начале и в конце большого файла — уже отказ): такую правку делает
+  агент Claude. Не правь и не удаляй файлы больше 64 МиБ; суммарно не больше 128 МиБ прежних
+  версий изменяемых и удаляемых файлов в пачке. Эмодзи с U+FE0F или U+200D внутри (знак
+  предупреждения, галочка, кейкап, «человек за ноутбуком») можно только в файлах, чью правку
+  координатор увидит в диффе переноса: не при правке на тысячи перемешанных строк (сравнение
+  слишком сложное) и не когда дифф всех правленых файлов вместе больше 256 КиБ; вне эмодзи эти
+  символы — нет. В именах путей — никаких невидимых символов и особых пробелов, в том числе
+  эмодзи с ними, и обратной косой черты. Иначе координатор отбросит прогон целиком.
 - Не коммить, не пушь, не переключай ветки, не создавай worktree и не публикуй ничего в PR:
   это делает координатор.
 - Не запускай интерпретаторы, тесты и сборку: зависимостей в копии нет, а кэши отбросят
@@ -1120,8 +1127,9 @@ def has_git_entry(dir_fd):
     return True
 
 
-def read_file(name, dir_fd):
-    """Содержимое и права обычного файла без перехода по симлинку; иначе None."""
+def read_file(name, dir_fd, limit=None):
+    """Содержимое и права обычного файла без перехода по симлинку; иначе None — и если файл
+    больше limit байт (читается не больше limit + 1)."""
     try:
         fd = os.open(name, READ_FLAGS, dir_fd=dir_fd)
     except OSError as error:
@@ -1134,7 +1142,10 @@ def read_file(name, dir_fd):
             return None
         with os.fdopen(fd, 'rb') as stream:
             fd = None
-            return stream.read(), stat.S_IMODE(info.st_mode)
+            data = stream.read(-1 if limit is None else limit + 1)
+        if limit is not None and len(data) > limit:
+            return None
+        return data, stat.S_IMODE(info.st_mode)
     finally:
         if fd is not None:
             os.close(fd)
@@ -1417,7 +1428,9 @@ def real_mismatch(dir_fd, name, old):
         return (None, None) if old is None else ('файл удалён в настоящем дереве', None)
     if old is None:
         return 'путь появился в настоящем дереве', None
-    found = read_file(name, dir_fd) if stat.S_ISREG(info.st_mode) else None
+    # Другой размер — другое содержимое: файл не читается, а прочитанное не больше манифеста.
+    found = (read_file(name, dir_fd, old.size)
+             if stat.S_ISREG(info.st_mode) and info.st_size == old.size else None)
     if found is None or digest(found[0]) != old.digest:
         return 'файл изменился в настоящем дереве', None
     return None, found
@@ -1440,7 +1453,10 @@ def committed_blobs(repo, paths):
             found[path].add(meta.split(b' ')[2].decode('ascii'))
 
     def blob_id(data):
-        return hashlib.new(algorithm, b'blob %d\0' % len(data) + data).hexdigest()
+        hashed = hashlib.new(algorithm)
+        hashed.update(b'blob %d\0' % len(data))
+        hashed.update(data)
+        return hashed.hexdigest()
 
     return found, blob_id
 
@@ -1467,9 +1483,10 @@ def content_problem(old, new, span=None):
     содержимого.
 
     Строки разбираются только в изменённой части span (changed_span; по умолчанию вычисляется):
-    общие начало и конец — одинаковые целые строки обеих сторон, без них разность «new без old»
-    та же, и отказ тот же; строка, повторённая в общем конце, считается новой в изменённой части,
-    поэтому при нескольких нарушениях первым может быть названо другое, чем при разборе всего файла.
+    общие начало и конец — одинаковые целые строки обеих сторон, и отказ не строже разбора всего
+    файла: строки владельца вне изменённой части не в счёт. Строка, повторённая в общем конце,
+    считается новой в изменённой части, поэтому при нескольких нарушениях первым может быть
+    названо другое, чем при разборе всего файла.
     """
     if b'\0' in new:
         line = new.count(b'\n', 0, new.index(b'\0')) + 1
@@ -1511,10 +1528,17 @@ def content_problem(old, new, span=None):
 def coding_problem(data):
     """Строка 1 или 2 data объявляет кодировку исходника не UTF-8 (имя — как читает его Python:
     `utf-8-unix`, `utf8` — UTF-8; неизвестное — тоже нарушение) — причина, иначе None."""
-    ends = [match.end() for match, _ in zip(LINE_END.finditer(data), range(2))]
-    head = data[:ends[-1]] if len(ends) == 2 else data
-    for number, line in enumerate(LINE_END.split(head)[:2], 1):
-        if not (match := CODING_DECLARATION.match(line)):
+    # Строки — границы в data, без копий: строка 1 бывает в десятки мегабайт.
+    lines, start = [], 0
+    for end in LINE_END.finditer(data):
+        lines.append((start, end.start()))
+        start = end.end()
+        if len(lines) == 2:
+            break
+    else:
+        lines.append((start, len(data)))
+    for number, (start, stop) in enumerate(lines, 1):
+        if not (match := CODING_DECLARATION.match(data, start, stop)):
             continue
         name = match[1].decode('ascii', 'replace')
         normal = name[:12].lower().replace('_', '-')
@@ -1529,12 +1553,41 @@ def coding_problem(data):
     return None
 
 
+def original_size_problems(root, manifest, plan):
+    """Прежние версии изменяемых и удаляемых файлов больше MAX_ORIGINAL_BYTES у файла или
+    MAX_ORIGINALS_TOTAL_BYTES вместе — нарушения. Размер — больший из lstat файла настоящего дерева
+    и манифеста (real_mismatch читает не больше манифеста); содержимое не читается."""
+    problems, total = [], 0
+    for relative in sorted(plan):
+        if (old := manifest.get(relative)) is None:
+            continue
+        size, parts = old.size, relative.split(b'/')
+        with contextlib.suppress(OSError, Blocked), directory_chain(root, parts[:-1]) as fds:
+            if fds is not None:
+                info = os.stat(parts[-1], dir_fd=fds[-1], follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode):
+                    size = max(size, info.st_size)
+        total += size
+        if size > MAX_ORIGINAL_BYTES:
+            problems.append(f'{shown(relative)}: файл настоящего дерева больше '
+                            f'{MAX_ORIGINAL_BYTES / 2 ** 20:g} МиБ — такую правку делает агент '
+                            'Claude')
+    if total > MAX_ORIGINALS_TOTAL_BYTES:
+        problems.append('прежние версии изменяемых и удаляемых файлов вместе больше '
+                        f'{MAX_ORIGINALS_TOTAL_BYTES / 2 ** 20:g} МиБ — такую пачку делает агент '
+                        'Claude')
+    return problems
+
+
 def conflicts(repo, copy, manifest, plan):
-    """Предпроверка плана по настоящему дереву и копии: расхождения с копией, путь через симлинк
-    или вложенный репозиторий, каталог без права записи, удаление файла с незакоммиченными
-    правками, содержимое записываемого файла по content_problem (сторона «до» — файл настоящего
-    дерева, сверенный с манифестом) и его расхождение с планом."""
+    """Предпроверка плана по настоящему дереву и копии: пределы прежних версий
+    (original_size_problems — до чтения файлов дерева; нарушены — остальное не проверяется),
+    расхождения с копией, путь через симлинк или вложенный репозиторий, каталог без права записи,
+    удаление файла с незакоммиченными правками, содержимое записываемого файла по content_problem
+    (сторона «до» — файл настоящего дерева, сверенный с манифестом) и его расхождение с планом."""
     root = os.fsencode(repo.work_tree)
+    if problems := original_size_problems(root, manifest, plan):
+        return problems
     blobs, blob_id = committed_blobs(repo, {path for path, planned in plan.items()
                                             if planned.action == 'delete'})
     problems = []
@@ -2093,7 +2146,8 @@ def transfer(repo, copy, manifest, plan, diff, staged, diff_path):
     состоялся. Сбой переноса или link откатывает перенесённое; иное исключение (MemoryError) —
     тоже, и затем идёт дальше. staged удаляется, только когда перенос состоялся или откачен.
 
-    Код выхода и признак «копию не удалять»: откат не удался, исходное содержимое — в git копии.
+    Код выхода и признак «копию не удалять»: откат не удался, исходное содержимое — в
+    transfer.before каталога прогона.
     """
     root, copy_root = os.fsencode(repo.work_tree), os.fsencode(copy)
     steps = []
