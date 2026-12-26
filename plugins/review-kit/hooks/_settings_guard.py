@@ -84,12 +84,15 @@ SETTINGS_NAME = 'settings*.json'
 GUARDED_NAMES = (CONFIG_NAME, 'settings.json', 'settings.local.json')
 # Охраняемые имена в самом ~/.claude ($CLAUDE_CONFIG_DIR) и в самом каталоге плагинов: маска,
 # которая может с ними совпасть, удаляет их, что бы ни лежало на диске сейчас.
-HOME_GUARDED = GUARDED_NAMES + ('plugins',)
+CODEX_CONFIG = 'config.toml'  # настройки Codex: в $CODEX_HOME (~/.codex) и в .codex проекта
+HOME_GUARDED = GUARDED_NAMES + ('plugins', CODEX_CONFIG)
 PLUGINS_GUARDED = ('cache', 'marketplaces', 'installed_plugins.json', 'known_marketplaces.json')
 MAX_EXPAND = 256  # файлов маски или каталога, которые хук перебирает; больше — как неизвестное имя
 MAX_GUARDED = 4096  # путей установленного review-kit, с которыми сверяется фильтр find; больше — «совпал»
 # Слова, без которых команда не трогает ни .claude, ни настройки, ни плагины.
-KEYWORDS = ('claude', 'settings', 'plugin', 'review-kit', CONFIG_NAME)
+KEYWORDS = ('claude', 'codex', 'settings', 'plugin', 'review-kit', CONFIG_NAME)
+# Без этих слов неразобранный config.toml Codex не задевает ни хуки, ни плагины.
+CODEX_WORDS = re.compile(r'review-kit|\b(?:hooks|plugins|features)\b', re.I)
 TOUCHING = REMOVERS | COPIERS | TAR_NAMES | INTERPRETERS | SHELLS | {
     'find', 'git', 'unzip', 'eval', 'npx', 'bunx', 'pnpx', 'pnpm', 'yarn', 'npm', 'node', 'bun', 'deno'}
 # Команды, которые содержимого операндов не меняют: общее правило для неразобранных команд (ask, если
@@ -392,6 +395,34 @@ def disables_plugin(words):
     return None
 
 
+# Выключенная функция Codex — хуки плагинов не запускаются.
+CODEX_FEATURES = ('hooks', 'plugins')
+CODEX_VALUE_OPTIONS = {'-c', '--config', '--enable', '--disable', '-m', '--model', '-p', '--profile', '-C', '--cd',
+                       '-s', '--sandbox', '-a', '--ask-for-approval', '--remote', '--remote-auth-token-env',
+                       '-i', '--image', '--add-dir', '--local-provider'}
+
+
+def codex_disables(words):
+    """'codex-plugin', если команда выключает или удаляет review-kit в Codex: codex plugin remove
+    review-kit[@каталог] (без имени или с именем, которого не видно, — тоже), codex plugin marketplace
+    remove|rm <каталог>, codex features disable hooks|plugins; иначе None."""
+    _, real = unwrap(words)
+    if not real or os.path.basename(real[0]).lower() not in ('codex', 'codex.exe'):
+        return None
+    args, index = real[1:], 0
+    while index < len(args) and args[index].startswith('-'):
+        index += 2 if args[index] in CODEX_VALUE_OPTIONS else 1
+    rest = [a.lower() for a in args[index:]]
+    names = [a for a in rest[2:] if not a.startswith('-')]
+    if rest[:2] == ['plugin', 'remove']:
+        return 'codex-plugin' if not names or any(maybe_review_kit(n) for n in names) else None
+    if rest[:2] == ['plugin', 'marketplace'] and rest[2:3] in (['remove'], ['rm']):
+        return 'codex-plugin'
+    if rest[:2] == ['features', 'disable'] and any(n in CODEX_FEATURES or UNKNOWN_PART.search(n) for n in names):
+        return 'codex-plugin'
+    return None
+
+
 def runs_claude(words):
     """Простая команда запускает Claude Code (claude, npx @anthropic-ai/claude-code, …): её разбирает
     disables_plugin, текстовая страховка ей не нужна."""
@@ -649,8 +680,14 @@ def config_dir():
     return os.path.realpath(os.path.expanduser(value)) if value else None
 
 
+def codex_home():
+    """$CODEX_HOME из окружения хука или ~/.codex: настройки, плагины и доверие хукам Codex."""
+    return os.path.realpath(os.path.expanduser(os.environ.get('CODEX_HOME') or '~/.codex'))
+
+
 def plugin_dirs():
-    dirs = {os.path.realpath(expand_home('~/.claude/plugins'))}
+    """Каталоги плагинов Claude Code и Codex: у обоих установленный review-kit — cache/<каталог>/review-kit."""
+    dirs = {os.path.realpath(expand_home('~/.claude/plugins')), os.path.join(codex_home(), 'plugins')}
     if config_dir():
         dirs.add(os.path.join(config_dir(), 'plugins'))
     return dirs
@@ -744,8 +781,18 @@ def removes_plugins(path, dirs):
     return plugin_area(path, dirs)
 
 
+def is_codex_config(path):
+    """config.toml Codex: в $CODEX_HOME (~/.codex) или в каталоге .codex проекта."""
+    if os.path.basename(path).lower() != CODEX_CONFIG:
+        return False
+    parent = os.path.dirname(os.path.normpath(path))
+    return os.path.basename(parent).lower() == '.codex' or os.path.realpath(parent) == codex_home()
+
+
 def is_settings_file(path):
-    """settings*.json в каталоге .claude или в $CLAUDE_CONFIG_DIR (без учёта регистра)."""
+    """settings*.json в каталоге .claude или в $CLAUDE_CONFIG_DIR (без учёта регистра), config.toml Codex."""
+    if is_codex_config(path):
+        return True
     if not fnmatch.fnmatch(os.path.basename(path).lower(), SETTINGS_NAME):
         return False
     parent = os.path.dirname(path)
@@ -883,6 +930,74 @@ def settings_change(before, after, protected=frozenset()):
     return None
 
 
+def parse_toml(text):
+    """Разобранный TOML настроек Codex или None (не TOML или Python без tomllib, до 3.11)."""
+    try:
+        import tomllib
+    except ImportError:
+        return None
+    try:
+        return tomllib.loads(text)
+    except (ValueError, RecursionError):  # TOMLDecodeError — подкласс ValueError
+        return None
+
+
+def codex_state(text):
+    """Что в config.toml Codex держит хуки review-kit: (метки выключения, ключи plugins с включённым
+    review-kit, доверие хукам review-kit: ключ hooks.state -> trusted_hash, понят ли текст).
+
+    Метки: ('feature', имя) — features.hooks или features.plugins не true; ('plugin', ключ) — у
+    plugins."review-kit@…" или plugins._default enabled не true; ('hook', ключ) — у хука review-kit
+    в hooks.state enabled не true. TOML не разобрался — текст понят, только если в нём нет ни
+    review-kit, ни hooks, ни plugins, ни features.
+    """
+    marks, enabled, trust = set(), set(), {}
+    data = parse_toml(text)
+    if data is None:
+        return marks, enabled, trust, not CODEX_WORDS.search(text)
+    features = data.get('features')
+    for name in CODEX_FEATURES if isinstance(features, dict) else ():
+        if name in features and features[name] is not True:
+            marks.add(('feature', name))
+    plugins = data.get('plugins')
+    for key, value in plugins.items() if isinstance(plugins, dict) else ():
+        on = isinstance(value, dict) and value.get('enabled', True) is True
+        if key.lower().startswith(PLUGIN_NAME + '@') and on:
+            enabled.add(key)
+        elif key.lower().startswith(PLUGIN_NAME + '@') or (key == '_default' and not on):
+            marks.add(('plugin', key))
+    hooks = data.get('hooks')
+    state = hooks.get('state') if isinstance(hooks, dict) else None
+    for key, value in state.items() if isinstance(state, dict) else ():
+        if PLUGIN_NAME in key.lower() and isinstance(value, dict):
+            if value.get('enabled', True) is not True:
+                marks.add(('hook', key))
+            if 'trusted_hash' in value:
+                trust[key] = value['trusted_hash']
+    return marks, enabled, trust, True
+
+
+def codex_settings_change(before, after):
+    """(решение, вид) записи config.toml Codex или None — проходит: ('deny', 'codex-switch') — запись
+    выключает хуки или review-kit, убирает его включённую запись или снимает либо меняет доверие к его
+    хукам (Codex не запускает хук, которому не доверяют); ('ask', 'codex-unclear') — результат не
+    разобрать, а в нём есть хуки, плагины или review-kit."""
+    old_marks, old_enabled, old_trust, _ = codex_state(before)
+    new_marks, new_enabled, new_trust, understood = codex_state(after)
+    if not understood:
+        return 'ask', 'codex-unclear'
+    if new_marks - old_marks or old_enabled - new_enabled \
+            or any(new_trust.get(key) != value for key, value in old_trust.items()):
+        return 'deny', 'codex-switch'
+    return None
+
+
+def codex_guarded(text):
+    """В config.toml есть включённый review-kit или доверие к его хукам: удалять файл — выключать их."""
+    _, enabled, trust, understood = codex_state(text)
+    return bool(enabled or trust) or not understood
+
+
 def producer_verdict(text):
     """Содержимое не видно, виден только текст команды, которая его делает (jq …, sed …):
     'deny', если в нём выключение хуков, иначе 'unseen'."""
@@ -989,7 +1104,7 @@ class ClaudeGuard:
         self.project = project_root(self.cwd, self.cwd)
         self.plugin_dirs, self.config_dir = plugin_dirs(), config_dir()
         self.user_dir = os.path.realpath(expand_home('~/.claude'))
-        self.homes = [d for d in (self.user_dir, self.config_dir) if d]
+        self.homes = [d for d in (self.user_dir, self.config_dir, codex_home()) if d]
         self.written = {}  # путь -> Content: что команда записала раньше (для cp/mv и sed этого файла)
         self.verdicts = []  # (решение, вид): config, dir, mask, plugin, plugin-other, plugin-text, marketplace,
         #                     switch, remove, remove-project, find, unseen, unclear, env, unmodeled, git,
@@ -1033,7 +1148,7 @@ class ClaudeGuard:
     # Одна простая команда: её записи и что она отдаёт дальше по конвейеру.
 
     def command(self, simple, name, args, cwd, in_claude, inherited):
-        disabled = disables_plugin(simple.words)
+        disabled = disables_plugin(simple.words) or codex_disables(simple.words)
         phrase = None if disabled else self.phrase(simple, name, args)
         if disabled or phrase:
             self.verdicts.append(('deny', disabled) if disabled else phrase)
@@ -1243,6 +1358,13 @@ class ClaudeGuard:
         return self.disk(path)
 
     def settings(self, path, content, append):
+        """(решение, вид) для записи content в настройки path; у config.toml Codex — виды codex-*."""
+        decision, kind = self.settings_write(path, content, append)
+        if kind in ('switch', 'unclear', 'unseen') and either(is_codex_config, path):
+            kind = 'codex-switch' if kind == 'switch' else 'codex-unclear'
+        return decision, kind
+
+    def settings_write(self, path, content, append):
         """(решение, вид) для записи content в настройки path; запоминает, что в них окажется."""
         protected = plugin_keys(self.disk(path))
         current = self.current(path)
@@ -1266,7 +1388,10 @@ class ClaudeGuard:
             self.written[path] = Content('producer', unseen)
             return ('deny', 'switch') if producer_verdict(unseen) == 'deny' else ('ask', 'unseen')
         self.written[path] = Content('text', after)
-        return settings_change(current if current is not None else '', after, protected) or (None, None)
+        before = current if current is not None else ''
+        if either(is_codex_config, path):
+            return codex_settings_change(before, after) or (None, None)
+        return settings_change(before, after, protected) or (None, None)
 
     def text(self, content, seen):
         """Текст содержимого или None, если его не видно."""
@@ -1317,14 +1442,16 @@ class ClaudeGuard:
 
     def guarded_settings(self, path):
         """Настройки внутри path, где сейчас включён review-kit: известные (~/.claude,
-        $CLAUDE_CONFIG_DIR, .claude проекта) и в самом path, если это .claude или файл настроек."""
+        $CLAUDE_CONFIG_DIR, ~/.codex, .claude и .codex проекта) и в самом path, если это .claude, .codex
+        или файл настроек."""
         if self.guarded is None:
             self.guarded = {}
-            for directory in set(self.homes) | {os.path.join(self.project, '.claude')}:
+            for directory in set(self.homes) | {os.path.join(self.project, '.claude'),
+                                                 os.path.join(self.project, '.codex')}:
                 self.scan_settings(directory)
         if either(is_settings_file, path):
             self.scan_file(path)
-        elif is_claude_dir(path):
+        elif is_claude_dir(path) or os.path.basename(os.path.normpath(path)).lower() == '.codex':
             self.scan_settings(path)
         return [f for f in self.guarded if within(f, path)]
 
@@ -1334,13 +1461,15 @@ class ClaudeGuard:
         except OSError:
             return
         for name in names:
-            if fnmatch.fnmatch(name.lower(), SETTINGS_NAME):
-                self.scan_file(os.path.join(directory, name))
+            path = os.path.join(directory, name)
+            if fnmatch.fnmatch(name.lower(), SETTINGS_NAME) or is_codex_config(path):
+                self.scan_file(path)
 
     def scan_file(self, path):
         path = literal_path(path)
         if path not in self.guarded and os.path.isfile(path):
-            keys = plugin_keys(self.disk(path))
+            text = self.disk(path)
+            keys = ({CODEX_CONFIG} if codex_guarded(text) else set()) if is_codex_config(path) else plugin_keys(text)
             if keys:
                 self.guarded[path] = keys
 
@@ -2144,6 +2273,9 @@ def file_verdict(tool_name, tool_input, cwd):
     protected = plugin_keys(disk)
     whole = (disk, text_of(tool_input.get('content'))) if tool_name == 'Write' \
         else applied_edit(tool_name, tool_input, path)
+    if either(is_codex_config, path):
+        # Кусок TOML без своей таблицы читается иначе, чем в файле: судим только весь файл.
+        return codex_settings_change(*whole) if whole else ('ask', 'codex-unclear')
     pairs = [whole] if whole else list(edit_pairs(tool_name, tool_input, path))
     result = None
     for old, new in pairs:
@@ -2217,9 +2349,9 @@ PLUGIN_REASON = (
     'Действие выключает или удаляет плагин review-kit (claude plugin disable/uninstall/remove, в том числе '
     'за обёрткой или в коде) или меняет его в каталоге плагинов Claude Code (~/.claude/plugins: '
     'cache/*/review-kit, plugins/review-kit и .claude-plugin/marketplace.json маркетплейса с ним, сам '
-    'маркетплейс, installed_plugins.json, known_marketplaces.json): так выключаются хуки '
-    'third_party_guard и package_manager_guard. Это решает человек, а не агент: если проверка мешает, '
-    'объясни пользователю почему — он решит сам.'
+    'маркетплейс, installed_plugins.json, known_marketplaces.json) или Codex (~/.codex/plugins: '
+    'cache/*/review-kit): так выключаются хуки third_party_guard и package_manager_guard. Это решает '
+    'человек, а не агент: если проверка мешает, объясни пользователю почему — он решит сам.'
 )
 PLUGIN_ASK_REASON = (
     'Действие меняет каталог плагинов Claude Code (~/.claude/plugins, '
@@ -2229,8 +2361,9 @@ PLUGIN_ASK_REASON = (
     'Если правка нужна, скажи пользователю, какую команду выполнить, — он сделает это сам.'
 )
 REMOVE_REASON = (
-    'Команда удаляет или переносит ~/.claude ($CLAUDE_CONFIG_DIR), каталог над ним, файлы в нём по маске '
-    'или подстановке, каталог плагинов или настройки Claude Code, где включён review-kit: так '
+    'Команда удаляет или переносит ~/.claude ($CLAUDE_CONFIG_DIR) или ~/.codex ($CODEX_HOME), каталог над '
+    'ним, файлы в нём по маске или подстановке, каталог плагинов или настройки Claude Code и Codex, где '
+    'включён review-kit: так '
     'выключаются хуки third_party_guard и package_manager_guard и пропадает файл исключений '
     '(исключения вносит человек, а не агент). Это решает человек: если нужно, скажи пользователю, какую '
     'команду выполнить.'
@@ -2299,7 +2432,30 @@ CODE_REASON = (
     'настройках, и отклоняет команду. Правку настроек делай через Write или Edit — их хук проверяет '
     'целиком; если код пишет только текст (описание PR, документацию), запиши его файлом через Write.'
 )
+CODEX_SWITCH_REASON = (
+    'Действие выключает хуки review-kit в настройках Codex (config.toml в ~/.codex, $CODEX_HOME или .codex '
+    'проекта): features.hooks или features.plugins не true, у plugins."review-kit@…" (или plugins._default) '
+    'enabled не true, его включённая запись пропала, у хуков review-kit в hooks.state enabled не true или '
+    'снято либо изменено доверие (trusted_hash — Codex не запускает хук, которому не доверяют). Выключать '
+    'хуки и снимать доверие решает человек, а не агент: если проверка мешает, скажи пользователю, что '
+    'изменить.'
+)
+CODEX_UNCLEAR_REASON = (
+    'Действие меняет настройки Codex (config.toml), а хук не смог разобрать, что в них окажется: содержимое '
+    'не видно (результат другой команды, подстановка), TOML не читается или правку не удалось наложить на '
+    'файл. В них хуки, плагины или review-kit, поэтому действие отклонено. Правь config.toml через Write или '
+    'Edit с явными значениями, не трогая features.hooks, features.plugins, review-kit в plugins и его хуки '
+    'в hooks.state; выключать хуки решает человек.'
+)
+CODEX_PLUGIN_REASON = (
+    'Команда выключает или удаляет review-kit в Codex (codex plugin remove review-kit, codex plugin '
+    'marketplace remove, codex features disable hooks или plugins): так выключаются хуки third_party_guard и '
+    'package_manager_guard. Это решает человек, а не агент: если проверка мешает, объясни пользователю '
+    'почему — он решит сам.'
+)
 REASONS = {'dir': DIR_REASON, 'mask': MASK_REASON, 'switch': SWITCH_REASON, 'unclear': SWITCH_ASK_REASON,
+           'codex-switch': CODEX_SWITCH_REASON, 'codex-unclear': CODEX_UNCLEAR_REASON,
+           'codex-plugin': CODEX_PLUGIN_REASON,
            'unseen': UNSEEN_REASON, 'plugin': PLUGIN_REASON, 'plugin-other': PLUGIN_ASK_REASON,
            'marketplace': MARKETPLACE_REASON, 'remove': REMOVE_REASON, 'remove-unseen': REMOVE_ASK_REASON,
            'remove-project': REMOVE_PROJECT_REASON, 'find': FIND_REASON, 'plugin-text': PLUGIN_TEXT_REASON,

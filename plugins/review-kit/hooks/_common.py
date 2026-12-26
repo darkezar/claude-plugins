@@ -1,7 +1,7 @@
 """Общая основа хуков review-kit third_party_guard и package_manager_guard.
 
 Каркас PreToolUse (вход, решение, вывод, бюджет времени), корень проекта и файл исключений,
-чтение файлов, применение Edit/MultiEdit, разбор адресов, таблица опций команд и их разбор (curl,
+чтение файлов, применение Edit/MultiEdit, apply_patch Codex как Write и MultiEdit, разбор адресов, таблица опций команд и их разбор (curl,
 wget, cp, tar, unzip, git), обёртки (sudo, timeout, xargs…), bash -c и eval, известные подстановки
 ($(pwd), $PWD, $HOME…), лексер Bash для third_party_guard и защиты настроек.
 
@@ -327,6 +327,112 @@ def changed_texts(tool_name, tool_input, path):
     return [whole] if whole else list(edit_pairs(tool_name, tool_input, path))
 
 
+# ---------- apply_patch Codex ----------
+
+PATCH_FILE = re.compile(r'^\*\*\* (Add|Delete|Update) File: (.+)$')
+PATCH_MOVE = re.compile(r'^\*\*\* Move to: (.+)$')
+PATCH_END_OF_FILE = '*** End of File'
+
+
+class PatchError(ValueError):
+    """Текст apply_patch не разобран (args[0] — где): такой патч Codex и сам не применит."""
+
+
+def codex_patch_calls(patch, cwd):
+    """Вызовы Write и MultiEdit, равные патчу apply_patch Codex: [(инструмент, вход)].
+
+    Add File — Write с текстом файла. Update File — MultiEdit: у куска «было» — контекст и удалённые
+    строки, «стало» — контекст и добавленные. Delete File — Write пустого текста: удаление судят как
+    запись пустого файла. Move to — Write нового пути с файлом после правки и удаление старого.
+    """
+    lines = patch.replace('\r\n', '\n').split('\n')
+    while lines and not lines[-1].strip():
+        lines.pop()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if not lines or lines[0].strip() != '*** Begin Patch' or lines[-1].strip() != '*** End Patch':
+        raise PatchError('нет строк *** Begin Patch и *** End Patch')
+    files = []
+    for line in lines[1:-1]:
+        header = PATCH_FILE.match(line)
+        if header:
+            files.append([header.group(1), header.group(2).strip(), None, []])
+        elif not files:
+            if line.strip():
+                raise PatchError('строка до первого *** … File')
+        elif PATCH_MOVE.match(line) and files[-1][0] == 'Update' and not files[-1][3] and not files[-1][2]:
+            files[-1][2] = PATCH_MOVE.match(line).group(1).strip()
+        else:
+            files[-1][3].append(line)
+    if not files:
+        raise PatchError('в патче нет файлов')
+    calls = []
+    for kind, path, move, body in files:
+        if kind == 'Add':
+            if any(not line.startswith('+') for line in body):
+                raise PatchError(f'строка без + в *** Add File: {path}')
+            calls.append(('Write', {'file_path': path,
+                                    'content': ''.join(line[1:] + '\n' for line in body)}))
+        elif kind == 'Delete':
+            if any(line.strip() for line in body):
+                raise PatchError(f'строки после *** Delete File: {path}')
+            calls.append(('Write', {'file_path': path, 'content': ''}))
+        else:
+            calls += update_calls(path, move, patch_edits(path, body), cwd)
+    return calls
+
+
+def patch_edits(path, body):
+    """Замены MultiEdit по кускам Update File: куски разделены строками @@ и *** End of File."""
+    edits, old, new = [], [], []
+    for line in body + ['@@']:
+        if line.startswith('@@') or line.strip() == PATCH_END_OF_FILE:
+            if old != new:
+                edits.append({'old_string': '\n'.join(old), 'new_string': '\n'.join(new)})
+            old, new = [], []
+        elif line.startswith('-'):
+            old.append(line[1:])
+        elif line.startswith('+'):
+            new.append(line[1:])
+        elif line.startswith(' ') or not line:
+            old.append(line[1:])
+            new.append(line[1:])
+        else:
+            raise PatchError(f'строка без пробела, - или + в *** Update File: {path}')
+    return edits
+
+
+def update_calls(path, move, edits, cwd):
+    """Update File как MultiEdit; с Move to — Write нового пути и удаление старого."""
+    if not move:
+        return [('MultiEdit', {'file_path': path, 'edits': edits})]
+    whole = applied_edit('MultiEdit', {'edits': edits}, file_path_of({'file_path': path}, cwd))
+    moved = ('Write', {'file_path': move, 'content': whole[1]}) if whole \
+        else ('MultiEdit', {'file_path': move, 'edits': edits})
+    return [moved, ('Write', {'file_path': path, 'content': ''})]
+
+
+def decide_patch(hook_name, decide, tool_input, cwd):
+    """Решение по apply_patch Codex: каждый файл патча судит decide как Write или MultiEdit.
+    Первый отказ — отказ всему патчу; пометки «не уверен» складываются."""
+    try:
+        calls = codex_patch_calls(text_of(tool_input.get('command')), cwd)
+    except PatchError as error:
+        return 'ask', f'хук {hook_name} не разобрал патч apply_patch ({error.args[0]}). {UNCHECKED_ADVICE}'
+    asks = []
+    for tool_name, call_input in calls:
+        result = deny_on_timeout.settle(decide(tool_name, call_input, cwd))
+        if result and result[0] == 'deny':
+            return result
+        if result:
+            asks.append(result)
+    if not asks:
+        return None
+    reason = '\n\n'.join(dict.fromkeys(result[1] for result in asks))
+    warning = next((result[2] for result in asks if len(result) > 2 and result[2]), None)
+    return ('ask', reason, warning) if warning else ('ask', reason)
+
+
 # ---------- каркас хука ----------
 
 def is_disabled(*switches):
@@ -342,6 +448,31 @@ UNCHECKED_ADVICE = (
 )
 
 
+def client():
+    """Кто запустил хук: 'codex' — по флагу --client codex из hooks/codex-hooks.json, иначе 'claude'."""
+    args = sys.argv[1:]
+    pairs = zip(args, args[1:])
+    return 'codex' if '--client=codex' in args or ('--client', 'codex') in pairs else 'claude'
+
+
+# Совет агенту в причинах написан в инструментах Claude Code; в Codex правка файла — apply_patch.
+CODEX_WORDING = (
+    (re.compile(r'\bWrite(?: или |/)Edit\b'), 'apply_patch'),
+    (re.compile(r'\bчерез (?:Edit|Write)\b'), 'через apply_patch'),
+    (re.compile(r'\bWrite вместо\b'), 'apply_patch вместо'),
+    (re.compile(r'\bвместо Write\b'), 'вместо apply_patch'),
+    (re.compile(r'\bчерез Bash\b'), 'через shell'),
+)
+
+
+def for_client(text):
+    if client() != 'codex':
+        return text
+    for pattern, replacement in CODEX_WORDING:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 def failure_warning(hook_name, what, outcome='действие выполнено без проверки'):
     """systemMessage пользователю, когда хук не сработал: иначе стабильно падающий хук молча
     перестаёт защищать. outcome — что стало с действием."""
@@ -349,10 +480,11 @@ def failure_warning(hook_name, what, outcome='действие выполнен�
 
 
 def hook_output(decision, reason, warning=None):
-    """Ответ Claude Code. deny — отказ с причиной для агента. ask — «хук не уверен»: окна
+    """Ответ Claude Code и Codex (формат у них общий). deny — отказ с причиной для агента. ask — «хук не уверен»: окна
     подтверждения нет, действие идёт обычным порядком разрешений, причина уходит агенту
     в контекст вместе с результатом. Человек ничего не подтверждает: сторонние ресурсы ловят ревью
     и CI. warning — systemMessage пользователю (только когда хук не сработал)."""
+    reason = for_client(reason)
     if decision == 'ask':
         output = {'hookSpecificOutput': {'hookEventName': 'PreToolUse',
                                          'additionalContext': UNCHECKED_PREFIX + reason}}
@@ -563,8 +695,11 @@ def evaluate(hook_name, decide):
             tool_input = payload.get('tool_input') or {}
             if not isinstance(tool_input, dict):
                 raise TypeError('tool_input не объект')
-            result = deny_on_timeout.settle(decide(text_of(payload.get('tool_name')), tool_input,
-                                                   text_of(payload.get('cwd')) or os.getcwd()))
+            tool_name, cwd = text_of(payload.get('tool_name')), text_of(payload.get('cwd')) or os.getcwd()
+            if tool_name == 'apply_patch':
+                result = decide_patch(hook_name, decide, tool_input, cwd)
+            else:
+                result = deny_on_timeout.settle(decide(tool_name, tool_input, cwd))
         except Exception as error:  # noqa: BLE001 — любая ошибка проверки — ask
             what = type(error).__name__
             result = ('ask', f'хук {hook_name} упал: {what}. {UNCHECKED_ADVICE}',

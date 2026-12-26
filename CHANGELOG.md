@@ -103,10 +103,27 @@ Codex она также указана в `.codex-plugin/plugin.json`, и эти
 
 ## review-kit
 
-### 0.14.1
-- Команды `/review` и `/ship` получили строку `Аргументы: $ARGUMENTS`: тест пакета Codex
-  требует её во всех командах плагинов с пакетом Codex, чтобы Codex не делал из них дубли
-  навыков `source-command-*` (см. tooling-kit 0.2.0). Поведение команд не меняется.
+### 0.16.0
+- Хуки `third_party_guard` и `package_manager_guard` работают в Codex. Их подключает
+  `hooks/codex-hooks.json` (поле `hooks` в `.codex-plugin/plugin.json`): перед shell и
+  `apply_patch`, с флагом `--client codex`. Без поля Codex подхватывал `hooks/hooks.json` Claude, и
+  патчи `apply_patch` проходили непроверенными: хук знал только Write, Edit, MultiEdit и Bash.
+- Патч `apply_patch` раскладывается на файлы и судится как Write и MultiEdit Claude: Add File —
+  запись, Update File — замены кусков, Delete File — запись пустого файла, Move to — запись нового
+  пути и удаление старого. Отказ в одном файле — отказ всему патчу; неразобранный патч — пометка
+  «не проверено» для агента.
+- Защита настроек охраняет и Codex: `config.toml` в `~/.codex` (`$CODEX_HOME`) и в `.codex` проекта
+  (выключение `features.hooks` и `features.plugins`, `enabled` у review-kit, пропажа его записи,
+  выключение его хуков в `hooks.state`, снятие или подмена `trusted_hash`), установленный review-kit
+  в `~/.codex/plugins/cache`, удаление `~/.codex`, команды `codex plugin remove review-kit`,
+  `codex plugin marketplace remove`, `codex features disable hooks|plugins`. Правка `config.toml`
+  судится только по всему файлу: кусок TOML без своей таблицы читается иначе.
+- С флагом `--client codex` советы агенту называют `apply_patch` и shell вместо Write, Edit и Bash.
+- Хуки в Codex работают только после доверия пользователя («Hooks need review» при запуске или
+  `/hooks`), в том числе в `codex exec`; без доверия остаются ревью и CI.
+- Команды `/review` и `/ship` получили строку `Аргументы: $ARGUMENTS`, чтобы Codex не делал из них
+  дубли навыков `source-command-*` (см. tooling-kit 0.2.0). Поведение команд не меняется.
+- Номер 0.15.0 занят открытым PR с исполнителем Codex.
 
 ### 0.14.0
 - Рядом с `READY TO PR` в скобках — что отметить в Jenkins при выкате: `READY TO PR (Jenkins:

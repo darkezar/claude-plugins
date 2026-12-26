@@ -78,7 +78,9 @@ codex plugin marketplace upgrade darkezar
 codex plugin add review-kit@darkezar   # и каждый другой установленный плагин
 ```
 
-После обновления открой новый чат, при необходимости перезапусти клиент.
+После обновления открой новый чат, при необходимости перезапусти клиент. На экране «Hooks
+need review» выбери «Trust all and continue» (или `/hooks`): без доверия хуки-страховки
+review-kit в Codex не работают.
 Подробности, обновление и ограничения — в [README](README.md#установка-в-codex).
 
 **Claude Code** — все плагины:

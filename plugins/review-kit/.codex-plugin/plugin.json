@@ -1,6 +1,6 @@
 {
   "name": "review-kit",
-  "version": "0.14.1",
+  "version": "0.16.0",
   "description": "Полный Review Kit для Codex: общее и точечное ревью, исправления, комментарии в PR, ship, локализация и пять стеков. Общие чек-листы с Claude Code.",
   "author": {
     "name": "darkezar"
@@ -8,6 +8,7 @@
   "repository": "https://github.com/darkezar/claude-plugins",
   "requires_local_executor": true,
   "skills": "./codex-skills/",
+  "hooks": "./hooks/codex-hooks.json",
   "interface": {
     "displayName": "Review Kit",
     "shortDescription": "Ревью, исправления и отправка кода в PR",
