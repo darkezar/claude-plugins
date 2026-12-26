@@ -68,11 +68,11 @@ def _fallback(error):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from _common import (  # noqa: E402
-        MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELLS, STYLE_EXTENSIONS, VALUE_OPTIONS, ancestors,
-        command_options, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of, git_toplevel,
-        in_vendor_dir, last_value, mark_known_expansions, parse_options, project_root, read_config, read_text,
-        run_hook, shell_script, split_operators, strip_heredocs, strip_wrappers, tar_extract, text_of,
-        unzip_extract, url_host, wget_outputs, within,
+        MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELLS, STYLE_EXTENSIONS, VALUE_OPTIONS, BashText, ancestors,
+        combined, command_options, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of,
+        git_toplevel, in_vendor_dir, last_value, mark_known_expansions, parse_options, project_root, read_config,
+        read_text, run_hook, shell_patch_verdict, shell_script, split_operators, strip_heredocs, strip_wrappers,
+        tar_extract, text_of, unzip_extract, url_host, wget_outputs, within,
     )
 except Exception as _error:  # noqa: BLE001 — без общего модуля проверить нечем: _fallback
     if __name__ != '__main__':
@@ -817,8 +817,17 @@ def reason(found):
 
 
 def decide(tool_name, tool_input, cwd):
-    found = check(tool_name, tool_input, cwd)
-    return ('deny', reason(found)) if found else None
+    """Вызовы apply_patch в Bash судятся как инструмент apply_patch (файлы патча — этим же decide),
+    остальное — check."""
+    def patches():
+        if tool_name != 'Bash':
+            return None
+        return shell_patch_verdict(HOOK_NAME, (decide,), BashText(text_of(tool_input.get('command'))), cwd)
+
+    def own():
+        found = check(tool_name, tool_input, cwd)
+        return ('deny', reason(found)) if found else None
+    return combined(step() for step in (patches, own))
 
 
 def main():

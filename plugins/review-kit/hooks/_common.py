@@ -1,9 +1,10 @@
 """Общая основа хуков review-kit third_party_guard и package_manager_guard.
 
 Каркас PreToolUse (вход, решение, вывод, бюджет времени), корень проекта и файл исключений,
-чтение файлов, применение Edit/MultiEdit, apply_patch Codex как Write и MultiEdit, разбор адресов, таблица опций команд и их разбор (curl,
-wget, cp, tar, unzip, git), обёртки (sudo, timeout, xargs…), bash -c и eval, известные подстановки
-($(pwd), $PWD, $HOME…), лексер Bash для third_party_guard и защиты настроек.
+чтение файлов, применение Edit/MultiEdit, разбор и наложение apply_patch Codex (инструментом и из
+Bash), разбор адресов, таблица опций команд и их разбор (curl, wget, cp, tar, unzip, git), обёртки
+(sudo, timeout, xargs…), bash -c и eval, известные подстановки ($(pwd), $PWD, $HOME…), лексер Bash
+для third_party_guard и защиты настроек.
 
 Модуль лежит рядом с хуками: hooks.json запускает python3 <каталог>/<хук>.py, и каталог скрипта
 уже в sys.path. Если модуль не загрузился, хук пропускает действие с причиной для агента и
@@ -229,7 +230,8 @@ def url_host(url):
 
 
 def heredoc_spans(command):
-    """Тела heredoc: [(начало тела, конец строки-метки)]. Концы ищутся по заранее собранным
+    """Тела heredoc: [(перевод строки перед телом, конец тела, конец строки-метки, метка в кавычках ли)].
+    Концы ищутся по заранее собранным
     строкам-меткам: без регулярки с [\\s\\S]*? на каждое <<, которая на тысячах незакрытых heredoc
     перебирает команду квадратично."""
     ends = {}
@@ -245,14 +247,14 @@ def heredoc_spans(command):
         if index == len(candidates):
             continue
         position = HEREDOC_END.match(command, candidates[index]).end()
-        spans.append((newline, candidates[index], position))
+        spans.append((newline, candidates[index], position, bool(start.group(1))))
     return spans
 
 
 def strip_heredocs(command):
     """Команда без тел heredoc: остаётся строка с <<МЕТКА, тело и строка с меткой убираются."""
     parts, position = [], 0
-    for newline, _, end in heredoc_spans(command):
+    for newline, _, end, _ in heredoc_spans(command):
         parts.append(command[position:newline])
         position = end
     parts.append(command[position:])
@@ -261,7 +263,7 @@ def strip_heredocs(command):
 
 def heredoc_bodies(command):
     """Тексты тел heredoc по порядку."""
-    return [command[newline + 1:body_end] for newline, body_end, _ in heredoc_spans(command)]
+    return [command[newline + 1:body_end] for newline, body_end, _, _ in heredoc_spans(command)]
 
 
 # ---------- вход инструментов ----------
@@ -328,100 +330,340 @@ def changed_texts(tool_name, tool_input, path):
 
 
 # ---------- apply_patch Codex ----------
+# Разбор и наложение патча повторяют crate apply-patch Codex 0.180 (parser.rs, streaming_parser.rs,
+# file_update.rs, seek_sequence.rs): хук судит те файлы и тот текст, которые получит Codex.
 
-PATCH_FILE = re.compile(r'^\*\*\* (Add|Delete|Update) File: (.+)$')
-PATCH_MOVE = re.compile(r'^\*\*\* Move to: (.+)$')
+PATCH_BEGIN, PATCH_END = '*** Begin Patch', '*** End Patch'
+PATCH_HEADERS = (('add', '*** Add File: '), ('delete', '*** Delete File: '), ('update', '*** Update File: '))
+PATCH_MOVE = '*** Move to: '
 PATCH_END_OF_FILE = '*** End of File'
+PATCH_ENVIRONMENT = '*** Environment ID:'
+PATCH_HEREDOCS = ('<<EOF', "<<'EOF'", '<<"EOF"')  # обёртку heredoc Codex снимает с патча сам
+# Больше не разбираем: каждый файл патча накладывается и проверяется целиком, а всё должно уложиться
+# в таймаут хука. Больше — отказ с советом разбить патч.
+MAX_PATCH = MAX_SCAN
+MAX_PATCH_FILES = 256
+# Последняя попытка поиска строк в Codex: типографские тире, кавычки и пробелы считаются ASCII.
+PATCH_PUNCTUATION = str.maketrans({
+    **dict.fromkeys('‐‑‒–—―−', '-'),
+    **dict.fromkeys('‘’‚‛', "'"),
+    **dict.fromkeys('“”„‟', '"'),
+    **dict.fromkeys('            　', ' '),
+})
+# Как Codex сравнивает строки куска со строками файла: точно, без пробелов в конце, без пробелов по
+# краям, с типографскими знаками как ASCII — по очереди, пока не найдётся.
+LINE_VIEWS = (None, str.rstrip, str.strip, lambda line: line.strip().translate(PATCH_PUNCTUATION))
 
 
 class PatchError(ValueError):
-    """Текст apply_patch не разобран (args[0] — где): такой патч Codex и сам не применит."""
+    """Патч apply_patch не разобран, не накладывается на файл или больше пределов (args[0] — что): хук не
+    знает, что с ним сделает Codex, поэтому такой патч не проходит."""
+
+
+class PatchChunk:
+    """Кусок Update File: якорь (строка после @@), строки «было» и «стало», пары индексов строк
+    контекста в них, привязан ли кусок к концу файла (*** End of File)."""
+
+    def __init__(self, anchor=None):
+        self.anchor, self.old, self.new, self.context, self.end = anchor, [], [], [], False
+
+    def empty(self):
+        return not self.old and not self.new
+
+
+class PatchHunk:
+    """Файл патча: вид (add, delete, update), путь, новый путь (Move to), текст Add File, куски Update File."""
+
+    def __init__(self, kind, path):
+        self.kind, self.path, self.move, self.contents, self.chunks = kind, path, None, '', []
+
+
+class PatchParser:
+    """Построчный разбор патча, как StreamingPatchParser Codex: заголовки и маркеры — без пробелов
+    вокруг (в Update File — без пробелов в конце), чего Codex не примет — PatchError."""
+
+    def __init__(self):
+        self.mode, self.hunks, self.environment = 'begin', [], None
+
+    def line(self, line):
+        trimmed = line.strip()
+        if self.mode == 'begin':
+            if trimmed != PATCH_BEGIN:
+                raise PatchError('первая строка — не *** Begin Patch')
+            self.mode = 'files'
+        elif self.mode == 'ended':
+            if trimmed:
+                raise PatchError('текст после *** End Patch')
+        elif self.mode == 'update':
+            self.update_line(line)
+        elif not self.header(trimmed):
+            if self.mode != 'add' or not line.startswith('+'):
+                raise PatchError(f'строка {trimmed[:80]!r} — не заголовок *** Add/Update/Delete File')
+            self.hunks[-1].contents += line[1:] + '\n'
+
+    def finish(self):
+        """Последняя строка — *** End Patch (её проверил parse_patch)."""
+        self.check_update()
+        self.mode = 'ended'
+
+    def header(self, text):
+        """*** Environment ID, *** End Patch или заголовок файла: True — строка разобрана."""
+        if self.mode == 'files' and text.startswith(PATCH_ENVIRONMENT):
+            value = text[len(PATCH_ENVIRONMENT):].strip()
+            if self.environment is not None or not value:
+                raise PatchError('неверный *** Environment ID')
+            self.environment = value
+            return True
+        if text == PATCH_END:
+            self.check_update()
+            self.mode = 'ended'
+            return True
+        for kind, marker in PATCH_HEADERS:
+            if text.startswith(marker):
+                self.check_update()
+                self.hunks.append(PatchHunk(kind, text[len(marker):]))
+                self.mode = kind
+                return True
+        return False
+
+    def check_update(self):
+        """Update File перед новым заголовком не пуст и его последний кусок не пуст."""
+        hunk = self.hunks[-1] if self.hunks else None
+        if hunk is None or hunk.kind != 'update':
+            return
+        if not hunk.chunks and self.mode == 'update':
+            raise PatchError(f'пустой *** Update File: {hunk.path}')
+        if hunk.chunks and hunk.chunks[-1].empty():
+            raise PatchError(f'кусок без строк в *** Update File: {hunk.path}')
+
+    def update_line(self, line):
+        text = line.rstrip()
+        if self.header(text):
+            return
+        hunk = self.hunks[-1]
+        chunks = hunk.chunks
+        marker = text == '@@' or text.startswith('@@ ')
+        if chunks and chunks[-1].end:
+            if not text:
+                return
+            if not marker:
+                raise PatchError(f'после *** End of File нет @@ в *** Update File: {hunk.path}')
+        if not chunks and hunk.move is None and text.startswith(PATCH_MOVE):
+            hunk.move = text[len(PATCH_MOVE):]
+        elif marker:
+            if chunks and chunks[-1].empty():
+                raise PatchError(f'кусок без строк в *** Update File: {hunk.path}')
+            chunks.append(PatchChunk(None if text == '@@' else text[3:]))
+        elif text == PATCH_END_OF_FILE:
+            if chunks and chunks[-1].empty():
+                raise PatchError(f'кусок без строк в *** Update File: {hunk.path}')
+            if chunks:
+                chunks[-1].end = True
+        elif line[:1] in ('', ' ', '+', '-'):
+            if not chunks:
+                chunks.append(PatchChunk())
+            chunk, sign, rest = chunks[-1], line[:1], line[1:]
+            if sign in ('', ' '):
+                chunk.context.append((len(chunk.old), len(chunk.new)))
+            if sign != '+':
+                chunk.old.append(rest)
+            if sign != '-':
+                chunk.new.append(rest)
+        else:
+            raise PatchError(f'строка без пробела, - или + в *** Update File: {hunk.path}')
+
+
+def parse_patch(patch):
+    """Файлы патча (PatchHunk) так, как их разбирает Codex: с обёрткой heredoc (<<'EOF' … EOF) и
+    пробелами вокруг маркеров; чего Codex не примет — PatchError."""
+    lines = [line[:-1] if line.endswith('\r') else line for line in patch.strip().split('\n')]
+    if lines[0].strip() != PATCH_BEGIN or lines[-1].strip() != PATCH_END:
+        inner = lines[1:-1]
+        if len(lines) < 4 or lines[0] not in PATCH_HEREDOCS or not lines[-1].endswith('EOF') \
+                or inner[0].strip() != PATCH_BEGIN or inner[-1].strip() != PATCH_END:
+            raise PatchError('нет строк *** Begin Patch и *** End Patch')
+        lines = inner
+    parser = PatchParser()
+    for line in lines[:-1]:
+        parser.line(line)
+    parser.finish()
+    return parser.hunks
+
+
+class PatchLines:
+    """Строки файла и их виды для сравнения (LINE_VIEWS), каждый считается один раз."""
+
+    def __init__(self, lines):
+        self.lines, self.views = lines, {}
+
+    def view(self, index):
+        if index not in self.views:
+            convert = LINE_VIEWS[index]
+            self.views[index] = self.lines if convert is None else [convert(line) for line in self.lines]
+        return self.views[index]
+
+    def seek(self, pattern, start, end_of_file):
+        """Индекс, с которого в файле идут строки pattern (не раньше start; у конца файла, если
+        end_of_file), как seek_sequence Codex; None — не нашлись."""
+        if not pattern:
+            return start
+        size, last = len(pattern), len(self.lines) - len(pattern)
+        if last < 0:
+            return None
+        first = max(last, start) if end_of_file else start
+        for index, convert in enumerate(LINE_VIEWS):
+            lines = self.view(index)
+            wanted = pattern if convert is None else [convert(line) for line in pattern]
+            position = first
+            while position <= last:
+                try:
+                    position = lines.index(wanted[0], position, last + 1)
+                except ValueError:
+                    break
+                if lines[position:position + size] == wanted:
+                    return position
+                position += 1
+        return None
+
+
+def patched_text(text, chunks, path):
+    """Текст файла после кусков Update File, как его наложит Codex: якорь @@ двигает курсор, строки «было»
+    ищутся от курсора целыми строками, кусок без «было» дописывается в конец, контекст остаётся как в
+    файле. Кусок не нашёлся — PatchError."""
+    lines = text.split('\n')
+    if lines[-1] == '':
+        lines.pop()
+    source, replacements, cursor = PatchLines(lines), [], 0
+    for chunk in chunks:
+        if chunk.anchor is not None:
+            found = source.seek([chunk.anchor], cursor, False)
+            if found is None:
+                raise PatchError(f'в {path} нет строки @@ {chunk.anchor[:80]}')
+            cursor = found + 1
+        if not chunk.old:
+            replacements.append((len(lines), 0, chunk.new))
+            continue
+        pattern, new = chunk.old, chunk.new
+        found = source.seek(pattern, cursor, chunk.end)
+        if found is None and pattern[-1] == '':  # пустая последняя строка — перевод строки в конце файла
+            pattern, new = pattern[:-1], new[:-1] if new and new[-1] == '' else new
+            found = source.seek(pattern, cursor, chunk.end)
+        if found is None:
+            raise PatchError(f'строки куска не нашлись в {path}')
+        old_start = new_start = 0
+        for old_context, new_context in chunk.context:
+            if old_context >= len(pattern) or new_context >= len(new):
+                break
+            if (old_start, new_start) != (old_context, new_context):
+                replacements.append((found + old_start, old_context - old_start, new[new_start:new_context]))
+            old_start, new_start = old_context + 1, new_context + 1
+        if (old_start, new_start) != (len(pattern), len(new)):
+            replacements.append((found + old_start, len(pattern) - old_start, new[new_start:]))
+        cursor = found + len(pattern)
+    result, position = [], 0
+    for start, length, new in sorted(replacements, key=lambda item: item[0]):
+        if start < position:
+            raise PatchError(f'куски патча перекрываются в {path}')
+        result += lines[position:start] + new
+        position = start + length
+    result += lines[position:]
+    return ''.join(line + '\n' for line in result)
+
+
+def patch_path(name, cwd):
+    """Путь файла патча, как его берёт Codex: от cwd, лексически, без раскрытия ~ (~/x — это ./~/x)."""
+    return os.path.abspath(os.path.join(cwd, name))
+
+
+def patch_source(path):
+    """Текст файла под Update File; нет файла, он больше MAX_READ или не читается — PatchError."""
+    try:
+        real = os.path.realpath(path)
+        size = os.path.getsize(real) if os.path.isfile(real) and os.access(real, os.R_OK) else None
+    except (OSError, ValueError):
+        size = None
+    if size is None:
+        raise PatchError(f'нет файла, который правит *** Update File: {path}')
+    if size > MAX_READ:
+        raise PatchError(f'файл больше {MAX_READ // (1024 * 1024)} МБ: {path}')
+    try:
+        return read_budgeted(path)
+    except TooLarge:
+        raise PatchError(f'файлы патча вместе больше {READ_BUDGET // (1024 * 1024)} МБ') from None
 
 
 def codex_patch_calls(patch, cwd):
-    """Вызовы Write и MultiEdit, равные патчу apply_patch Codex: [(инструмент, вход)].
+    """Вызовы, равные патчу apply_patch Codex: [(инструмент, вход)] по каждому состоянию каждого файла.
 
-    Add File — Write с текстом файла. Update File — MultiEdit: у куска «было» — контекст и удалённые
-    строки, «стало» — контекст и добавленные. Delete File — Write пустого текста: удаление судят как
-    запись пустого файла. Move to — Write нового пути с файлом после правки и удаление старого.
+    Файлы накладываются по порядку, как в Codex. Судится каждое состояние, а не только итоговое: Codex
+    останавливается на первом файле, который не смог записать или удалить, и сделанное до него
+    остаётся. Write — текст файла, который патч создал (Add File, Move to) или который был пуст; Edit —
+    Update File существующего файла целиком (old_string — файл до патча, new_string — после); Delete —
+    файл удалён (Delete File, старый путь Move to): его судит только защита настроек. Патч больше
+    MAX_PATCH, в нём больше MAX_PATCH_FILES файлов, он не разобран или не накладывается — PatchError.
     """
-    lines = patch.replace('\r\n', '\n').split('\n')
-    while lines and not lines[-1].strip():
-        lines.pop()
-    while lines and not lines[0].strip():
-        lines.pop(0)
-    if not lines or lines[0].strip() != '*** Begin Patch' or lines[-1].strip() != '*** End Patch':
-        raise PatchError('нет строк *** Begin Patch и *** End Patch')
-    files = []
-    for line in lines[1:-1]:
-        header = PATCH_FILE.match(line)
-        if header:
-            files.append([header.group(1), header.group(2).strip(), None, []])
-        elif not files:
-            if line.strip():
-                raise PatchError('строка до первого *** … File')
-        elif PATCH_MOVE.match(line) and files[-1][0] == 'Update' and not files[-1][3] and not files[-1][2]:
-            files[-1][2] = PATCH_MOVE.match(line).group(1).strip()
+    if len(patch) > MAX_PATCH:
+        raise PatchError(f'патч больше {MAX_PATCH // 1024} КБ, разбей его на части')
+    hunks = parse_patch(patch)
+    if len(hunks) > MAX_PATCH_FILES:
+        raise PatchError(f'в патче больше {MAX_PATCH_FILES} файлов, разбей его на части')
+    texts, original, created, spelled, states = {}, {}, set(), {}, []
+
+    def place(name):
+        path = patch_path(name, cwd)
+        real = os.path.realpath(path)  # ссылка и её файл — один файл: второй кусок видит первый
+        spelled.setdefault(real, path)
+        return path, real
+
+    def put(real, text, fresh=False):
+        texts[real] = text
+        if fresh:
+            created.add(real)
+        states.append((real, text, real in created or not original.get(real)))
+
+    for hunk in hunks:
+        path, real = place(hunk.path)
+        if hunk.kind == 'add':
+            put(real, hunk.contents, fresh=True)
+        elif hunk.kind == 'delete':
+            put(real, None)
         else:
-            files[-1][3].append(line)
-    if not files:
-        raise PatchError('в патче нет файлов')
+            if real not in texts:
+                texts[real] = original[real] = patch_source(path)
+            if texts[real] is None:
+                raise PatchError(f'*** Update File после удаления файла: {path}')
+            after = patched_text(texts[real], hunk.chunks, path)
+            if hunk.move is None:
+                put(real, after)
+            else:  # Codex пишет новый путь, затем удаляет старый: Move to на тот же путь удаляет файл
+                _, target = place(hunk.move)
+                put(target, after, fresh=True)
+                put(real, None)
     calls = []
-    for kind, path, move, body in files:
-        if kind == 'Add':
-            if any(not line.startswith('+') for line in body):
-                raise PatchError(f'строка без + в *** Add File: {path}')
-            calls.append(('Write', {'file_path': path,
-                                    'content': ''.join(line[1:] + '\n' for line in body)}))
-        elif kind == 'Delete':
-            if any(line.strip() for line in body):
-                raise PatchError(f'строки после *** Delete File: {path}')
-            calls.append(('Write', {'file_path': path, 'content': ''}))
+    for real, text, fresh in dict.fromkeys(states):
+        path = spelled[real]
+        if text is None:
+            calls.append(('Delete', {'file_path': path}))
+        elif fresh:
+            calls.append(('Write', {'file_path': path, 'content': text}))
         else:
-            calls += update_calls(path, move, patch_edits(path, body), cwd)
+            calls.append(('Edit', {'file_path': path, 'old_string': original[real], 'new_string': text}))
     return calls
 
 
-def patch_edits(path, body):
-    """Замены MultiEdit по кускам Update File: куски разделены строками @@ и *** End of File."""
-    edits, old, new = [], [], []
-    for line in body + ['@@']:
-        if line.startswith('@@') or line.strip() == PATCH_END_OF_FILE:
-            if old != new:
-                edits.append({'old_string': '\n'.join(old), 'new_string': '\n'.join(new)})
-            old, new = [], []
-        elif line.startswith('-'):
-            old.append(line[1:])
-        elif line.startswith('+'):
-            new.append(line[1:])
-        elif line.startswith(' ') or not line:
-            old.append(line[1:])
-            new.append(line[1:])
-        else:
-            raise PatchError(f'строка без пробела, - или + в *** Update File: {path}')
-    return edits
+PATCH_REFUSAL = (
+    'хук {hook} не разобрал патч apply_patch ({why}), поэтому отклонил его: патч, который хук не разобрал '
+    'или не смог наложить на файлы так, как это сделает Codex, не проходит. Проверь формат (*** Begin Patch, '
+    '*** Add File: / *** Update File: / *** Delete File:, строки с «+», «-» или пробелом, *** End Patch) и '
+    'что якорь после @@ и строки «было» совпадают со строками файла; большой патч разбей на части.'
+)
 
 
-def update_calls(path, move, edits, cwd):
-    """Update File как MultiEdit; с Move to — Write нового пути и удаление старого."""
-    if not move:
-        return [('MultiEdit', {'file_path': path, 'edits': edits})]
-    whole = applied_edit('MultiEdit', {'edits': edits}, file_path_of({'file_path': path}, cwd))
-    moved = ('Write', {'file_path': move, 'content': whole[1]}) if whole \
-        else ('MultiEdit', {'file_path': move, 'edits': edits})
-    return [moved, ('Write', {'file_path': path, 'content': ''})]
-
-
-def decide_patch(hook_name, decide, tool_input, cwd):
-    """Решение по apply_patch Codex: каждый файл патча судит decide как Write или MultiEdit.
-    Первый отказ — отказ всему патчу; пометки «не уверен» складываются."""
-    try:
-        calls = codex_patch_calls(text_of(tool_input.get('command')), cwd)
-    except PatchError as error:
-        return 'ask', f'хук {hook_name} не разобрал патч apply_patch ({error.args[0]}). {UNCHECKED_ADVICE}'
+def combined(results):
+    """Первый отказ из results (дальше не считаются) или все пометки «не уверен» одной; None — нечего
+    сказать."""
     asks = []
-    for tool_name, call_input in calls:
-        result = deny_on_timeout.settle(decide(tool_name, call_input, cwd))
+    for result in results:
         if result and result[0] == 'deny':
             return result
         if result:
@@ -431,6 +673,28 @@ def decide_patch(hook_name, decide, tool_input, cwd):
     reason = '\n\n'.join(dict.fromkeys(result[1] for result in asks))
     warning = next((result[2] for result in asks if len(result) > 2 and result[2]), None)
     return ('ask', reason, warning) if warning else ('ask', reason)
+
+
+def patch_verdict(hook_name, phases, patch, cwd):
+    """Решение по тексту патча apply_patch: каждая проверка phases по очереди судит все файлы патча
+    (codex_patch_calls), сначала первая. Первый отказ — отказ патчу; пометки «не уверен» складываются.
+    Патч не разобран, больше пределов или разбор не уложился в бюджет времени — отказ."""
+    with deny_on_timeout(PATCH_REFUSAL.format(hook=hook_name, why=f'не уложился в {BUDGET_SECONDS:g} с')):
+        try:
+            calls = codex_patch_calls(patch, cwd)
+        except PatchError as error:
+            return deny_on_timeout.settle(('deny', PATCH_REFUSAL.format(hook=hook_name, why=error.args[0])))
+        except Exception as error:  # noqa: BLE001 — сбой разбора — тоже отказ: патч не разобран
+            what = f'упал: {type(error).__name__}'
+            return deny_on_timeout.settle(('deny', PATCH_REFUSAL.format(hook=hook_name, why=what),
+                                           failure_warning(hook_name, what, 'действие отклонено')))
+    return combined(deny_on_timeout.settle(phase(tool_name, call_input, cwd))
+                    for phase in phases for tool_name, call_input in calls)
+
+
+def decide_patch(hook_name, phases, tool_input, cwd):
+    """Решение по инструменту apply_patch Codex (см. patch_verdict)."""
+    return patch_verdict(hook_name, phases, text_of(tool_input.get('command')), cwd)
 
 
 # ---------- каркас хука ----------
@@ -643,12 +907,13 @@ class deny_on_timeout:
         return result
 
 
-def run_hook(hook_name, decide, switches):
+def run_hook(hook_name, decide, switches, phases=None):
     """Каркас PreToolUse: decide(tool_name, tool_input, cwd) -> (решение, причина) или None.
 
-    Битый вход, ошибка проверки или проверка дольше BUDGET_SECONDS — ask с причиной для агента и
-    systemMessage пользователю (окна нет, hook_output). Без SIGALRM то же в срок выводит запасной
-    сторож и завершает процесс. Таймаут внутри deny_on_timeout или после вычисленного отказа — отказ.
+    apply_patch Codex судят phases (по умолчанию — decide), см. patch_verdict. Битый вход, ошибка
+    проверки или проверка дольше BUDGET_SECONDS — ask с причиной для агента и systemMessage
+    пользователю (окна нет, hook_output). Без SIGALRM то же в срок выводит запасной сторож и
+    завершает процесс. Таймаут внутри deny_on_timeout или после вычисленного отказа — отказ.
     """
     global _reads
     if is_disabled(*switches):
@@ -668,7 +933,7 @@ def run_hook(hook_name, decide, switches):
 
     try:
         with time_budget(BUDGET_SECONDS, on_timeout=watchdog):
-            result = evaluate(hook_name, decide)
+            result = evaluate(hook_name, decide, phases or (decide,))
     except OverBudget as error:
         why = f' ({error.args[0]})' if error.args else ''
         result = deny_on_timeout.verdict or (
@@ -682,7 +947,7 @@ def run_hook(hook_name, decide, switches):
         output.send(*result)
 
 
-def evaluate(hook_name, decide):
+def evaluate(hook_name, decide, phases):
     """Решение по входу из stdin; ошибка входа или проверки — ask с предупреждением пользователю."""
     try:
         payload = read_payload()
@@ -697,7 +962,7 @@ def evaluate(hook_name, decide):
                 raise TypeError('tool_input не объект')
             tool_name, cwd = text_of(payload.get('tool_name')), text_of(payload.get('cwd')) or os.getcwd()
             if tool_name == 'apply_patch':
-                result = decide_patch(hook_name, decide, tool_input, cwd)
+                result = decide_patch(hook_name, phases, tool_input, cwd)
             else:
                 result = deny_on_timeout.settle(decide(tool_name, tool_input, cwd))
         except Exception as error:  # noqa: BLE001 — любая ошибка проверки — ask
@@ -1423,9 +1688,88 @@ class BashText:
         return heredoc_bodies(self.command)
 
     @functools.cached_property
+    def heredocs(self):
+        """(метка в кавычках ли, тело) по порядку: тело под меткой без кавычек оболочка раскрывает."""
+        return [(quoted, self.command[newline + 1:body_end])
+                for newline, body_end, _, quoted in heredoc_spans(self.command)]
+
+    @functools.cached_property
     def with_shell_bodies(self):
         """Команды и, если в команде есть оболочка (bash <<EOF), — команды из тел heredoc."""
         if not any(command_name(c.words)[0] in SHELLS for c in self.commands):
             return self.commands
         return self.commands + [c for body in self.bodies
                                 for c in with_nested(parse_commands(mark_known_expansions(body)))]
+
+
+# ---------- apply_patch из Bash ----------
+
+APPLY_PATCH_COMMANDS = ('apply_patch', 'applypatch')
+APPLY_PATCH_FLAG = '--codex-run-as-apply-patch'
+APPLY_PATCH_HINT = re.compile(r'apply[-_]?patch', re.I)
+UNSEEN_TEXT = re.compile('[$`' + MARK + ']')  # подстановка: текста не видно
+SHELL_PATCH_UNSEEN = (
+    'Команда запускает apply_patch Codex, а текст патча хук не видит (подстановка, переменная, конвейер, '
+    'файл, stdin) или не знает каталог, где он применится, поэтому отклоняет её: патч, который хук не '
+    'разобрал, не проходит. Передай патч инструментом apply_patch.'
+)
+
+
+def apply_patch_args(words):
+    """Аргументы apply_patch Codex в простой команде или None: apply_patch, applypatch, codex
+    --codex-run-as-apply-patch, exec -a apply_patch …, в том числе за обёртками (sudo, env, timeout…)."""
+    args = strip_wrappers(words)
+    if not args:
+        return None
+    name = os.path.basename(args[0])
+    if name in APPLY_PATCH_COMMANDS:
+        return args[1:]
+    if name in ('codex', 'codex.exe') and APPLY_PATCH_FLAG in args:
+        return args[args.index(APPLY_PATCH_FLAG) + 1:]
+    if any(os.path.basename(a) == 'exec' and b == '-a' and c in APPLY_PATCH_COMMANDS
+           for a, b, c in zip(words, words[1:], words[2:])):
+        return args[1:]
+    return None
+
+
+def shell_patches(bash, cwd):
+    """Патчи apply_patch, которые запускает Bash-команда: [(текст или None — не виден, каталог или None)].
+
+    Текст — единственный аргумент, строка <<< или тело heredoc с *** Begin Patch, все без подстановок
+    (тело под меткой в кавычках оболочка не раскрывает). stdin из конвейера, файла или терминала и
+    запуск из find -exec не видны. Больше одного аргумента apply_patch не принимает и ничего не меняет.
+    """
+    if not APPLY_PATCH_HINT.search(re.sub(r'''['"\\]''', '', bash.command)):
+        return []
+    found = []
+    for simple, directory in walk(bash.with_shell_bodies, cwd):
+        name, rest = command_name(simple.words)
+        if name == 'find' and any(apply_patch_args(words) is not None for words in find_exec(rest)):
+            found.append((None, directory))
+            continue
+        args = apply_patch_args(simple.words)
+        if args is None or len(args) > 1:
+            continue
+        if args:
+            texts = args
+        elif simple.herestrings:
+            texts = simple.herestrings[-1:]
+        elif simple.heredoc and not simple.inputs and not simple.piped:
+            texts = [body for quoted, body in bash.heredocs
+                     if PATCH_BEGIN in body and (quoted or not UNSEEN_TEXT.search(body))] or [None]
+        else:
+            texts = [None]
+        found += [(None if text is None or UNSEEN_TEXT.search(text) else text, directory) for text in texts]
+    return found
+
+
+def shell_patch_verdict(hook_name, phases, bash, cwd):
+    """Решение по вызовам apply_patch в Bash-команде: видимый патч — как инструмент apply_patch
+    (patch_verdict), невидимый или в неизвестном каталоге — отказ; None — вызовов нет или все проходят."""
+    def verdicts():
+        for text, directory in shell_patches(bash, cwd):
+            if text is None or directory is None:
+                yield 'deny', SHELL_PATCH_UNSEEN
+                return
+            yield patch_verdict(hook_name, phases, text, directory)
+    return combined(verdicts())

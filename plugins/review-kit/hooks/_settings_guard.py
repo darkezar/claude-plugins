@@ -89,8 +89,9 @@ HOME_GUARDED = GUARDED_NAMES + ('plugins', CODEX_CONFIG)
 PLUGINS_GUARDED = ('cache', 'marketplaces', 'installed_plugins.json', 'known_marketplaces.json')
 MAX_EXPAND = 256  # файлов маски или каталога, которые хук перебирает; больше — как неизвестное имя
 MAX_GUARDED = 4096  # путей установленного review-kit, с которыми сверяется фильтр find; больше — «совпал»
-# Слова, без которых команда не трогает ни .claude, ни настройки, ни плагины.
-KEYWORDS = ('claude', 'codex', 'settings', 'plugin', 'review-kit', CONFIG_NAME)
+# Слова, без которых команда не трогает ни .claude, ни настройки, ни плагины (и путь $CODEX_HOME, см.
+# codex_home_spellings: его имя может не содержать ни одного из них).
+KEYWORDS = ('claude', 'codex', 'settings', 'plugin', 'review-kit', CONFIG_NAME, CODEX_CONFIG)
 # Без этих слов неразобранный config.toml Codex не задевает ни хуки, ни плагины.
 CODEX_WORDS = re.compile(r'review-kit|\b(?:hooks|plugins|features)\b', re.I)
 TOUCHING = REMOVERS | COPIERS | TAR_NAMES | INTERPRETERS | SHELLS | {
@@ -146,6 +147,11 @@ PLUGIN_REGISTRY = ('installed_plugins.json', 'known_marketplaces.json')
 SETTINGS_IN_CODE = re.compile(r'''\.claude/settings[^'"\s/]{0,40}\.json''', re.I)
 PLUGINS_IN_CODE = re.compile(r'''\.claude/plugins((?:/[^'"`\s)]{0,1000})?)(?=/?(?:['"`\s)]|$))''', re.I)
 CLAUDE_DIR_IN_CODE = re.compile(r'''(?:^|['"`/~\s])\.claude/?(?=['"`\s)]|$)''', re.I)  # путь к .claude
+# То же для Codex: каталог плагинов, сам ~/.codex (.codex проекта), упоминание Codex и config.toml в коде.
+CODEX_PLUGINS_IN_CODE = re.compile(r'''\.codex/plugins((?:/[^'"`\s)]{0,1000})?)(?=/?(?:['"`\s)]|$))''', re.I)
+CODEX_DIR_IN_CODE = re.compile(r'''(?:^|['"`/~\s])\.codex/?(?=['"`\s)]|$)''', re.I)
+CODEX_WORD = re.compile(r'\.codex\b|CODEX_HOME', re.I)
+CODEX_CONFIG_WORD = re.compile(r'config\.toml', re.I)
 # Путь к настройкам, собранный в коде из частей: os.path.join(home, '.claude', 'settings.json'),
 # Path.home() / '.claude' / …, path.join(os.homedir(), '.claude', …), CLAUDE_CONFIG_DIR.
 SETTINGS_WORD = re.compile(r'settings', re.I)
@@ -395,30 +401,44 @@ def disables_plugin(words):
     return None
 
 
-# Выключенная функция Codex — хуки плагинов не запускаются.
-CODEX_FEATURES = ('hooks', 'plugins')
+# Функция Codex, имя которой содержит hook или plugin (hooks, plugins, псевдоним codex_hooks…): выключенная
+# — хуки плагинов могут не запускаться.
+CODEX_FEATURE = re.compile(r'hook|plugin', re.I)
 CODEX_VALUE_OPTIONS = {'-c', '--config', '--enable', '--disable', '-m', '--model', '-p', '--profile', '-C', '--cd',
                        '-s', '--sandbox', '-a', '--ask-for-approval', '--remote', '--remote-auth-token-env',
                        '-i', '--image', '--add-dir', '--local-provider'}
 
 
+def codex_positional(args):
+    """Слова команды codex без опций: опции и их значения (CODEX_VALUE_OPTIONS) пропускаются после
+    каждого слова подкоманды (codex plugin -c a=b remove …)."""
+    words, index = [], 0
+    while index < len(args):
+        arg = args[index]
+        if arg == '--':
+            return words + args[index + 1:]
+        if arg.startswith('-') and len(arg) > 1:
+            index += 2 if arg in CODEX_VALUE_OPTIONS else 1
+            continue
+        words.append(arg)
+        index += 1
+    return words
+
+
 def codex_disables(words):
     """'codex-plugin', если команда выключает или удаляет review-kit в Codex: codex plugin remove
     review-kit[@каталог] (без имени или с именем, которого не видно, — тоже), codex plugin marketplace
-    remove|rm <каталог>, codex features disable hooks|plugins; иначе None."""
+    remove|rm <каталог>, codex features disable <функция с hook или plugin в имени>; иначе None."""
     _, real = unwrap(words)
     if not real or os.path.basename(real[0]).lower() not in ('codex', 'codex.exe'):
         return None
-    args, index = real[1:], 0
-    while index < len(args) and args[index].startswith('-'):
-        index += 2 if args[index] in CODEX_VALUE_OPTIONS else 1
-    rest = [a.lower() for a in args[index:]]
-    names = [a for a in rest[2:] if not a.startswith('-')]
+    rest = [a.lower() for a in codex_positional(real[1:])]
+    names = rest[2:]
     if rest[:2] == ['plugin', 'remove']:
         return 'codex-plugin' if not names or any(maybe_review_kit(n) for n in names) else None
     if rest[:2] == ['plugin', 'marketplace'] and rest[2:3] in (['remove'], ['rm']):
         return 'codex-plugin'
-    if rest[:2] == ['features', 'disable'] and any(n in CODEX_FEATURES or UNKNOWN_PART.search(n) for n in names):
+    if rest[:2] == ['features', 'disable'] and any(CODEX_FEATURE.search(n) or UNKNOWN_PART.search(n) for n in names):
         return 'codex-plugin'
     return None
 
@@ -685,6 +705,15 @@ def codex_home():
     return os.path.realpath(os.path.expanduser(os.environ.get('CODEX_HOME') or '~/.codex'))
 
 
+def codex_home_spellings():
+    """Как путь $CODEX_HOME может стоять в команде (в нижнем регистре): как задан, настоящий путь и
+    с ~ вместо домашнего каталога."""
+    home, user = codex_home(), os.path.expanduser('~')
+    spellings = {home, os.path.expanduser(os.environ.get('CODEX_HOME') or '~/.codex')}
+    spellings |= {'~' + path[len(user):] for path in spellings if user != '/' and within(path, user)}
+    return tuple(path.rstrip('/').lower() for path in spellings if path.strip('/'))
+
+
 def plugin_dirs():
     """Каталоги плагинов Claude Code и Codex: у обоих установленный review-kit — cache/<каталог>/review-kit."""
     dirs = {os.path.realpath(expand_home('~/.claude/plugins')), os.path.join(codex_home(), 'plugins')}
@@ -789,14 +818,17 @@ def is_codex_config(path):
     return os.path.basename(parent).lower() == '.codex' or os.path.realpath(parent) == codex_home()
 
 
-def is_settings_file(path):
-    """settings*.json в каталоге .claude или в $CLAUDE_CONFIG_DIR (без учёта регистра), config.toml Codex."""
-    if is_codex_config(path):
-        return True
+def is_claude_settings(path):
+    """settings*.json в каталоге .claude или в $CLAUDE_CONFIG_DIR (без учёта регистра)."""
     if not fnmatch.fnmatch(os.path.basename(path).lower(), SETTINGS_NAME):
         return False
     parent = os.path.dirname(path)
     return is_claude_dir(parent) or (config_dir() is not None and os.path.realpath(parent) == config_dir())
+
+
+def is_settings_file(path):
+    """Настройки Claude Code (is_claude_settings) или config.toml Codex."""
+    return is_codex_config(path) or is_claude_settings(path)
 
 
 def is_config_name(path):
@@ -944,20 +976,20 @@ def parse_toml(text):
 
 def codex_state(text):
     """Что в config.toml Codex держит хуки review-kit: (метки выключения, ключи plugins с включённым
-    review-kit, доверие хукам review-kit: ключ hooks.state -> trusted_hash, понят ли текст).
+    review-kit, записи hooks.state хуков review-kit: ключ -> запись целиком, понят ли текст).
 
-    Метки: ('feature', имя) — features.hooks или features.plugins не true; ('plugin', ключ) — у
-    plugins."review-kit@…" или plugins._default enabled не true; ('hook', ключ) — у хука review-kit
-    в hooks.state enabled не true. TOML не разобрался — текст понят, только если в нём нет ни
-    review-kit, ни hooks, ни plugins, ни features.
+    Метки: ('feature', имя) — функция features, в имени которой hook или plugin (hooks, plugins,
+    codex_hooks…), не true; ('plugin', ключ) — у plugins."review-kit@…" или plugins._default enabled не
+    true. TOML не разобрался — текст понят, только если в нём нет ни review-kit, ни hooks, ни plugins, ни
+    features.
     """
-    marks, enabled, trust = set(), set(), {}
+    marks, enabled, hooks_state = set(), set(), {}
     data = parse_toml(text)
     if data is None:
-        return marks, enabled, trust, not CODEX_WORDS.search(text)
+        return marks, enabled, hooks_state, not CODEX_WORDS.search(text)
     features = data.get('features')
-    for name in CODEX_FEATURES if isinstance(features, dict) else ():
-        if name in features and features[name] is not True:
+    for name, value in features.items() if isinstance(features, dict) else ():
+        if CODEX_FEATURE.search(name) and value is not True:
             marks.add(('feature', name))
     plugins = data.get('plugins')
     for key, value in plugins.items() if isinstance(plugins, dict) else ():
@@ -969,33 +1001,31 @@ def codex_state(text):
     hooks = data.get('hooks')
     state = hooks.get('state') if isinstance(hooks, dict) else None
     for key, value in state.items() if isinstance(state, dict) else ():
-        if PLUGIN_NAME in key.lower() and isinstance(value, dict):
-            if value.get('enabled', True) is not True:
-                marks.add(('hook', key))
-            if 'trusted_hash' in value:
-                trust[key] = value['trusted_hash']
-    return marks, enabled, trust, True
+        if PLUGIN_NAME in key.lower():
+            hooks_state[key] = value
+    return marks, enabled, hooks_state, True
 
 
 def codex_settings_change(before, after):
     """(решение, вид) записи config.toml Codex или None — проходит: ('deny', 'codex-switch') — запись
-    выключает хуки или review-kit, убирает его включённую запись или снимает либо меняет доверие к его
-    хукам (Codex не запускает хук, которому не доверяют); ('ask', 'codex-unclear') — результат не
-    разобрать, а в нём есть хуки, плагины или review-kit."""
-    old_marks, old_enabled, old_trust, _ = codex_state(before)
-    new_marks, new_enabled, new_trust, understood = codex_state(after)
-    if not understood:
+    выключает хуки или review-kit, убирает его включённую запись или меняет, добавляет либо убирает
+    запись hooks.state его хуков (enabled, trusted_hash, trusted_content_hash: Codex не запускает хук,
+    которому не доверяют, а запись проекта перекрывает доверие пользователя); ('ask', 'codex-unclear') —
+    результат не разобрать, а в нём есть хуки, плагины или review-kit, или меняется файл, который не
+    разобрать (без tomllib не видно, что из него пропало)."""
+    old_marks, old_enabled, old_hooks, old_understood = codex_state(before)
+    new_marks, new_enabled, new_hooks, understood = codex_state(after)
+    if not understood or (not old_understood and after != before):
         return 'ask', 'codex-unclear'
-    if new_marks - old_marks or old_enabled - new_enabled \
-            or any(new_trust.get(key) != value for key, value in old_trust.items()):
+    if new_marks - old_marks or old_enabled - new_enabled or new_hooks != old_hooks:
         return 'deny', 'codex-switch'
     return None
 
 
 def codex_guarded(text):
-    """В config.toml есть включённый review-kit или доверие к его хукам: удалять файл — выключать их."""
-    _, enabled, trust, understood = codex_state(text)
-    return bool(enabled or trust) or not understood
+    """В config.toml есть включённый review-kit или записи hooks.state его хуков: удалять файл — выключать их."""
+    _, enabled, hooks_state, understood = codex_state(text)
+    return bool(enabled or hooks_state) or not understood
 
 
 def producer_verdict(text):
@@ -1020,9 +1050,10 @@ def perl_doubtful(call, commands, before, after):
         and any(c[0] == 's' and DISABLING_REPLACEMENT.search(c[2]) for c in commands)
 
 
-# Код Python, который только читает настройки: строки с .claude, settings или CLAUDE_CONFIG_DIR
+# Код Python, который только читает настройки: строки с .claude, settings, CLAUDE_CONFIG_DIR, .codex,
+# CODEX_HOME или config.toml
 # встречаются только в пути open(…) на чтение или Path(…).read_text()/read_bytes()/open() на чтение.
-SETTINGS_MENTION = re.compile(r'\.claude|settings|claude_config_dir', re.I)
+SETTINGS_MENTION = re.compile(r'\.claude|settings|claude_config_dir|\.codex|codex_home|config\.toml', re.I)
 CODE_RUNNERS = {'exec', 'eval', 'compile', 'system', 'popen', 'subprocess', '__import__'}
 
 
@@ -1116,7 +1147,7 @@ class ClaudeGuard:
         commands = self.bash.with_shell_bodies
         lowered = self.bash.command.lower()
         vocabulary = ' '.join(w for c in commands for w in c.words + c.outputs + c.inputs + c.herestrings).lower()
-        if not any(word in lowered or word in vocabulary for word in KEYWORDS) \
+        if not any(word in lowered or word in vocabulary for word in KEYWORDS + codex_home_spellings()) \
                 and not any(command_name(c.words)[0] in TOUCHING for c in commands) \
                 and not inside_claude_dir(self.cwd) and not any(within(self.cwd, home) for home in self.homes):
             return None  # ни .claude, ни настроек, ни плагинов, ни удаления, ни файла исключений
@@ -1358,9 +1389,10 @@ class ClaudeGuard:
         return self.disk(path)
 
     def settings(self, path, content, append):
-        """(решение, вид) для записи content в настройки path; у config.toml Codex — виды codex-*."""
+        """(решение, вид) для записи content в настройки path; только у config.toml Codex — виды codex-*."""
         decision, kind = self.settings_write(path, content, append)
-        if kind in ('switch', 'unclear', 'unseen') and either(is_codex_config, path):
+        if kind in ('switch', 'unclear', 'unseen') and either(is_codex_config, path) \
+                and not either(is_claude_settings, path):
             kind = 'codex-switch' if kind == 'switch' else 'codex-unclear'
         return decision, kind
 
@@ -1389,9 +1421,10 @@ class ClaudeGuard:
             return ('deny', 'switch') if producer_verdict(unseen) == 'deny' else ('ask', 'unseen')
         self.written[path] = Content('text', after)
         before = current if current is not None else ''
-        if either(is_codex_config, path):
-            return codex_settings_change(before, after) or (None, None)
-        return settings_change(before, after, protected) or (None, None)
+        # Путь может быть и настройками Claude Code, и config.toml Codex (ссылка): строжайшее из обоих.
+        changes = [codex_settings_change(before, after) if either(is_codex_config, path) else None,
+                   settings_change(before, after, protected) if either(is_claude_settings, path) else None]
+        return strongest([change for change in changes if change]) or (None, None)
 
     def text(self, content, seen):
         """Текст содержимого или None, если его не видно."""
@@ -1860,14 +1893,22 @@ class ClaudeGuard:
         if not WRITE_HINT.search(code):
             return
         for match in PLUGINS_IN_CODE.finditer(code):
-            directory = sorted(self.plugin_dirs)[0]
+            directory = os.path.realpath(expand_home('~/.claude/plugins'))
             path = os.path.normpath(directory + (match.group(1) or '').rstrip('/'))
             area = removes_plugins(path, self.plugin_dirs) or 'plugin'
             self.verdicts.append(('deny' if area == 'plugin' else 'ask', area))
         if CLAUDE_DIR_IN_CODE.search(code) and REMOVE_HINT.search(code):
             self.verdicts.append(('deny', 'remove'))
+        self.codex_code(code)
         if name in ('python', 'python3') and settings_read_only(python_source(args, visible)):
             return
+        # config.toml Codex: путь в коде (~/.codex/config.toml, $CODEX_HOME, Path.home() / '.codex' / …) или
+        # команда внутри .codex: что окажется в настройках, не видно.
+        lowered = code.lower()
+        in_codex = bool(cwd and ('.codex' in cwd.lower().split('/') or within(cwd, codex_home())))
+        if CODEX_CONFIG_WORD.search(code) and (CODEX_WORD.search(code) or in_codex
+                                               or any(home in lowered for home in codex_home_spellings())):
+            self.verdicts.append(('ask', 'codex-unclear'))
         paths = SETTINGS_IN_CODE.findall(code)
         for path in paths:
             self.write(path, cwd, in_claude, Content('producer', code))
@@ -1876,6 +1917,25 @@ class ClaudeGuard:
         in_home = in_claude or bool(cwd and (inside_claude_dir(cwd) or any(within(cwd, h) for h in self.homes)))
         if not paths and SETTINGS_WORD.search(code) and (CLAUDE_WORD.search(code) or in_home):
             self.verdicts.append(('deny', 'switch') if producer_verdict(code) == 'deny' else ('ask', 'code'))
+
+    def codex_code(self, code):
+        """Код, который пишет или удаляет файлы, задевает каталог плагинов Codex (.codex/plugins…,
+        $CODEX_HOME/plugins…) или удаляет сам ~/.codex ($CODEX_HOME)."""
+        home = codex_home()
+        lowered = code.lower()
+        spelled = [spelling for spelling in codex_home_spellings() if spelling in lowered]
+        for match in CODEX_PLUGINS_IN_CODE.finditer(code):
+            path = os.path.normpath(os.path.join(home, 'plugins') + (match.group(1) or '').rstrip('/'))
+            area = removes_plugins(path, self.plugin_dirs) or 'plugin'
+            self.verdicts.append(('deny' if area == 'plugin' else 'ask', area))
+        for spelling in spelled:
+            for match in re.finditer(re.escape(spelling) + r'''/plugins((?:/[^'"`\s)]{0,1000})?)''', lowered):
+                path = os.path.normpath(os.path.join(home, 'plugins') + (match.group(1) or '').rstrip('/'))
+                area = removes_plugins(path, self.plugin_dirs) or 'plugin'
+                self.verdicts.append(('deny' if area == 'plugin' else 'ask', area))
+        named = any(re.search(re.escape(spelling) + r'''/?(?=['"`\s)]|$)''', lowered) for spelling in spelled)
+        if (CODEX_DIR_IN_CODE.search(code) or named) and REMOVE_HINT.search(code):
+            self.verdicts.append(('deny', 'remove'))
 
     def inplace(self, name, args, cwd, in_claude):
         files = [a for a in args if not a.startswith('-')]
@@ -2267,15 +2327,24 @@ def file_verdict(tool_name, tool_input, cwd):
     area = plugin_area(literal_path(path), plugin_dirs())
     if area:
         return ('deny' if area == 'plugin' else 'ask'), area
-    if not either(is_settings_file, path):
+    codex, claude = either(is_codex_config, path), either(is_claude_settings, path)
+    if not codex and not claude:
         return None
     disk = read_budgeted(path, 'guard')
-    protected = plugin_keys(disk)
     whole = (disk, text_of(tool_input.get('content'))) if tool_name == 'Write' \
         else applied_edit(tool_name, tool_input, path)
-    if either(is_codex_config, path):
+    verdicts = []
+    if codex:
         # Кусок TOML без своей таблицы читается иначе, чем в файле: судим только весь файл.
-        return codex_settings_change(*whole) if whole else ('ask', 'codex-unclear')
+        verdicts.append(codex_settings_change(*whole) if whole else ('ask', 'codex-unclear'))
+    if claude:  # и то и другое — ссылка: строжайшее из обоих
+        verdicts.append(claude_file_change(tool_name, tool_input, path, disk, whole))
+    return strongest([verdict for verdict in verdicts if verdict])
+
+
+def claude_file_change(tool_name, tool_input, path, disk, whole):
+    """Решение по Write, Edit или MultiEdit настроек Claude Code: весь файл, если правка наложилась."""
+    protected = plugin_keys(disk)
     pairs = [whole] if whole else list(edit_pairs(tool_name, tool_input, path))
     result = None
     for old, new in pairs:
@@ -2287,6 +2356,20 @@ def file_verdict(tool_name, tool_input, cwd):
             return change
         result = result or change
     return result
+
+
+def delete_verdict(tool_input, cwd):
+    """Удаление файла патчем apply_patch (Delete File, старый путь Move to): файл исключений, настройки
+    с включённым review-kit, установленный review-kit — как удаление командой; содержимое не судится."""
+    path = file_path_of(tool_input, cwd)
+    if not path:
+        return None
+    if either(is_config_name, path):
+        return 'deny', 'config'
+    guard = ClaudeGuard(BashText(''), cwd)
+    for candidate in dict.fromkeys((literal_path(path), os.path.realpath(path))):
+        guard.removal(candidate)
+    return strongest(guard.verdicts)
 
 
 # ---------- причины ----------
@@ -2434,22 +2517,24 @@ CODE_REASON = (
 )
 CODEX_SWITCH_REASON = (
     'Действие выключает хуки review-kit в настройках Codex (config.toml в ~/.codex, $CODEX_HOME или .codex '
-    'проекта): features.hooks или features.plugins не true, у plugins."review-kit@…" (или plugins._default) '
-    'enabled не true, его включённая запись пропала, у хуков review-kit в hooks.state enabled не true или '
-    'снято либо изменено доверие (trusted_hash — Codex не запускает хук, которому не доверяют). Выключать '
-    'хуки и снимать доверие решает человек, а не агент: если проверка мешает, скажи пользователю, что '
-    'изменить.'
+    'проекта): функция в features с hook или plugin в имени (hooks, plugins, codex_hooks) не true, у '
+    'plugins."review-kit@…" (или plugins._default) enabled не true, его включённая запись пропала, или '
+    'добавлена, изменена либо убрана запись hooks.state хуков review-kit (enabled, trusted_hash, '
+    'trusted_content_hash: Codex не запускает хук, которому не доверяют, а запись в .codex проекта '
+    'перекрывает доверие пользователя). Выключать хуки и менять доверие к ним решает человек, а не агент: '
+    'если проверка мешает, скажи пользователю, что изменить.'
 )
 CODEX_UNCLEAR_REASON = (
     'Действие меняет настройки Codex (config.toml), а хук не смог разобрать, что в них окажется: содержимое '
     'не видно (результат другой команды, подстановка), TOML не читается или правку не удалось наложить на '
     'файл. В них хуки, плагины или review-kit, поэтому действие отклонено. Правь config.toml через Write или '
-    'Edit с явными значениями, не трогая features.hooks, features.plugins, review-kit в plugins и его хуки '
-    'в hooks.state; выключать хуки решает человек.'
+    'Edit с явными значениями, не трогая функции hooks и plugins в features, review-kit в plugins и его '
+    'хуки в hooks.state; выключать хуки решает человек.'
 )
 CODEX_PLUGIN_REASON = (
     'Команда выключает или удаляет review-kit в Codex (codex plugin remove review-kit, codex plugin '
-    'marketplace remove, codex features disable hooks или plugins): так выключаются хуки third_party_guard и '
+    'marketplace remove, codex features disable hooks, plugins, codex_hooks и другие функции с hook или '
+    'plugin в имени): так выключаются хуки third_party_guard и '
     'package_manager_guard. Это решает человек, а не агент: если проверка мешает, объясни пользователю '
     'почему — он решит сам.'
 )
@@ -2472,6 +2557,8 @@ def guard_claude(tool_name, tool_input, cwd, bash=None):
     if tool_name == 'Bash':
         bash = bash or BashText(text_of(tool_input.get('command')))
         verdict = ClaudeGuard(bash, cwd).verdict()
+    elif tool_name == 'Delete':
+        verdict = delete_verdict(tool_input, cwd)
     else:
         verdict = file_verdict(tool_name, tool_input, cwd)
     if not verdict:

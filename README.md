@@ -391,18 +391,31 @@ push и без коммита в базовую или защищённую ве
 программа или скрипт, и правки вне Claude Code и Codex. Основной контроль — ревью и CI проекта.
 
 В Codex те же хуки подключает `hooks/codex-hooks.json` (на него указывает `.codex-plugin/plugin.json`):
-перед shell (`Bash`) и `apply_patch`, с флагом `--client codex`. Патч `apply_patch` хук раскладывает
-на файлы и судит каждый как Write или MultiEdit Claude: `Add File` — запись файла, `Update File` —
-замены кусков (контекст и удалённые строки → контекст и добавленные), `Delete File` — запись пустого
-файла, `Move to` — запись нового пути и удаление старого. Отказ в одном файле — отказ всему патчу.
-С флагом советы агенту называют инструменты Codex (`apply_patch`, shell). Защита настроек
-охраняет и Codex: `config.toml` в `~/.codex` (`$CODEX_HOME`) и в `.codex` проекта — нельзя выключить
-`features.hooks` и `features.plugins`, снять `enabled` у `plugins."review-kit@…"` или убрать эту
-запись, выключить хуки review-kit в `hooks.state` или снять и подменить доверие к ним
-(`trusted_hash`). Охраняются также установленный review-kit в `~/.codex/plugins/cache` и сам
-`~/.codex`; отклоняются команды `codex plugin remove review-kit`, `codex plugin marketplace remove`
-и `codex features disable hooks|plugins`. Без `tomllib` (Python до 3.11) хук не разбирает TOML
-и отклоняет правку `config.toml`, если в ней есть хуки, плагины или review-kit.
+перед shell (`Bash`) и `apply_patch`, с флагом `--client codex`. Патч `apply_patch` хук разбирает и
+накладывает так же, как Codex 0.180 (пробелы вокруг маркеров, обёртка `<<'EOF' … EOF`, якорь после
+`@@`, строки «было» целиком от курсора с теми же запасными сравнениями, `*** End of File`, `~` в пути
+не раскрывается), и судит каждое состояние каждого файла: `Add File` и `Move to` — запись нового
+текста, `Update File` — правка всего файла (было → как его наложит Codex), `Delete File` и старый
+путь `Move to` — удаление, которое судит только защита настроек, а не проверки содержимого. Патч,
+который хук не разобрал или не смог наложить на файл (нет файла, кусок не нашёлся), отклоняется, как
+и патч больше 1 МБ или больше чем на 256 файлов (совет — разбить). Сначала защита настроек проверяет
+все файлы патча, потом проверки содержимого; отказ в одном файле — отказ всему патчу. Так же
+судится `apply_patch` из shell (`apply_patch '…'`, `apply_patch <<'EOF'`, `applypatch`,
+`codex --codex-run-as-apply-patch`, в том числе за обёртками); патч, текста которого хук не видит
+(подстановка, переменная, конвейер, файл), отклоняется. С флагом советы агенту называют инструменты
+Codex (`apply_patch`, shell). Защита настроек охраняет и Codex: `config.toml` в `~/.codex`
+(`$CODEX_HOME`, с любым именем каталога) и в `.codex` проекта — нельзя выключить функцию `features`
+с hook или plugin в имени (`hooks`, `plugins`, псевдоним `codex_hooks`), снять `enabled` у
+`plugins."review-kit@…"` или убрать эту запись, добавить, изменить или убрать запись `hooks.state`
+хуков review-kit (`enabled`, `trusted_hash`, `trusted_content_hash`: запись в `.codex` проекта
+перекрывает доверие пользователя). Запись в `config.toml` из кода интерпретатора (`python3 -c`,
+`node -e`, `python3 - <<EOF`) отклоняется так же, как для настроек Claude Code. Путь, который и
+настройки Claude Code, и `config.toml` (ссылка), проверяется обеими защитами. Охраняются также
+установленный review-kit в `~/.codex/plugins/cache` и сам `~/.codex`; отклоняются команды
+`codex plugin remove review-kit`, `codex plugin marketplace remove` и `codex features disable` с
+такой функцией, в том числе с опциями между словами подкоманды. Без `tomllib` (Python до 3.11) хук
+не разбирает TOML и отклоняет правку `config.toml`, если в ней есть хуки, плагины или review-kit или
+если меняется файл, в котором они есть.
 
 Codex запускает хуки плагина только после того, как пользователь им доверился: после установки
 или обновления review-kit Codex при старте покажет «Hooks need review» — выбери «Trust all and
@@ -1042,6 +1055,12 @@ Claude, поэтому у review-kit манифест Codex явно указы�
 хука со статусом доверия. Формат ответа хука у Codex и Claude общий: отказ —
 `permissionDecision: deny`, пометка «не уверен» — `additionalContext`; `permissionDecision: ask`
 Codex не принимает.
+
+Разбор и наложение `apply_patch` в `hooks/_common.py` повторяют crate `apply-patch` Codex 0.180
+(`parser.rs`, `streaming_parser.rs`, `file_update.rs`, `seek_sequence.rs`). При обновлении Codex
+сверяй их с исходниками новой версии и с настоящим бинарником: он лежит в
+`~/.codex/tmp/arg0-linux/codex-arg0*/apply_patch` (тот же код, что применяет патчи агента) и
+принимает патч аргументом. Запускай его только во временном каталоге.
 
 ### Claude Code
 

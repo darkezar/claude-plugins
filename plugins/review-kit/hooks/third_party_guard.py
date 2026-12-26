@@ -97,10 +97,11 @@ try:
     from _common import (  # noqa: E402
         BUDGET_SECONDS, COPIERS, FILE_TOOLS, INTERPRETERS, MARK, MAX_READ, MAX_SCAN, REMOTE_TARGET, SCRIPT_EXTENSIONS,
         STYLE_EXTENSIONS, TAR_NAMES, WRITE_HINT, BashText, OverBudget, SlowRegex, TooLarge, applied_edit,
-        changed_texts, command_options, config_list, copy_parts, curl_outputs, deny_on_timeout, edit_pairs,
+        changed_texts, combined, command_options, config_list, copy_parts, curl_outputs, deny_on_timeout, edit_pairs,
         expand_known, failure_warning, file_path_of, find_exec,
         git_subcommand, in_vendor_dir, option_values, project_root, read_budgeted, read_config, read_text, readable,
-        run_hook, tar_extract, text_of, unwrap, unzip_extract, url_host, walk, wget_outputs, within,
+        run_hook, shell_patch_verdict, tar_extract, text_of, unwrap, unzip_extract, url_host, walk, wget_outputs,
+        within,
     )
     from _sed import apply_sed, only_selects, perl_inplace, sed_commands, sed_script_and_files  # noqa: E402
     from _settings_guard import guard_claude  # noqa: E402
@@ -1044,26 +1045,25 @@ def ask_reason(found):
     return 'third_party_guard не смог уверенно проверить правку:\n' + listed(found) + '\n\n' + ADVICE
 
 
-def decide(tool_name, tool_input, cwd):
-    """Сначала защита файла исключений, настроек и плагина (свой бюджет чтения): любой её вердикт —
-    отказ, в том числе когда она не уложилась в пределы, упала и когда команда больше MAX_COMMAND
-    (такую не разобрать в бюджет). Вычисленный отказ закрепляется (deny_on_timeout.settle): поздний
-    таймаут его не заменит. Затем подключения: найденное — отказ, неуверенность — ask."""
-    bash = BashText(text_of(tool_input.get('command'))) if tool_name == 'Bash' else None
-    if bash and len(bash.stripped) > MAX_COMMAND:
-        return 'deny', COMMAND_TOO_LARGE_REASON.format(len(bash.stripped), MAX_COMMAND // 1024)
+def guard(tool_name, tool_input, cwd, bash=None):
+    """Защита файла исключений, настроек и плагина (свой бюджет чтения): любой её вердикт — отказ, в том
+    числе когда она не уложилась в пределы и упала. Вычисленный отказ закрепляется
+    (deny_on_timeout.settle): поздний таймаут его не заменит."""
     verdict = None
     try:
         with deny_on_timeout(GUARD_UNCHECKED_REASON.format(f'не уложился в {BUDGET_SECONDS:g} с')):
             verdict = deny_on_timeout.settle(guard_claude(tool_name, tool_input, cwd, bash))
-        if verdict:
-            return verdict
     except (TooLarge, OverBudget) as error:
         return verdict or deny_on_timeout.settle(('deny', GUARD_UNCHECKED_REASON.format(guard_limit(error))))
     except Exception as error:  # noqa: BLE001 — сбой защиты настроек — отказ с предупреждением, не пропуск
         what = f'упал: {type(error).__name__}'
         return verdict or deny_on_timeout.settle(('deny', GUARD_UNCHECKED_REASON.format(what),
                                                   failure_warning(HOOK_NAME, what, 'действие отклонено')))
+    return verdict
+
+
+def content(tool_name, tool_input, cwd, bash=None):
+    """Подключения со сторонних серверов: найденное — отказ, неуверенность — ask."""
     try:
         found = check(tool_name, tool_input, cwd, bash)
     except TooLarge as error:
@@ -1074,6 +1074,23 @@ def decide(tool_name, tool_input, cwd):
     if found:
         return 'ask', ask_reason(found)
     return None
+
+
+# apply_patch Codex: сначала защита по всем файлам патча, потом подключения — большой патч не прячет
+# правку настроек в конце от защиты, которая не успела до него дойти.
+PHASES = (guard, content)
+
+
+def decide(tool_name, tool_input, cwd):
+    """Защита настроек (guard), затем вызовы apply_patch в Bash (как инструмент apply_patch), затем
+    подключения (content). Команда больше MAX_COMMAND — отказ: такую не разобрать в бюджет."""
+    bash = BashText(text_of(tool_input.get('command'))) if tool_name == 'Bash' else None
+    if bash and len(bash.stripped) > MAX_COMMAND:
+        return 'deny', COMMAND_TOO_LARGE_REASON.format(len(bash.stripped), MAX_COMMAND // 1024)
+
+    def patches(*_):
+        return shell_patch_verdict(HOOK_NAME, PHASES, bash, cwd) if bash else None
+    return combined(step(tool_name, tool_input, cwd, bash) for step in (guard, patches, content))
 
 
 def guard_limit(error):
@@ -1092,7 +1109,7 @@ def too_large_reason(error):
 
 
 def main():
-    run_hook(HOOK_NAME, decide, SWITCHES)
+    run_hook(HOOK_NAME, decide, SWITCHES, PHASES)
 
 
 if __name__ == '__main__':

@@ -108,16 +108,26 @@ Codex она также указана в `.codex-plugin/plugin.json`, и эти
   `hooks/codex-hooks.json` (поле `hooks` в `.codex-plugin/plugin.json`): перед shell и
   `apply_patch`, с флагом `--client codex`. Без поля Codex подхватывал `hooks/hooks.json` Claude, и
   патчи `apply_patch` проходили непроверенными: хук знал только Write, Edit, MultiEdit и Bash.
-- Патч `apply_patch` раскладывается на файлы и судится как Write и MultiEdit Claude: Add File —
-  запись, Update File — замены кусков, Delete File — запись пустого файла, Move to — запись нового
-  пути и удаление старого. Отказ в одном файле — отказ всему патчу; неразобранный патч — пометка
-  «не проверено» для агента.
-- Защита настроек охраняет и Codex: `config.toml` в `~/.codex` (`$CODEX_HOME`) и в `.codex` проекта
-  (выключение `features.hooks` и `features.plugins`, `enabled` у review-kit, пропажа его записи,
-  выключение его хуков в `hooks.state`, снятие или подмена `trusted_hash`), установленный review-kit
-  в `~/.codex/plugins/cache`, удаление `~/.codex`, команды `codex plugin remove review-kit`,
-  `codex plugin marketplace remove`, `codex features disable hooks|plugins`. Правка `config.toml`
-  судится только по всему файлу: кусок TOML без своей таблицы читается иначе.
+- Патч `apply_patch` хук разбирает и накладывает так же, как Codex 0.180 (снисходительность к
+  пробелам у маркеров и обёртке heredoc, якорь `@@`, построчное совпадение с запасными вариантами,
+  `*** End of File`, `~` в пути не раскрывается), и судит каждое состояние каждого файла: Add File и
+  Move to — запись нового текста, Update File — правка всего файла так, как его наложит Codex,
+  Delete File и старый путь Move to — удаление, которое судит только защита настроек. Отказ в одном
+  файле — отказ всему патчу. Неразобранный или не накладывающийся патч, патч больше 1 МБ или
+  больше чем на 256 файлов и таймаут разбора — отказ. Защита настроек проверяет все файлы патча
+  раньше проверок содержимого.
+- `apply_patch` из shell (`apply_patch '…'`, heredoc, `applypatch`, `codex --codex-run-as-apply-patch`,
+  за обёртками) судится как инструмент `apply_patch`; невидимый текст патча (подстановка, переменная,
+  конвейер, файл) — отказ.
+- Защита настроек охраняет и Codex: `config.toml` в `~/.codex` (`$CODEX_HOME` с любым именем
+  каталога) и в `.codex` проекта (выключение функции `features` с hook или plugin в имени, в том
+  числе `codex_hooks`, `enabled` у review-kit, пропажа его записи, любое изменение записей
+  `hooks.state` его хуков — `enabled`, `trusted_hash`, `trusted_content_hash`), запись в `config.toml`
+  и каталог плагинов Codex из кода интерпретатора, установленный review-kit в `~/.codex/plugins/cache`,
+  удаление `~/.codex`, команды `codex plugin remove review-kit`, `codex plugin marketplace remove`,
+  `codex features disable` такой функции (с опциями и между словами подкоманды). Правка `config.toml`
+  судится только по всему файлу: кусок TOML без своей таблицы читается иначе. Путь, который и
+  настройки Claude Code, и `config.toml` (ссылка), проверяется обеими защитами.
 - С флагом `--client codex` советы агенту называют `apply_patch` и shell вместо Write, Edit и Bash.
 - Хуки в Codex работают только после доверия пользователя («Hooks need review» при запуске или
   `/hooks`), в том числе в `codex exec`; без доверия остаются ревью и CI.
