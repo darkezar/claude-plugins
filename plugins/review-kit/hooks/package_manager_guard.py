@@ -776,6 +776,10 @@ def file_findings(tool_name, tool_input, cwd):
     if not in_project(absolute, root, project_root(cwd, cwd)) or in_vendor_dir(absolute, root) \
             or is_allowed(absolute, root, allow_paths):
         return []
+    source = text_of(tool_input.get('moved_from'))  # Move to apply_patch: как mv того же файла
+    if source and (vendored_source(source, False) or in_vendor_dir(os.path.realpath(source), project_root(
+            os.path.dirname(os.path.realpath(source)), cwd))):
+        return [('apply_patch переносит из node_modules/vendor', os.path.relpath(absolute, root))]
     if tool_name == 'Write' and MINIFIED_NAME.search(absolute):
         return [('минифицированный файл', os.path.relpath(absolute, root))]
     if not has_ext(absolute, CODE_EXTENSIONS):

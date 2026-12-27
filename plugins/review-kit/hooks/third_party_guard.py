@@ -520,7 +520,7 @@ class BashPlan:
     неизвестен (cd "$X"), — от рабочего каталога, как без cd."""
 
     def __init__(self, bash, cwd):
-        self.command, self.cwd, self.bodies = bash.command, cwd, bash.bodies
+        self.command, self.cwd, self.bash = bash.command, cwd, bash
         self.whole = []       # цели, содержимое которых — в тексте команды
         self.sed = []         # SedTarget по порядку
         self.seds = set()     # уже записанные SedTarget
@@ -586,7 +586,7 @@ class BashPlan:
         elif name in INTERPRETERS and (any(EVAL_FLAG.match(a) for a in args)
                                        or (simple and (simple.heredoc or simple.herestrings))):
             # Код — в аргументах и в теле heredoc или строке <<<: пути веб-файлов в нём — цели.
-            code = ' '.join(args + (simple.herestrings + (self.bodies if simple.heredoc else []) if simple else []))
+            code = ' '.join(args + (simple.herestrings + self.bash.bodies_of(simple) if simple else []))
             targets = [absolute(w, here) for w in BASH_WORD.findall(code) if is_web_file(w)]
             self.whole += targets
             if WRITE_HINT.search(code):

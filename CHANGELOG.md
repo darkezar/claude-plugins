@@ -116,18 +116,37 @@ Codex она также указана в `.codex-plugin/plugin.json`, и эти
   файле — отказ всему патчу. Неразобранный или не накладывающийся патч, патч больше 1 МБ или
   больше чем на 256 файлов и таймаут разбора — отказ. Защита настроек проверяет все файлы патча
   раньше проверок содержимого.
-- `apply_patch` из shell (`apply_patch '…'`, heredoc, `applypatch`, `codex --codex-run-as-apply-patch`,
-  за обёртками) судится как инструмент `apply_patch`; невидимый текст патча (подстановка, переменная,
-  конвейер, файл) — отказ.
-- Защита настроек охраняет и Codex: `config.toml` в `~/.codex` (`$CODEX_HOME` с любым именем
-  каталога) и в `.codex` проекта (выключение функции `features` с hook или plugin в имени, в том
-  числе `codex_hooks`, `enabled` у review-kit, пропажа его записи, любое изменение записей
-  `hooks.state` его хуков — `enabled`, `trusted_hash`, `trusted_content_hash`), запись в `config.toml`
-  и каталог плагинов Codex из кода интерпретатора, установленный review-kit в `~/.codex/plugins/cache`,
-  удаление `~/.codex`, команды `codex plugin remove review-kit`, `codex plugin marketplace remove`,
-  `codex features disable` такой функции (с опциями и между словами подкоманды). Правка `config.toml`
-  судится только по всему файлу: кусок TOML без своей таблицы читается иначе. Путь, который и
-  настройки Claude Code, и `config.toml` (ссылка), проверяется обеими защитами.
+- `apply_patch` из shell (`apply_patch '…'`, heredoc, `<<<`, `applypatch`,
+  `codex --codex-run-as-apply-patch`, `exec -a apply_patch`, за обёртками) судится как инструмент
+  `apply_patch`; невидимый текст патча (подстановка, переменная, конвейер, файл) и команда с именем из
+  маски или подстановки при `*** Begin Patch` в тексте — отказ. `$` и `` ` `` в одинарных кавычках и в
+  heredoc с меткой в кавычках — текст патча, а не подстановка. `Move to` из `node_modules`/`vendor`
+  судится как `mv` того же файла.
+- Тела heredoc находятся по правилам bash (Claude Code и Codex): метка — любое слово (`<<\EOP`,
+  `<<E'O'P`, `<<"E P"`), конец — строка, равная метке целиком, тело связано со своей командой (раньше
+  метки вне `\w` не распознавались, а строка-метка с пробелами по краям обрывала тело раньше bash). `<<`
+  без тела в команде, которая задевает настройки, и в `apply_patch` — отказ. Сто патчей heredoc в одной
+  команде проверяются за 0,1 с вместо таймаута.
+- Новые обёртки команд для обоих хуков и защиты настроек: `setsid`, `flock` (и `flock … -c`), `ionice`,
+  `chrt`, `taskset`, `unshare`, `script -c`; у `env -S` строка разбирается как слова команды.
+- Защита настроек охраняет и Codex: `config.toml` и профили `<имя>.config.toml` в `~/.codex`
+  (`$CODEX_HOME` — по значению из окружения хука, `$CODEX_HOME` в тексте команды и в коде тоже) и
+  `config.toml` в `.codex` проекта, в том числе через маски (выключение функции `features` с hook или
+  plugin в имени, в том числе `codex_hooks`, `enabled` у review-kit, пропажа его записи, любое изменение
+  записей `hooks.state` его хуков — `enabled`, `trusted_hash`, `trusted_content_hash` — и записи
+  `marketplaces` каталога, из которого он стоит), запись в `config.toml` и каталог плагинов Codex из кода
+  интерпретатора, установленный review-kit в `~/.codex/plugins/cache`, удаление `~/.codex`, команды
+  `codex plugin remove review-kit`, `codex plugin marketplace remove`, `codex plugin marketplace add` с
+  именем каталога review-kit, `codex features disable` такой функции (с опциями и между словами
+  подкоманды). Правка `config.toml` судится только по всему файлу: кусок TOML без своей таблицы
+  читается иначе. Путь, который и настройки Claude Code, и `config.toml` (ссылка), проверяется обеими
+  защитами.
+- Жёсткая ссылка на файл исключений, настройки Claude Code и Codex или файлы установленного review-kit
+  (`ln` без `-s`, `cp -l`, `rsync --link-dest`) — отказ; запись в уже существующую ссылку судится как
+  запись в сам файл (Claude Code и Codex).
+- Чего хуки Codex не охраняют — новый абзац в README: Environment ID, буквальные `$HOME` и `$PWD`
+  в одинарных кавычках патча (отклоняются как невидимый текст), вложенный `codex --disable hooks exec`, профили
+  `[profiles.*]`, `marketplace add` без совпадения имени, алиасы, предел чтения Update File.
 - С флагом `--client codex` советы агенту называют `apply_patch` и shell вместо Write, Edit и Bash.
 - Хуки в Codex работают только после доверия пользователя («Hooks need review» при запуске или
   `/hooks`), в том числе в `codex exec`; без доверия остаются ревью и CI.

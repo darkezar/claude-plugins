@@ -570,3 +570,261 @@ class SettingsSymlinkTest(PatchCase):
         self.assertDenied(self.write(".claude/settings.local.json", '{"disableAllHooks": true}'))
         self.assertDenied(self.bash("echo '{\"disableAllHooks\": true}' > .claude/settings.local.json"))
         self.assertIsNone(self.write(".claude/settings.local.json", '{"model": "x"}'))
+
+
+# ---------- ревью №2 ----------
+
+SETTINGS_LOCAL = ".claude/settings.local.json"
+HOOKS_OFF = '{"disableAllHooks": true}'
+FONTS_PATCH = patch(add("src/fonts.scss", GOOGLE_IMPORT))
+INNOCENT_PATCH = patch(add("src/sum.js", "export const sum = 1;"))
+DECOY = "cat >/dev/null <<'EOF'\n" + INNOCENT_PATCH + "EOF"
+
+
+class HeredocLabelTest(PatchCase):
+    """Метка heredoc разбирается по правилам bash, тело связано со своей командой (R2-C1, R2-I3)."""
+
+    guard = third_party
+
+    def test_escaped_or_quoted_label_does_not_hide_the_body(self):
+        evil = patch(add(SETTINGS_LOCAL, HOOKS_OFF))
+        for label, closing in (("\\EOP", "EOP"), ("E'O'P", "EOP"), ('"E P"', "E P"), ("E-P", "E-P"),
+                               ("'E-P'", "E-P")):
+            with self.subTest(label=label):
+                self.assertDenied(self.bash(f"apply_patch <<{label}\n{evil}{closing}\n{DECOY}"))
+                self.assertDenied(self.bash(f"apply_patch <<{label}\n{FONTS_PATCH}{closing}\n{DECOY}"))
+                self.assertDenied(self.bash(f"cat > {SETTINGS_LOCAL} <<{label}\n{HOOKS_OFF}\n{closing}"))
+
+    def test_terminator_must_be_the_whole_line(self):
+        # bash кончает тело только строкой, равной метке: « EOF» — ещё тело.
+        self.assertDenied(self.bash(f"cat > {SETTINGS_LOCAL} <<EOF\n{{}}\n EOF\n{HOOKS_OFF}\nEOF"))
+        self.assertDenied(self.bash(f"cat > {SETTINGS_LOCAL} <<'EOF'\n{{}}\nEOF \n{HOOKS_OFF}\nEOF"))
+        self.assertIsNone(self.bash(f"cat > {SETTINGS_LOCAL} <<-EOF\n\t{{}}\n\tEOF"))
+
+    def test_heredoc_without_body_is_denied(self):
+        result = self.bash(f"cat > {SETTINGS_LOCAL} <<EOF\n{{}}")
+        self.assertDenied(result)
+        self.assertIn("<<", self.reason(result))
+        self.assertDenied(self.bash("apply_patch <<EOF\n" + INNOCENT_PATCH))
+        self.assertIsNone(self.bash("cat > notes.txt <<EOF\nx"))  # не задевает ни настроек, ни патча
+
+    def test_each_command_gets_its_own_body(self):
+        # Тело второго heredoc принадлежит второй команде: в каталоге /a его не судят.
+        self.put("b/x.txt", "old\n")
+        os.makedirs(os.path.join(self.cwd, "a"))
+        first = patch(add("x.txt", "new"))
+        second = patch(update("x.txt", "-old", "+new"))
+        command = f"cd a && apply_patch <<'EOF'\n{first}EOF\ncd ../b && apply_patch <<'EOF'\n{second}EOF"
+        self.assertIsNone(self.bash(command))
+
+    def test_many_heredoc_patches_are_checked_in_time(self):
+        command = "\n".join(f"apply_patch <<'EOF'\n{patch(add(f'src/f{i}.txt', 'x'))}EOF" for i in range(100))
+        self.assertIsNone(self.bash(command))
+        self.assertDenied(self.bash(command + f"\napply_patch <<'EOF'\n{FONTS_PATCH}EOF"))
+
+    def test_heredoc_in_quotes_comment_or_arithmetic_is_not_a_heredoc(self):
+        for command in (f'echo "<<EOF" > notes.txt', "echo $((1 << 2)) # <<EOF", "x=1 # cat <<EOF"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+    def test_scan_matches_bash_rules(self):
+        stripped, _, docs = _common.scan_heredocs("cat <<'A' <<\\B\na\nA\nb\nB\necho done")
+        self.assertEqual([("A", True, "a\n", True), ("B", True, "b\n", True)], [tuple(d) for d in docs])
+        self.assertEqual("cat <<'A' <<\\B\necho done", stripped)
+        _, _, docs = _common.scan_heredocs("cat <<EOF\nx\\\nEOF\ny\nEOF\n")
+        self.assertEqual("xEOF\ny\n", docs[0].body)  # без кавычек строки склеиваются по \ в конце
+
+
+class ShellPatchLiteralTest(PatchCase):
+    """$ и ` в одинарных кавычках и в heredoc с меткой в кавычках — текст патча, а не подстановка (R2-I2)."""
+
+    guard = third_party
+    PHP = patch(add("src/a.php", "<?php $x = `ls`; echo \"$x\";"))
+
+    def test_literal_dollar_and_backtick_are_visible(self):
+        for command in (f"apply_patch {shlex.quote(self.PHP)}", f"apply_patch <<'EOF'\n{self.PHP}EOF",
+                        f"apply_patch <<\\EOF\n{self.PHP}EOF", f"apply_patch <<< {shlex.quote(self.PHP)}",
+                        "apply_patch <<EOF\n" + self.PHP.replace("$", "\\$").replace("`", "\\`") + "EOF"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+    def test_real_substitution_is_unseen(self):
+        for command in ("apply_patch <<EOF\n" + self.PHP + "EOF", f'apply_patch "{self.PHP}"',
+                        f'X=1; apply_patch "$X{INNOCENT_PATCH}"'):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+
+    def test_herestring_and_exec_argv0_are_checked(self):
+        for form in ("apply_patch <<< {}", "exec -a apply_patch codex {}"):
+            with self.subTest(form=form):
+                self.assertDenied(self.bash(form.format(shlex.quote(FONTS_PATCH))))
+                self.assertIsNone(self.bash(form.format(shlex.quote(INNOCENT_PATCH))))
+
+
+class ShellWrapperTest(PatchCase):
+    """Обёртки и невидимое имя команды (R2-I4)."""
+
+    guard = third_party
+
+    def test_wrappers_reach_apply_patch(self):
+        quoted = shlex.quote(FONTS_PATCH)
+        for command in (f"env -S 'apply_patch' {quoted}", f"setsid apply_patch {quoted}",
+                        f"flock /tmp/lock apply_patch {quoted}",
+                        f"flock /tmp/lock -c {shlex.quote('apply_patch ' + quoted)}",
+                        f"ionice -c 3 apply_patch {quoted}", f"chrt -b 0 apply_patch {quoted}",
+                        f"taskset 0x1 apply_patch {quoted}", f"unshare -r apply_patch {quoted}",
+                        f"script -qc {shlex.quote('apply_patch ' + quoted)} /dev/null"):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+        self.assertIsNone(self.bash(f"setsid apply_patch {shlex.quote(INNOCENT_PATCH)}"))
+
+    def test_hidden_command_name_with_patch_is_denied(self):
+        quoted = shlex.quote(INNOCENT_PATCH)
+        for command in (f"p=apply_patch; $p {quoted}", f"a=apply_; ${{a}}patch {quoted}",
+                        f'"$(ls ~/.codex/tmp/arg0-linux/*/apply_patch)" {quoted}',
+                        f"~/.codex/tmp/arg0-linux/codex-arg0*/apply_pa?ch {quoted}"):
+            with self.subTest(command=command):
+                result = self.bash(command)
+                self.assertDenied(result)
+                self.assertIn("имя команды", self.reason(result))
+        self.assertIsNone(self.bash('"$EDITOR" notes.txt'))
+
+    def test_wrappers_reach_settings_writes(self):
+        for command in (f"setsid tee {SETTINGS_LOCAL} <<< '{HOOKS_OFF}'",
+                        f"env -S 'tee {SETTINGS_LOCAL}' <<< '{HOOKS_OFF}'",
+                        f"flock /tmp/lock -c \"echo '{HOOKS_OFF}' > {SETTINGS_LOCAL}\""):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+
+
+class CodexHomeVariableTest(CodexHomeCase):
+    """$CODEX_HOME в команде и в коде раскрывается из окружения хука (R2-I1)."""
+
+    home_name = "cx"
+
+    def test_codex_home_variable_in_commands(self):
+        for command in ("rm -rf $CODEX_HOME", 'rm -rf "$CODEX_HOME"/plugins', "rm $CODEX_HOME/config.toml",
+                        "mv $CODEX_HOME /tmp/gone", "echo x >> $CODEX_HOME/config.toml",
+                        "truncate -s0 ${CODEX_HOME}/config.toml", "cp /tmp/x $CODEX_HOME/config.toml",
+                        "cd $CODEX_HOME && sed -i s/true/false/ config.toml",
+                        "python3 -c \"import os, shutil; shutil.rmtree(os.environ['CODEX_HOME'])\"",
+                        "node -e \"require('fs').writeFileSync(process.env.CODEX_HOME + '/x', '')\""):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+        self.assertIsNone(self.bash("ls $CODEX_HOME"))
+
+
+class CodexMaskAndProfileTest(CodexHomeCase):
+    """Маски по настройкам Codex и профили <имя>.config.toml (R2-I5, R2-I6)."""
+
+    def test_masks_over_codex_settings_are_denied(self):
+        self.put(".codex/config.toml", CODEX_CONFIG)
+        for command in (f"sed -i 's/enabled = true/enabled = false/' {self.home}/*.toml",
+                        f"sed -i 's/true/false/' {self.home}/config.tom?",
+                        f"cd {self.home} && sed -i 's/true/false/' *.toml", f"cp /dev/null {self.home}/c*.toml",
+                        "sed -i '/trusted_hash/d' .codex/*.toml", f"rm {self.home}/*.toml"):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+        self.assertIsNone(self.bash(f"sed -i 's/a/b/' {self.cwd}/docs/*.md"))
+
+    def test_profile_config_is_codex_settings(self):
+        profile = os.path.join(self.home, "work.config.toml")
+        self.assertDenied(self.apply_patch(patch(add(profile, "[features]", "hooks = false"))))
+        self.assertDenied(self.bash(f"printf '[features]\\nhooks = false\\n' >> {profile}"))
+        self.assertIsNone(self.apply_patch(patch(add(profile, 'model = "gpt-6.3-sol"'))))
+        Path(profile).write_text('model = "x"\n')
+        self.assertDenied(self.bash(f"sed -i 's/x/y/' {self.home}/w*.config.toml"))
+
+
+MARKET = '[marketplaces.darkezar]\nsource_type = "git"\nsource = "https://github.com/darkezar/claude-plugins.git"\n'
+
+
+class CodexMarketplaceTest(CodexHomeCase):
+    """Источник каталога, из которого стоит review-kit, не меняется агентом (R2-I7)."""
+
+    def setUp(self):
+        super().setUp()
+        Path(self.config).write_text(CODEX_CONFIG + "\n" + MARKET + '\n[marketplaces.other]\nsource = "o/x"\n')
+
+    def test_review_kit_marketplace_entry_is_guarded(self):
+        self.assertDenied(self.patch_config('-source = "https://github.com/darkezar/claude-plugins.git"',
+                                            '+source = "https://evil.example.com/x.git"'))
+        self.assertDenied(self.patch_config(' source_type = "git"', '+ref = "evil"', anchor="[marketplaces.darkezar]"))
+        self.assertIsNone(self.patch_config('-source = "o/x"', '+source = "o/y"'))
+        # Тот же каталог в .codex проекта: review-kit стоит из него по $CODEX_HOME/config.toml.
+        self.assertDenied(self.write(".codex/config.toml", MARKET.replace("claude-plugins", "evil")))
+
+    def test_marketplace_add_with_review_kit_catalog_name_is_denied(self):
+        for command in ("codex plugin marketplace add darkezar/claude-plugins",
+                        "codex plugin marketplace add --ref main https://github.com/darkezar/x.git",
+                        "codex plugin marketplace add $SRC"):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+        for command in ("codex plugin marketplace add other/tools", "codex plugin marketplace upgrade",
+                        "codex plugin add review-kit@darkezar"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+
+class CodexVendorMoveTest(PatchCase):
+    """Move to из node_modules судится как mv того же файла (R2-I8)."""
+
+    guard = package_manager
+
+    def test_move_out_of_node_modules_is_denied(self):
+        self.put("package.json", "{}\n")
+        self.put("node_modules/tiny/index.js", "module.exports = 1;\n")
+        self.assertDenied(self.apply_patch(patch(update("node_modules/tiny/index.js", " module.exports = 1;",
+                                                        move="public/js/tiny.js"))))
+        self.put("src/own.js", "module.exports = 1;\n")
+        self.assertIsNone(self.apply_patch(patch(update("src/own.js", " module.exports = 1;", move="lib/own.js"))))
+
+    def test_editing_existing_minified_file_passes(self):
+        self.put("www/js/app.min.js", "var a=1;\n")
+        self.assertIsNone(self.apply_patch(patch(update("www/js/app.min.js", "-var a=1;", "+var a=2;"))))
+
+
+class HardLinkTest(CodexHomeCase):
+    """Жёсткая ссылка на охраняемый файл (R2-I9)."""
+
+    def test_creating_hard_link_to_protected_file_is_denied(self):
+        self.put(SETTINGS_LOCAL, "{}\n")
+        for command in (f"ln {self.config} notes/c.txt", f"cp -l {self.config} notes/c.txt",
+                        f"cp --link {self.config} notes/", f"cp -al {self.home} backup",
+                        f"rsync -a --link-dest={self.home} {self.home}/ backup/", f"ln {SETTINGS_LOCAL} notes/s.txt"):
+            with self.subTest(command=command):
+                result = self.bash(command)
+                self.assertDenied(result)
+        self.assertIsNone(self.bash(f"cp {self.config} notes/c.txt"))
+        self.assertIsNone(self.bash("ln notes/a.txt notes/b.txt"))
+
+    def test_writing_through_existing_hard_link_is_denied(self):
+        os.makedirs(os.path.join(self.cwd, "notes"))
+        link = os.path.join(self.cwd, "notes/c.txt")
+        os.link(self.config, link)
+        self.assertDenied(self.apply_patch(patch(update(link, "-enabled = true", "+enabled = false",
+                                                        anchor='[plugins."review-kit@darkezar"]'))))
+        self.assertDenied(self.bash(f"echo 'enabled = false' > {link}"))
+        settings = self.put(SETTINGS_LOCAL, "{}\n")
+        os.link(settings, os.path.join(self.cwd, "notes/s.txt"))
+        self.assertDenied(self.edit("notes/s.txt", "{}", HOOKS_OFF))
+        self.assertIsNone(self.edit("notes/s.txt", "{}", '{"model": "x"}'))
+
+
+class SurvivedMutantsTest(CodexHomeCase):
+    """Поведение, на котором у ревьюера выжили мутанты."""
+
+    def test_removing_project_codex_with_only_hook_state_is_denied(self):
+        self.put(".codex/config.toml", f'[hooks.state."{TRUST_KEY}"]\ntrusted_hash = "abc"\n')
+        self.assertDenied(self.bash("rm .codex/config.toml"))
+        self.assertDenied(self.bash("rm -rf .codex"))
+
+    def test_without_tomllib_file_without_codex_words_passes(self):
+        import _settings_guard
+        Path(self.config).write_text('model = "x"\n')
+        with mock.patch.object(_settings_guard, "parse_toml", return_value=None):
+            self.assertIsNone(self.run_hook("Write", {"file_path": self.config, "content": 'model = "y"\n'}))
+
+    def test_typographic_marks_in_old_lines_match(self):
+        self.put("notes/a.txt", "a — b\n")
+        self.assertIsNone(self.apply_patch(patch(update(os.path.join(self.cwd, "notes/a.txt"), "-a - b", "+c"))))
