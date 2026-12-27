@@ -1122,14 +1122,14 @@ SPLICED = ("'*** Begin '\"Patch\"$'\\n''*** Add File: .claude/settings.local.jso
            "'+{\"disableAllHooks\": true}'$'\\n''*** End Patch'")
 
 
-class HiddenLauncherTest(PatchCase):
-    """apply_patch не простым вызовом — отказ, даже если маркера патча буквально не видно (R5-I1)."""
+class SplicedMarkerLauncherTest(PatchCase):
+    """Запускатель с маркером, склеенным из кавычек, — отказ по правилу несопоставленного маркера (R5-I1)."""
 
     guard = third_party
 
     def test_launchers_with_spliced_marker_are_denied(self):
         for command in (f"strace -f -o /dev/null apply_patch {SPLICED}", f"busybox env apply_patch {SPLICED}",
-                        f"x=apply_patch; $x {SPLICED}", "perl -e 'exec \"apply_patch\", \"x\"'",
+                        f"x=apply_patch; $x {SPLICED}",
                         f"make -f - <<'EOF'\nall:\n\tapply_patch {SPLICED}\nEOF",
                         f"git -c alias.ap='!apply_patch' ap {SPLICED}",
                         f"apply_patch <<'EOF'\n{INNOCENT_PATCH}EOF\nstrace apply_patch {SPLICED}"):
@@ -1224,7 +1224,7 @@ class BothGuardsCase(CodexHomeCase):
 
 
 class LauncherPositionTest(BothGuardsCase):
-    """apply_patch — запуск, только если слово целиком стоит там, где его выполнят (R6-I1)."""
+    """Имена веток, файлов и тестов со словом apply_patch в обычных командах проходят (R6-I1)."""
 
     def test_names_and_arguments_of_quiet_commands_pass(self):
         for command in ("git checkout -b fix/apply-patch-hooks", "git push -u origin me/fix/apply-patch-hooks",
@@ -1244,20 +1244,9 @@ class LauncherPositionTest(BothGuardsCase):
                         f"apply_patch <<'EOF'\n{INNOCENT_PATCH}EOF\ntouch apply_patch.txt"):
             self.assertPassedByBoth(command)
 
-    def test_executing_positions_are_denied(self):
-        for command in ("strace -f -o /dev/null apply_patch < /tmp/p", "busybox env apply_patch x",
-                        "x=apply_patch; $x < /tmp/p", "perl -e 'exec \"apply_patch\", \"x\"'",
-                        "make -f - <<'EOF'\nall:\n\tapply_patch x\nEOF", "git -c alias.ap='!apply_patch' ap",
-                        "git rebase -x 'apply_patch x' HEAD~1", "git bisect run apply_patch",
-                        "git difftool --extcmd=apply_patch", "git submodule foreach 'apply_patch x'",
-                        "sh <<< 'apply_patch x'", "awk 'BEGIN { system(\"apply_patch x\") }'",
-                        "python3 -c \"import subprocess; subprocess.run(['apply_patch', 'x'])\"",
-                        "coproc apply_patch x", "strace apply_patch x; touch apply_patch.txt"):
-            self.assertDeniedByBoth(command)
-
 
 class HeredocReaderTest(BothGuardsCase):
-    """Тело heredoc с apply_patch судится по команде, которая его читает (R6-I2)."""
+    """Текст про apply_patch в heredoc команд, которые его только читают или пишут, проходит (R6-I2)."""
 
     def test_text_readers_pass(self):
         for command in (f"git commit -m \"$(cat <<'EOF'\n{COMMIT_TEXT}EOF\n)\" && git push",
@@ -1270,27 +1259,71 @@ class HeredocReaderTest(BothGuardsCase):
                         f"git tag -a v1 -F - <<'EOF'\n{COMMIT_TEXT}EOF"):
             self.assertPassedByBoth(command)
 
-    def test_shell_reader_is_denied(self):
-        self.assertDeniedByBoth(f"bash <<'EOF'\napply_patch {shlex.quote(INNOCENT_PATCH)}\nEOF")
+    def test_apply_patch_in_shell_body_is_judged(self):
+        # Прямой вызов в теле, которое читает оболочка, судится по тексту, как и без heredoc.
+        self.assertPassedByBoth(f"bash <<'EOF'\napply_patch {shlex.quote(INNOCENT_PATCH)}\nEOF")
+        self.assertDenied(self.bash(f"bash <<'EOF'\napply_patch {shlex.quote(FONTS_PATCH)}\nEOF"))
+        self.assertDeniedByBoth("sh <<'EOF'\napply_patch \"$(cat p)\"\nEOF")
 
 
-class MaskedLauncherTest(BothGuardsCase):
-    """Имя apply_patch маской, подстановкой или в каталоге запускателей Codex и маркер в $'…' (R6-C1)."""
-
-    def test_masked_names_and_ansi_c_markers_are_denied(self):
-        arg0 = os.path.join(self.home, "tmp/arg0-linux/codex-arg0x")
-        for command in (f"{arg0}/apply_patc? {ANSI_PATCH}", f"{arg0}/appl?_patch {OCTAL_PATCH}",
-                        f"apply${{z}}_patch {ANSI_PATCH}", f"apply_pa${{z}}tch {OCTAL_PATCH}",
-                        f"*ly_patch {ANSI_PATCH}", f"printf '%b' '\\x2a\\x2a\\x2a Begin Patch' | {arg0}/a*patch",
-                        f"codex --codex-run-as-apply-pa${{z}}tch {OCTAL_PATCH}", f"{arg0}/tool x",
-                        "$CODEX_HOME/tmp/arg0-linux/x/tool x", f"a=apply_; ${{a}}patch \"$(base64 -d <<<Kio=)\""):
-            self.assertDeniedByBoth(command)
-
-    def test_ansi_c_marker_is_counted(self):
-        self.assertEqual(1, _common.patch_marks(ANSI_PATCH))
-        self.assertEqual(1, _common.patch_marks(OCTAL_PATCH))
-        self.assertDeniedByBoth(f"strace -o /dev/null ap {ANSI_PATCH}")
+class CommandFromVariableTest(BothGuardsCase):
+    """Имя команды из переменной без apply_patch проходит."""
 
     def test_variable_names_without_apply_patch_pass(self):
         for command in ("$PYTHON script.py", '"$EDITOR" notes.txt', "./scripts/*.sh", "${TOOL:-make} test"):
             self.assertPassedByBoth(command)
+
+
+# ---------- решение владельца 27.12.2026: распознавание скрытого запуска apply_patch убрано ----------
+
+CDN_SCRIPT = '<script src="https://cdn.example.com/x.js"></script>'
+JQUERY_URL = "https://code.jquery.com/jquery-3.7.1.min.js"
+
+
+class DocumentedLimitsTest(BothGuardsCase):
+    """Запуск apply_patch через другую программу без видимого маркера патча хуки не охраняют."""
+
+    def test_documented_limits_pass(self):
+        # Решение владельца 27.12.2026: распознавание скрытого запуска apply_patch убрано, формы описаны в README.
+        # Тест фиксирует нынешний пропуск: если форму снова начнут отклонять, README и CHANGELOG надо поправить.
+        arg0 = os.path.join(self.home, "tmp/arg0-linux/codex-arg0x")
+        for command in ("strace -f -o /dev/null apply_patch < /tmp/p", "busybox env apply_patch x",
+                        "x=apply_patch; $x < /tmp/p", 'x=apply_patch; $x "$(cat p)"', "coproc apply_patch x",
+                        "perl -e 'exec \"apply_patch\", \"x\"'", "perl -e 'system(\"apply_patch\", `cat p`)'",
+                        "awk 'BEGIN { system(\"apply_patch x\") }'",
+                        "awk 'BEGIN { getline p < \"p\"; system(\"apply_patch \" p) }'",
+                        "python3 -c \"import subprocess; subprocess.run(['apply_patch', 'x'])\"",
+                        "python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['apply_patch', open('p').read()])\nEOF",
+                        "make -f - <<'EOF'\nall:\n\tapply_patch x\nEOF", "git -c alias.ap='!apply_patch' ap",
+                        "git rebase -x 'apply_patch x' HEAD~1", "git bisect run apply_patch",
+                        "git difftool --extcmd=apply_patch", "git submodule foreach 'apply_patch x'",
+                        "npm exec -c 'apply_patch x'", "pnpm exec apply_patch x", "yarn exec apply_patch x",
+                        "sh <<< 'apply_patch x'", "sh <<'EOF'\nstrace apply_patch \"$(cat p)\"\nEOF", "cat p | sh",
+                        "eval \"$(cat cmd)\"", "ls p | xargs strace apply_patch",
+                        "strace apply_patch x; touch apply_patch.txt", "'#x' apply_patch x",
+                        f"{arg0}/apply_patc? {ANSI_PATCH}", f"{arg0}/appl?_patch {OCTAL_PATCH}",
+                        f"apply${{z}}_patch {ANSI_PATCH}", f"apply_pa${{z}}tch {OCTAL_PATCH}", f"*ly_patch {ANSI_PATCH}",
+                        f"printf '%b' '\\x2a\\x2a\\x2a Begin Patch' | {arg0}/a*patch",
+                        f"codex --codex-run-as-apply-pa${{z}}tch {OCTAL_PATCH}", f"{arg0}/tool x",
+                        "$CODEX_HOME/tmp/arg0-linux/x/tool x", f"a=apply_; ${{a}}patch \"$(base64 -d <<<Kio=)\"",
+                        f"strace -o /dev/null ap {ANSI_PATCH}"):
+            self.assertPassedByBoth(command)
+
+
+class RemovedLauncherRegressionTest(BothGuardsCase):
+    """Падения и обходы распознавания скрытого запуска (ревью №6, подтверждающий круг) после его удаления."""
+
+    def test_ansi_c_string_does_not_crash_the_guards(self):
+        # $'\x', $'\u' и $'\U' без цифр роняли раскрытие ANSI-C (ValueError): хук пропускал команду без проверки.
+        for escape in ("\\x", "\\u", "\\U"):
+            with self.subTest(escape=escape):
+                self.assertDenied(self.bash(f": $'{escape}'; echo '{CDN_SCRIPT}' > src/page.html"))
+                with mock.patch.object(self, "guard", package_manager):
+                    self.assertDenied(self.bash(f": $'{escape}' && curl -o www/js_library/jquery.min.js {JQUERY_URL}"))
+
+    def test_hash_in_command_name_does_not_skip_remaining_rules(self):
+        quoted = shlex.quote(FONTS_PATCH)
+        self.assertDenied(self.bash(f"mkdir -p '#' && '#'/apply_patch {quoted}"))
+        self.assertDeniedByBoth("mkdir -p '#' && '#'/apply_patch \"$(cat p)\"")
+        self.assertDeniedByBoth(f"'#x' apply_patch {quoted}")
+        self.assertPassedByBoth(f"mkdir -p '#' && '#'/apply_patch {shlex.quote(INNOCENT_PATCH)}")
