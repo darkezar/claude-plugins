@@ -12,7 +12,6 @@ Bash), разбор адресов, таблица опций команд и и
 """
 import bisect
 import collections
-import fnmatch
 import functools
 import json
 import os
@@ -46,6 +45,12 @@ SCRIPT_EXTENSIONS = ('.js', '.mjs', '.cjs')
 STYLE_EXTENSIONS = ('.css', '.scss', '.sass', '.less')
 
 HOSTNAME = re.compile(r'^(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*|[0-9a-f:.]+)$')
+# Начало heredoc (<<< — строка, не heredoc); конец ищется отдельно, по строкам (см. strip_heredocs).
+# Метка, после которой слово продолжается (<<E'O'P, <<E-P, $((1<<2)), ${x:-<<EOF}), не разбирается.
+HEREDOC_START = re.compile(r'''(?<!<)<<(?!<)(-?)[ \t]*(['"]?)(\w+)\2''')
+HEREDOC_LABEL_END = re.compile(r'[ \t\n;&|<>]|\Z')
+HEREDOC_OPERATOR = re.compile(r'(?<!<)<<(?!<)')
+HEREDOC_END = re.compile(r'^(\t*)(\w+)$', re.M)  # строка-метка: ровно метка, у <<- — с табами впереди
 ASSIGNMENT = re.compile(r'^[A-Za-z_]\w*=')
 # Слова оболочки и обёртки перед настоящей командой (sudo -u x curl …, if curl …).
 SHELL_KEYWORDS = {'do', 'then', 'else', 'elif', '!', '{', 'if', 'while', 'until'}
@@ -228,156 +233,68 @@ def url_host(url):
     return host if HOSTNAME.match(host) else None
 
 
-HEREDOC_MARK = '\x01'  # в размеченном тексте слово-метка heredoc заменено на \x01<номер>\x01
-HEREDOC_REF = re.compile(HEREDOC_MARK + r'(\d+)' + HEREDOC_MARK)
-HEREDOC_WORD_END = ' \t\n;&|()<>'
-# Тело heredoc: метка (слово после снятия кавычек), в кавычках ли метка (тело буквально), тело (None —
-# метки нет, bash отвергнет команду), закрыто ли тело строкой-меткой (иначе оно идёт до конца текста).
-Heredoc = collections.namedtuple('Heredoc', 'delimiter quoted body closed')
-
-
-def heredoc_word(command, position):
-    """(метка, в кавычках ли, конец слова) для слова-метки с позиции position: кавычки и \\X снимаются,
-    как это делает bash."""
-    parts, quoted, size = [], False, len(command)
-    while position < size and command[position] not in HEREDOC_WORD_END:
-        char = command[position]
-        if char == '\\':
-            quoted = True
-            if command[position + 1:position + 2] not in ('', '\n'):
-                parts.append(command[position + 1])
-            position += 2
-        elif char == "'" or command.startswith("$'", position):
-            start = position + (2 if char == '$' else 1)
-            end = command.find("'", start)
-            end = size if end < 0 else end
-            parts.append(command[start:end])
-            quoted, position = True, end + 1
-        elif char == '"':
-            quoted, position = True, position + 1
-            while position < size and command[position] != '"':
-                if command[position] == '\\' and command[position + 1:position + 2] in ('"', '\\', '$', '`', '\n'):
-                    position += 1
-                parts.append(command[position:position + 1])
-                position += 1
-            position += 1
-        else:
-            parts.append(char)
-            position += 1
-    return ''.join(parts).replace('\n', ''), quoted, position
-
-
-def heredoc_body(command, position, delimiter, quoted, strip_tabs):
-    """(тело, конец строки-метки, закрыто ли) с позиции position: строка, равная метке, — конец (у <<- —
-    без табов в начале; без кавычек у метки строки склеиваются по \\ в конце, как в bash)."""
-    lines, size = [], len(command)
-    while position < size:
-        end = command.find('\n', position)
-        end = size if end < 0 else end
-        line = command[position:end]
-        while not quoted and end < size and (len(line) - len(line.rstrip('\\'))) % 2:
-            following = command.find('\n', end + 1)
-            following = size if following < 0 else following
-            line, end = line[:-1] + command[end + 1:following], following
-        if strip_tabs:
-            line = line.lstrip('\t')
-        if line == delimiter:
-            return ''.join(text + '\n' for text in lines), end, True
-        lines.append(line)
-        position = end + 1
-    return ''.join(text + '\n' for text in lines), size, False
-
-
-def arithmetic_end(command, position):
-    """Конец (( … )) или $(( … )) с позиции position: << в нём — сдвиг, а не heredoc."""
-    depth, position = 0, position + (1 if command[position] == '$' else 0)
-    while position < len(command):
-        depth += {'(': 1, ')': -1}.get(command[position], 0)
-        position += 1
-        if not depth:
-            return position
-    return position
-
-
-def scan_heredocs(command, first=0):
-    """Тела heredoc по правилам bash: (текст без тел, тот же текст с << \\x01k\\x01 вместо каждого
-    <<МЕТКА, [Heredoc] по порядку <<); k считаются от first.
-
-    Метка — любое слово оболочки: кавычки и \\X в нём делают тело буквальным. Тела идут по порядку <<
-    после конца строки команды (перевод строки вне кавычек). << в кавычках, после # и в (( … )) — не
-    heredoc, <<< — строка.
-    """
-    stripped, marked, docs, pending = [], [], [], []
-    start = position = 0
-    quote, size = None, len(command)
-    while position < size:
-        char = command[position]
-        if quote:
-            if char == quote:
-                quote = None
-            elif char == '\\' and quote == '"':
-                position += 1
-            position += 1
+def heredoc_spans(command):
+    """Тела heredoc: [(начало <<, перевод строки перед телом, конец тела, конец строки-метки, метка в
+    кавычках ли)]. Правило простое, не bash: метка — слово из букв, цифр и _ (в кавычках или без), тело —
+    до первой строки, равной метке (у <<- — с табами впереди). Тело не находится (см. unparsed_heredoc),
+    если метка не кончилась, строка с << кончается на \\ или в теле под меткой без кавычек есть \\ в
+    конце строки: там bash склеивает строки, и тело у него другое. Концы ищутся по заранее собранным
+    строкам-меткам: без регулярки с [\\s\\S]*? на каждое <<, которая на тысячах незакрытых heredoc
+    перебирает команду квадратично."""
+    exact, tabbed = {}, {}
+    for match in HEREDOC_END.finditer(command):
+        tabbed.setdefault(match.group(2), []).append(match.start())
+        if not match.group(1):
+            exact.setdefault(match.group(2), []).append(match.start())
+    joins = [match.start() for match in re.finditer(r'\\\n', command)]
+    spans, position = [], 0
+    for start in HEREDOC_START.finditer(command):
+        if start.start() < position:
+            continue  # << внутри уже убранного тела
+        newline = command.find('\n', start.end())
+        if not HEREDOC_LABEL_END.match(command, start.end()) or newline < 0 or command[newline - 1] == '\\':
             continue
-        if char == '\\':
-            position += 2
-        elif char in '\'"':
-            quote, position = char, position + 1
-        elif command.startswith("$'", position):
-            position += 2
-            while position < size and command[position] != "'":
-                position += 2 if command[position] == '\\' else 1
-            position += 1
-        elif char == '#' and (position == 0 or command[position - 1] in ' \t\n;&|()'):
-            newline = command.find('\n', position)
-            position = size if newline < 0 else newline
-        elif command.startswith(('((', '$(('), position):
-            position = arithmetic_end(command, position)
-        elif command.startswith('<<<', position):
-            position += 3
-        elif command.startswith('<<', position):
-            word = position + 2
-            strip_tabs = command.startswith('-', word)
-            word += strip_tabs
-            while word < size and command[word] in ' \t':
-                word += 1
-            delimiter, quoted, end = heredoc_word(command, word)
-            index = len(docs)
-            if end == word:
-                docs.append(Heredoc('', False, None, False))
-            else:
-                docs.append(None)
-                pending.append((index, delimiter, quoted, strip_tabs))
-            stripped.append(command[start:end])
-            marked.append(command[start:position] + f'<< {HEREDOC_MARK}{first + index}{HEREDOC_MARK} ')
-            start = position = end
-        elif char == '\n' and pending:
-            stripped.append(command[start:position])
-            marked.append(command[start:position])
-            body_start = position + 1
-            for index, delimiter, quoted, strip_tabs in pending:
-                body, end, closed = heredoc_body(command, body_start, delimiter, quoted, strip_tabs)
-                docs[index] = Heredoc(delimiter, quoted, body, closed)
-                body_start = end + 1
-            pending = []
-            start = position = min(body_start - 1, size)
-        else:
-            position += 1
-    for index, delimiter, quoted, _ in pending:  # строка с << — последняя: тела нет
-        docs[index] = Heredoc(delimiter, quoted, '', False)
-    stripped.append(command[start:])
-    marked.append(command[start:])
-    return ''.join(stripped), ''.join(marked), docs
+        candidates = (tabbed if start.group(1) else exact).get(start.group(3), [])
+        index = bisect.bisect_left(candidates, newline + 1)
+        if index == len(candidates):
+            continue
+        quoted = bool(start.group(2))
+        if not quoted and bisect.bisect_left(joins, candidates[index]) > bisect.bisect_left(joins, newline + 1):
+            continue
+        position = HEREDOC_END.match(command, candidates[index]).end()
+        spans.append((start.start(), newline, candidates[index], position, quoted))
+    return spans
 
 
 def strip_heredocs(command):
     """Команда без тел heredoc: остаётся строка с <<МЕТКА, тело и строка с меткой убираются."""
-    return scan_heredocs(command)[0]
+    parts, position = [], 0
+    for _, newline, _, end, _ in heredoc_spans(command):
+        parts.append(command[position:newline])
+        position = end
+    parts.append(command[position:])
+    return ''.join(parts)
 
 
 def heredoc_bodies(command):
-    """Тексты тел heredoc по порядку (тела, которые bash не прочитает, пропускаются)."""
-    return [doc.body for doc in scan_heredocs(command)[2] if doc.body is not None]
+    """Тексты тел heredoc по порядку."""
+    return [command[newline + 1:body_end] for _, newline, body_end, _, _ in heredoc_spans(command)]
+
+
+def unparsed_heredoc(command, spans=None):
+    """Есть << (не <<<), для которого heredoc_spans не нашёл тела: метку не разобрать (<<\\EOF, <<E'O'P,
+    <<"E P", $((1<<2))) или строки-метки нет до конца команды. << внутри найденных тел не в счёт."""
+    spans = heredoc_spans(command) if spans is None else spans
+    starts = {span[0] for span in spans}
+    newlines = [span[1] for span in spans]
+    for operator in HEREDOC_OPERATOR.finditer(command):
+        position = operator.start()
+        if position in starts:
+            continue
+        index = bisect.bisect_left(newlines, position) - 1
+        if index < 0 or position >= spans[index][3]:
+            return True
+    return False
 
 
 # ---------- вход инструментов ----------
@@ -1310,9 +1227,8 @@ FILE_REDIRECTS = {'>', '>>', '>|', '&>', '&>>', '<>', '>&'}
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 # Простая команда: слова без перенаправлений; куда пишут > и т. п.; что читают через <; куда
 # идёт не stdout (2> файл); куда дописывают (>>); после | ли; есть ли heredoc; строки <<<;
-# скобки подоболочки перед ней; номера её heredoc в BashText.docs по порядку << (-1 — тела нет).
-Simple = collections.namedtuple('Simple', 'words outputs inputs streams appends piped heredoc herestrings parens docs',
-                                defaults=((),))
+# скобки подоболочки перед ней.
+Simple = collections.namedtuple('Simple', 'words outputs inputs streams appends piped heredoc herestrings parens')
 
 
 def hide_substitutions(command):
@@ -1561,21 +1477,20 @@ def parse_commands(command):
 
 def parse_simple(tokens):
     commands, parens, piped = [], '', False
-    words, outputs, inputs, streams, appends, herestrings, heredoc, docs = [], [], [], [], [], [], False, []
+    words, outputs, inputs, streams, appends, herestrings, heredoc = [], [], [], [], [], [], False
     i = 0
     while i <= len(tokens):
         token = tokens[i] if i < len(tokens) else ';'
         following = tokens[i + 1] if i + 1 < len(tokens) else ''
         if token in COMMAND_SEPARATORS:
-            if words or outputs or inputs or docs:
-                commands.append(Simple(words, outputs, inputs, streams, appends, piped, heredoc, herestrings, parens,
-                                       tuple(docs)))
+            if words or outputs or inputs:
+                commands.append(Simple(words, outputs, inputs, streams, appends, piped, heredoc, herestrings, parens))
                 parens = ''
-            if words or outputs or inputs or docs or token in '()':
+            if words or outputs or inputs or token in '()':
                 piped = token in ('|', '|&')
             if token in '()':
                 parens += token
-            words, outputs, inputs, streams, appends, herestrings, heredoc, docs = [], [], [], [], [], [], False, []
+            words, outputs, inputs, streams, appends, herestrings, heredoc = [], [], [], [], [], [], False
         elif token in FILE_REDIRECTS:
             if not (token == '>&' and (following.isdigit() or following == '-')) and following != '/dev/null':
                 outputs.append(following)
@@ -1588,9 +1503,6 @@ def parse_simple(tokens):
             if token == '<':
                 inputs.append(following)
             heredoc = heredoc or token == '<<'
-            if token == '<<':
-                reference = HEREDOC_REF.fullmatch(following)
-                docs.append(int(reference.group(1)) if reference else -1)
             if token == '<<<':
                 herestrings.append(following)
             i += 1
@@ -1650,6 +1562,18 @@ def unwrap(words):
 def strip_wrappers(args):
     """Настоящая команда без присваиваний, ключевых слов оболочки и обёрток (sudo, timeout…)."""
     return unwrap(args)[1]
+
+
+def script_logs(words):
+    """Файлы, куда пишет журнал script (первый позиционный аргумент, иначе typescript), — и когда script
+    обёртка (script -qc 'код' файл), и когда это сама команда."""
+    logs = []
+    for index, word in enumerate(words):
+        if os.path.basename(word) != 'script' or unwrap(words[:index])[1]:
+            continue
+        positional = parse_options(words[index:], *VALUE_OPTIONS['script'])[1]
+        logs.append(positional[0] if positional else 'typescript')
+    return logs
 
 
 def command_name(words):
@@ -1748,10 +1672,10 @@ def expand_known(word, cwd, oldpwd=None):
 
 def expand_home(word):
     """~, $HOME, ${HOME}, $CLAUDE_CONFIG_DIR и $CODEX_HOME из окружения хука (тот же пользователь, что у
-    команды); не заданная переменная остаётся как есть — путь неизвестен."""
+    команды); не заданная или пустая переменная остаётся как есть — путь неизвестен."""
     def value(match):
         name = match.group(1) or match.group(2)
-        return os.path.expanduser('~') if name == 'HOME' else os.environ.get(name, match.group(0))
+        return os.path.expanduser('~') if name == 'HOME' else os.environ.get(name) or match.group(0)
     word = re.sub(r'\$\{(HOME|CLAUDE_CONFIG_DIR|CODEX_HOME)\}|\$(HOME|CLAUDE_CONFIG_DIR|CODEX_HOME)(?!\w)',
                   value, word)
     return os.path.expanduser(word)
@@ -1801,24 +1725,16 @@ def walk(commands, cwd):
 MAX_NESTING = 4  # bash -c 'bash -c "…"': глубже не разворачиваем
 
 
-def parse_script(text, docs, depth=0):
-    """Простые команды текста: тела его heredoc дописываются в docs (номера в Simple.docs — индексы в
-    docs), после bash -c '…' и eval — команды, которые они запускают (см. with_nested)."""
-    _, marked, found = scan_heredocs(text, len(docs))
-    docs += found
-    return with_nested(parse_commands(mark_known_expansions(marked)), docs, depth)
-
-
-def with_nested(commands, docs, depth=0):
-    """Команды и сразу после каждой bash -c '…', sh -c, eval … — команды, которые она запускает
-    (их heredoc — в docs). Вложенные идут в своей подоболочке: cd внутри не меняет каталог снаружи."""
+def with_nested(commands, depth=0):
+    """Команды и сразу после каждой bash -c '…', sh -c, eval … — команды, которые она запускает.
+    Вложенные идут в своей подоболочке: cd внутри не меняет каталог снаружи."""
     result, closing = [], ''
     for simple in commands:
         if closing:
             simple, closing = simple._replace(parens=closing + simple.parens), ''
         result.append(simple)
         script = nested_script(simple.words) if depth < MAX_NESTING else None
-        inner = parse_script(script, docs, depth + 1) if script else []
+        inner = with_nested(parse_commands(script), depth + 1) if script else []
         if inner:
             inner[0] = inner[0]._replace(parens='(' + inner[0].parens)
             result += inner
@@ -1826,66 +1742,48 @@ def with_nested(commands, docs, depth=0):
     return result
 
 
-# $ или ` подстановки в тексте, который оболочка раскрывает (тело heredoc под меткой без кавычек).
-EXPANDING = re.compile(r'(?<!\\)(?:\\\\)*(?:\$[\w{(@*#?$!-]|`)')
-
-
 class BashText:
-    """Текст Bash-команды одного вызова: тела heredoc отделяются по правилам bash и связываются со своими
-    простыми командами, команда разбирается один раз для всех проверок."""
+    """Текст Bash-команды одного вызова: тела heredoc убираются и команда разбирается один раз
+    для всех проверок."""
 
     def __init__(self, command):
         self.command = command
 
     @functools.cached_property
-    def scan(self):
-        return scan_heredocs(self.command)
+    def spans(self):
+        return heredoc_spans(self.command)
 
     @functools.cached_property
     def stripped(self):
-        return self.scan[0]
-
-    @functools.cached_property
-    def docs(self):
-        """Тела heredoc (Heredoc): команды, затем bash -c '…' и тела, которые читает оболочка."""
-        return list(self.scan[2])
+        return strip_heredocs(self.command)
 
     @functools.cached_property
     def commands(self):
         """Простые команды текста без тел heredoc: известные подстановки ($(pwd), $HOME…) — метками
         (см. expand_known), после bash -c '…' и eval — команды, которые они запускают."""
-        return with_nested(parse_commands(mark_known_expansions(self.scan[1])), self.docs)
+        return with_nested(parse_commands(mark_known_expansions(self.stripped)))
 
     @functools.cached_property
     def bodies(self):
-        return [doc.body for doc in self.scan[2] if doc.body is not None]
+        return heredoc_bodies(self.command)
 
-    def doc(self, index):
-        return self.docs[index] if 0 <= index < len(self.docs) else None
+    @functools.cached_property
+    def heredocs(self):
+        """(метка в кавычках ли, тело) по порядку: тело под меткой без кавычек оболочка раскрывает."""
+        return [(quoted, self.command[newline + 1:body_end]) for _, newline, body_end, _, quoted in self.spans]
 
-    def stdin_doc(self, simple):
-        """Heredoc, который читает простая команда (последний <<), или None."""
-        return self.doc(simple.docs[-1]) if simple.docs else None
-
-    def bodies_of(self, simple):
-        """Тела heredoc простой команды по порядку."""
-        return [doc.body for doc in map(self.doc, simple.docs) if doc and doc.body is not None]
-
-    def unresolved(self):
-        """У какого-то << нет тела, которое прочитает bash: метки нет или строки-метки нет до конца."""
-        self.with_shell_bodies  # noqa: B018 — тела, которые читает оболочка, дописываются в docs
-        return any(doc.body is None or not doc.closed for doc in self.docs)
+    @functools.cached_property
+    def unparsed_heredoc(self):
+        """Есть <<, тело которого хук не нашёл (см. unparsed_heredoc)."""
+        return unparsed_heredoc(self.command, self.spans)
 
     @functools.cached_property
     def with_shell_bodies(self):
-        """Команды и, если в команде есть оболочка (bash <<EOF, cat <<EOF | sh), — команды из тел heredoc."""
+        """Команды и, если в команде есть оболочка (bash <<EOF), — команды из тел heredoc."""
         if not any(command_name(c.words)[0] in SHELLS for c in self.commands):
             return self.commands
-        result = list(self.commands)
-        for doc in list(self.docs):
-            if doc.body:
-                result += parse_script(doc.body, self.docs, 1)
-        return result
+        return self.commands + [c for body in self.bodies
+                                for c in with_nested(parse_commands(mark_known_expansions(body)))]
 
 
 # ---------- apply_patch из Bash ----------
@@ -1893,11 +1791,20 @@ class BashText:
 APPLY_PATCH_COMMANDS = ('apply_patch', 'applypatch')
 APPLY_PATCH_FLAG = '--codex-run-as-apply-patch'
 APPLY_PATCH_HINT = re.compile(r'apply[-_]?patch', re.I)
+UNSEEN_TEXT = re.compile('[$`' + MARK + ']')  # подстановка: текста не видно
 SHELL_PATCH_UNSEEN = (
-    'Команда запускает apply_patch Codex, а текст патча хук не видит (подстановка, переменная, конвейер, '
-    'файл, stdin, heredoc без строки-метки) или не знает каталог, где он применится, либо имя команды, '
-    'которой уходит патч, — маска или подстановка. Поэтому команда отклонена: патч, который хук не '
+    'Команда запускает apply_patch Codex, а текст патча хук не видит (подстановка или $ в тексте, '
+    'переменная, конвейер, файл, stdin) или не знает каталог, где он применится (в том числе когда '
+    'heredoc читают вызовы apply_patch в разных каталогах), поэтому отклоняет её: патч, который хук не '
     'разобрал, не проходит. Передай патч инструментом apply_patch.'
+)
+SHELL_PATCH_UNMATCHED = (
+    'В команде есть текст патча apply_patch (*** Begin Patch), который хук не сопоставил с вызовом '
+    'apply_patch, который он разбирает: запуск через другую программу (strace, busybox, git alias, awk, '
+    "make…), имя команды из переменной или маски, heredoc с меткой, которую хук не разбирает (<<\\EOF, "
+    "<<E'O'P), или текст патча, собранный из кавычек и экранирования. Поэтому команда отклонена: патч, "
+    'который хук не судил, не проходит. Передай патч инструментом apply_patch; если это пример патча в '
+    'тексте, а не патч, запиши файл через Write или Edit.'
 )
 
 
@@ -1918,114 +1825,68 @@ def apply_patch_args(words):
     return None
 
 
-def hidden_command(words):
-    """Имя команды не видно: из подстановки или переменной ($p, ${a}patch, "$(ls …)") или маска, которая
-    может оказаться apply_patch или applypatch."""
-    args = strip_wrappers(words)
-    if not args:
-        return False
-    name = os.path.basename(args[0])
-    return bool(re.search('[$`' + MARK + ']', args[0])) or (
-        bool(re.search(r'[*?\[]', name)) and any(fnmatch.fnmatch(known, name) for known in APPLY_PATCH_COMMANDS))
-
-
-def literal_words(text):
-    """Слова оболочки текста без подстановок (кавычки сняты): $ и ` в одинарных кавычках буквальны, в
-    двойных и без кавычек — подстановка."""
-    words, current, expands, inside, position, size = set(), [], False, False, 0, len(text)
-    while position <= size:
-        char = text[position] if position < size else ' '
-        if char in ' \t\n;&|()<>':
-            if inside and not expands:
-                words.add(''.join(current))
-            current, expands, inside = [], False, False
-            position += 1
-            continue
-        inside = True
-        if char == "'":
-            end = text.find("'", position + 1)
-            end = size if end < 0 else end
-            current.append(text[position + 1:end])
-            position = end + 1
-        elif char == '"':
-            position += 1
-            while position < size and text[position] != '"':
-                if text[position] == '\\' and text[position + 1:position + 2] in ('"', '\\', '$', '`', '\n'):
-                    position += 1
-                elif EXPANDING.match(text, position):
-                    expands = True
-                current.append(text[position:position + 1])
-                position += 1
-            position += 1
-        elif char == '\\':
-            current.append(text[position + 1:position + 2].replace('\n', ''))
-            position += 2
-        else:
-            expands = expands or char in '$`'
-            current.append(char)
-            position += 1
-    return words
-
-
-def heredoc_text(doc):
-    """Текст тела heredoc, который получит команда, или None — не виден: тела нет, оно не закрыто или
-    под меткой без кавычек в нём подстановка."""
-    if doc is None or doc.body is None or not doc.closed:
-        return None
-    if doc.quoted:
-        return doc.body
-    if EXPANDING.search(doc.body):
-        return None
-    return re.sub(r'\\([$`\\])', r'\1', doc.body)
-
-
 def shell_patches(bash, cwd):
     """Патчи apply_patch, которые запускает Bash-команда: [(текст или None — не виден, каталог или None)].
 
-    Текст — единственный аргумент или строка <<< без подстановок ($ и ` в одинарных кавычках — буквальны)
-    или тело heredoc этой команды (heredoc_text). stdin из конвейера, файла или терминала, запуск из find
-    -exec и команда с невидимым именем (hidden_command) при *** Begin Patch в тексте не видны. Больше
+    Текст — единственный аргумент или строка <<< без подстановок и $, либо тела heredoc с *** Begin Patch
+    (под меткой без кавычек — тоже без $: его раскрывает оболочка). Тела не привязываются к своей команде:
+    каждое судится один раз в каталоге команд apply_patch, читающих heredoc; каталогов больше одного —
+    каталог неизвестен. stdin из конвейера, файла или терминала и запуск из find -exec не видны. Больше
     одного аргумента apply_patch не принимает и ничего не меняет.
     """
-    has_patch = PATCH_BEGIN in bash.command
-    if not has_patch and not APPLY_PATCH_HINT.search(re.sub(r'''['"\\]''', '', bash.command)):
+    if PATCH_BEGIN not in bash.command and not APPLY_PATCH_HINT.search(re.sub(r'''['"\\]''', '', bash.command)):
         return []
-    literal, found = None, []
+    found, fed = [], set()
     for simple, directory in walk(bash.with_shell_bodies, cwd):
         name, rest = command_name(simple.words)
         if name == 'find' and any(apply_patch_args(words) is not None for words in find_exec(rest)):
             found.append((None, directory))
             continue
         args = apply_patch_args(simple.words)
-        if args is None:
-            if has_patch and hidden_command(simple.words):
-                found.append((None, directory))
+        if args is None or len(args) > 1:
             continue
-        if len(args) > 1:
+        if args:
+            texts = args
+        elif simple.herestrings:
+            texts = simple.herestrings[-1:]
+        elif simple.heredoc and not simple.inputs and not simple.piped:
+            fed.add(directory)
             continue
-        if args or simple.herestrings:
-            text = args[0] if args else simple.herestrings[-1]
-            if re.search('[$`' + MARK + ']', text):
-                if literal is None:
-                    literal = literal_words(bash.stripped).union(
-                        *(literal_words(script) for script in map(nested_script, (c.words for c in bash.commands))
-                          if script))
-                text = text if MARK not in text and text in literal else None
-        elif simple.docs and not simple.inputs and not simple.piped:
-            text = heredoc_text(bash.stdin_doc(simple))
         else:
-            text = None
-        found.append((text, directory))
+            texts = [None]
+        found += [(None if text is None or UNSEEN_TEXT.search(text) else text, directory) for text in texts]
+    if fed:
+        directory = next(iter(fed)) if len(fed) == 1 else None
+        bodies = [body if quoted or not UNSEEN_TEXT.search(body) else None
+                  for quoted, body in bash.heredocs if PATCH_BEGIN in body]
+        found += [(body, directory) for body in bodies or [None]]
     return found
+
+
+def unmatched_patch(bash, found):
+    """В команде больше *** Begin Patch, чем в судимых текстах found, которые есть в ней дословно: часть
+    патча хук не сопоставил с вызовом apply_patch (другой запускатель, нераспознанный heredoc, текст из
+    кавычек и экранирования)."""
+    total = bash.command.count(PATCH_BEGIN)
+    texts = [text for text, _ in found if text and PATCH_BEGIN in text]
+    if len(texts) > total:
+        return True
+    return sum(text.count(PATCH_BEGIN) for text in texts if text in bash.command) < total
 
 
 def shell_patch_verdict(hook_name, phases, bash, cwd):
     """Решение по вызовам apply_patch в Bash-команде: видимый патч — как инструмент apply_patch
-    (patch_verdict), невидимый или в неизвестном каталоге — отказ; None — вызовов нет или все проходят."""
+    (patch_verdict); невидимый, в неизвестном каталоге или не сопоставленный с вызовом (unmatched_patch) —
+    отказ, как и не уложившаяся в бюджет проверка команды с *** Begin Patch; None — вызовов нет или все
+    проходят."""
     def verdicts():
-        for text, directory in shell_patches(bash, cwd):
-            if text is None or directory is None:
-                yield 'deny', SHELL_PATCH_UNSEEN
-                return
-            yield patch_verdict(hook_name, phases, text, directory)
-    return combined(verdicts())
+        found = shell_patches(bash, cwd)
+        if any(text is None or directory is None for text, directory in found):
+            return [('deny', SHELL_PATCH_UNSEEN)]
+        if unmatched_patch(bash, found):
+            return [('deny', SHELL_PATCH_UNMATCHED)]
+        return (patch_verdict(hook_name, phases, text, directory) for text, directory in found)
+    if PATCH_BEGIN not in bash.command:
+        return combined(verdicts())
+    with deny_on_timeout(SHELL_PATCH_UNMATCHED):
+        return deny_on_timeout.settle(combined(verdicts()))

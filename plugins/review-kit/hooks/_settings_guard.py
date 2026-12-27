@@ -32,12 +32,12 @@ import subprocess
 import time
 
 from _common import (
-    CONFIG_NAME, COPIERS, EXPANDING, FILE_TOOLS, FIND_EXEC, INTERPRETERS, MARK, MAX_READ, REMOTE_TARGET,
+    CONFIG_NAME, COPIERS, FILE_TOOLS, FIND_EXEC, INTERPRETERS, MARK, MAX_READ, REMOTE_TARGET,
     SHELL_KEYWORDS, SHELLS, TAR_NAMES, VALUE_OPTIONS, WRITE_HINT, BashText, OverBudget, Simple, SlowRegex,
     TooLarge, applied_edit, command_name, command_options, copy_parts, curl_outputs, edit_pairs, expand_home,
     expand_known, file_path_of, find_exec, git_subcommand, git_toplevel, nested_script, option_values,
-    parse_options, project_root, read_budgeted, read_text, resolve_in, tar_extract, text_of, time_budget, unwrap,
-    unzip_extract, walk, within, wget_outputs,
+    parse_options, project_root, read_budgeted, read_text, resolve_in, script_logs, tar_extract, text_of,
+    time_budget, unwrap, unzip_extract, walk, within, wget_outputs,
 )
 from _sed import apply_sed, perl_inplace, sed_commands, sed_reads_only, sed_script_and_files, sed_script_writes
 
@@ -78,6 +78,11 @@ GIT_PLUGIN_CHANGERS = {'checkout', 'switch', 'reset', 'restore', 'stash', 'apply
 REMOVERS = {'rm', 'rmdir', 'unlink', 'shred', 'truncate'}
 UNKNOWN_NAME = set('*?[{$`' + MARK)  # имя по маске или из подстановки
 UNKNOWN_PART = re.compile('[$`' + MARK + ']')
+# ${X:-слово}, ${X-слово}, ${X:=слово}, ${X:+слово}: путь — «слово» или значение X (см. unknown_path).
+DEFAULT_FORM = re.compile(r'\$\{(\w+):?([-=+])([^{}]*)\}')
+CODEX_HOME_VARIABLE = re.compile(r'\$\{?CODEX_HOME\b')
+# Упоминание в команде охраняемых каталогов: путь из подстановки может оказаться ими.
+PATH_MENTION = re.compile(r'\.claude\b|\.codex\b|codex_home|claude_config_dir')
 GLOB = re.compile(r'[*?\[{]')
 GIT_GLOB = re.compile(r'[*?\[]')  # маска в путях git: «{» — часть ревизии (@{-1}, HEAD@{1}, x^{commit})
 SETTINGS_NAME = 'settings*.json'
@@ -728,9 +733,15 @@ def codex_home_spellings():
     return tuple(path.rstrip('/').lower() for path in spellings if path.strip('/'))
 
 
+def codex_tmp():
+    """$CODEX_HOME/.tmp: в его marketplaces Codex держит локальные копии каталогов плагинов."""
+    return os.path.join(codex_home(), '.tmp')
+
+
 def plugin_dirs():
-    """Каталоги плагинов Claude Code и Codex: у обоих установленный review-kit — cache/<каталог>/review-kit."""
-    dirs = {os.path.realpath(expand_home('~/.claude/plugins')), os.path.join(codex_home(), 'plugins')}
+    """Каталоги плагинов Claude Code и Codex: у обоих установленный review-kit — cache/<каталог>/review-kit;
+    у Codex ещё $CODEX_HOME/.tmp, где из него охраняются только marketplaces (см. plugin_area)."""
+    dirs = {os.path.realpath(expand_home('~/.claude/plugins')), os.path.join(codex_home(), 'plugins'), codex_tmp()}
     if config_dir():
         dirs.add(os.path.join(config_dir(), 'plugins'))
     return dirs
@@ -749,9 +760,10 @@ def has_review_kit(directory):
         return False
 
 
-# В каталоге маркетплейса с review-kit защищены его плагин и описание маркетплейса; другие плагины
-# того же маркетплейса — нет (ask).
-MARKETPLACE_GUARDED = (('plugins', PLUGIN_NAME), ('.claude-plugin', 'marketplace.json'))
+# В каталоге маркетплейса с review-kit защищены его плагин и описание маркетплейса (у Claude Code и у
+# Codex); другие плагины того же маркетплейса — нет (ask).
+MARKETPLACE_GUARDED = (('plugins', PLUGIN_NAME), ('.claude-plugin', 'marketplace.json'),
+                       ('.agents', 'plugins', 'marketplace.json'))
 
 
 def plugin_area(path, dirs):
@@ -766,6 +778,8 @@ def plugin_area(path, dirs):
             continue
         parts = [] if path == directory else os.path.relpath(path, directory).split(os.sep)
         lowered = [part.lower() for part in parts]
+        if parts and lowered[0] != 'marketplaces' and directory == codex_tmp():
+            continue  # остальное в $CODEX_HOME/.tmp — не плагины
         if not parts or lowered[0] in PLUGIN_REGISTRY:
             return 'plugin'
         if lowered[0] not in ('cache', 'marketplaces'):
@@ -798,8 +812,8 @@ def plugin_critical(directory):
     for catalog in list_dirs(os.path.join(directory, 'marketplaces')):
         plugins = os.path.join(catalog, 'plugins')
         if has_review_kit(plugins):
-            paths += [catalog, plugins, os.path.join(catalog, '.claude-plugin'),
-                      os.path.join(catalog, '.claude-plugin', 'marketplace.json')]
+            paths += [catalog, plugins] + [os.path.join(catalog, *guarded[:end]) for guarded in MARKETPLACE_GUARDED[1:]
+                                           for end in range(1, len(guarded) + 1)]
             trees += [p for p in list_dirs(plugins) if os.path.basename(p).lower() == PLUGIN_NAME]
     for tree in trees:
         for base, dirs, files in os.walk(tree):
@@ -1208,7 +1222,7 @@ class ClaudeGuard:
         if (CONFIG_NAME in lowered or CONFIG_NAME in vocabulary) \
                 and not all(reads_only(c.words) and not c.outputs for c in commands):
             self.verdicts.append(('deny', 'config'))
-        if self.bash.unresolved():
+        if self.bash.unparsed_heredoc:
             self.verdicts.append(('ask', 'heredoc'))
         in_claude, previous, stack, inherited = False, False, [], None
         try:
@@ -1234,9 +1248,12 @@ class ClaudeGuard:
 
     def links_named(self, commands):
         """Слово команды — файл с несколькими жёсткими ссылками: запись в него может быть записью в
-        охраняемый файл (linked_target), даже если ни одного слова-признака в команде нет."""
-        for word in [w for c in commands for w in c.words + c.outputs][:MAX_EXPAND]:
-            path = resolve_in(word, self.cwd) if not UNKNOWN_PART.search(word) else None
+        охраняемый файл (linked_target), даже если ни одного слова-признака в команде нет. Путь — от
+        каталога, где идёт команда (cd notes && …), в том числе значение после = (dd of=…)."""
+        words = [(w, cwd or self.cwd) for c, cwd in walk(commands, self.cwd) for w in c.words + c.outputs]
+        words += [(w.split('=', 1)[1], cwd) for w, cwd in words if '=' in w]
+        for word, cwd in words[:MAX_EXPAND]:
+            path = resolve_in(word, cwd) if not UNKNOWN_PART.search(word) else None
             try:
                 if path and os.stat(path).st_nlink > 1 and os.path.isfile(path):
                     return True
@@ -1251,10 +1268,12 @@ class ClaudeGuard:
         phrase = None if disabled else self.phrase(simple, name, args)
         if disabled or phrase:
             self.verdicts.append(('deny', disabled) if disabled else phrase)
-        stdin = self.heredoc_content(simple) if simple.heredoc \
+        stdin = Content('text', '\n'.join(self.bash.bodies)) if simple.heredoc \
             else Content('text', '\n'.join(simple.herestrings)) if simple.herestrings \
             else files_content(simple.inputs, cwd) if simple.inputs else inherited
         output = self.output(name, args, stdin, simple, cwd)
+        for target in script_logs(simple.words):  # журнал script: что выведет код, не видно
+            self.write(target, cwd, in_claude, Content('producer', 'script'))
         for target in simple.outputs:
             content = Content('producer', 'stderr') if target in simple.streams else output
             self.write(target, cwd, in_claude, content, append=target in simple.appends)
@@ -1285,23 +1304,15 @@ class ClaudeGuard:
                     self.write(arg[3:], cwd, in_claude, Content('producer', 'dd'))
         elif name in REMOVERS:
             for operand in command_options(name, [name] + args)[1]:
-                self.remove(operand, cwd, in_claude)
+                # truncate и shred меняют содержимое: через жёсткую ссылку — содержимое охраняемого файла.
+                absolute = resolve_in(operand, cwd) if name in ('truncate', 'shred') else None
+                self.remove((absolute and linked_target(absolute, self.cwd)) or operand, cwd, in_claude)
         elif name == 'find':
             self.find(args, cwd, in_claude)
         elif name in INTERPRETERS:
             self.interpreter(name, args, stdin, cwd, in_claude)
         self.unmodeled(simple, name, args, cwd)
         return output
-
-    def heredoc_content(self, simple):
-        """Что команда читает из heredoc: тело (последний <<); не видно, если тела нет или под меткой без
-        кавычек в нём подстановка."""
-        doc = self.bash.stdin_doc(simple)
-        if doc is None or doc.body is None:
-            return Content('producer', 'heredoc')
-        if not doc.quoted and EXPANDING.search(doc.body):
-            return Content('producer', doc.body)
-        return Content('text', doc.body)
 
     def phrase(self, simple, name, args):
         """Текстовая страховка (см. plugin_phrase) для простой команды, которую хук не узнал как Claude
@@ -1314,7 +1325,7 @@ class ClaudeGuard:
             return None
         texts = [' '.join(simple.words)]
         if (simple.heredoc or simple.herestrings) and name not in SHELLS and name not in ('tee', 'sponge'):
-            texts += simple.herestrings + self.bash.bodies_of(simple)
+            texts += simple.herestrings + (self.bash.bodies if simple.heredoc else [])
         if name in ('python', 'python3'):
             texts = [' '.join(without_prints(word) for word in simple.words)] + [without_prints(t) for t in texts[1:]]
         return plugin_phrase('\n'.join(texts), self.other_plugins)
@@ -1394,6 +1405,8 @@ class ClaudeGuard:
         """Запись в word: что она задевает и, для настроек, что в них окажется. Жёсткая ссылка на
         охраняемый файл — запись в него (linked_target)."""
         absolute = resolve_in(word, cwd)
+        if absolute is None and self.unknown_path(word, cwd, lambda w: self.write(w, cwd, in_claude, content, append)):
+            return
         linked = linked_target(absolute, self.cwd) if absolute else None
         if linked:
             word = absolute = linked
@@ -1416,6 +1429,41 @@ class ClaudeGuard:
                 before = self.written.get(absolute, Content('files', [absolute]))
                 content = Content('sed', content.value[:2] + (before,))
             self.written[absolute] = content
+
+    def unknown_path(self, word, cwd, judge, removing=False):
+        """Путь, который resolve_in не знает (подстановка, переменная): True — суд вынесен. ${X:-слово}
+        (а также -, =, +) судится judge дважды: со «словом» и с ${X}. Отказ: $CODEX_HOME, которого нет в
+        окружении хука; подстановка в имени в .codex или $CODEX_HOME; config.toml, <имя>.config.toml,
+        settings*.json или файл исключений в каталоге из подстановки; путь целиком из подстановки, когда
+        команда упоминает .codex, .claude, $CODEX_HOME или $CLAUDE_CONFIG_DIR, — при удалении всегда, при
+        записи — если и имя из подстановки (запись в "$TMP"/s.json настроек не задевает)."""
+        if DEFAULT_FORM.search(word):
+            judge(DEFAULT_FORM.sub(lambda match: match.group(3), word))
+            judge(DEFAULT_FORM.sub(lambda match: '${' + match.group(1) + '}', word))
+            return True
+        path = expand_known(word, cwd) or word
+        if CODEX_HOME_VARIABLE.search(path) and not os.environ.get('CODEX_HOME'):
+            self.verdicts.append(('deny', 'unknown-path'))
+            return True
+        parts = os.path.normpath(expand_home(path)).split('/')
+        first = next((i for i, part in enumerate(parts) if UNKNOWN_PART.search(part)), None)
+        if first is None:
+            return False
+        prefix = '/'.join(parts[:first]) or ('/' if first else '')
+        base = resolve_in(prefix, cwd) if prefix else None
+        name = parts[-1].lower()
+        codex_base = bool(base) and (os.path.basename(base).lower() == '.codex'
+                                     or os.path.realpath(base) == codex_home())
+        named = set(PATH_MENTION.findall(self.bash.command.lower()))
+        codex_named = bool(named & {'.codex', 'codex_home'})
+        literal_name = not UNKNOWN_PART.search(name)
+        if (codex_base and first == len(parts) - 1) or (literal_name and (
+                (codex_named and (name == CODEX_CONFIG or name.endswith('.' + CODEX_CONFIG)))
+                or (named and (name == CONFIG_NAME or fnmatch.fnmatch(name, SETTINGS_NAME))))) \
+                or (named and base in (None, '/') and (removing or not literal_name)):
+            self.verdicts.append(('deny', 'unknown-path'))
+            return True
+        return False
 
     def claude_target(self, word, absolute, in_claude):
         """Что в .claude задевает запись: config, settings, mask, dir или None.
@@ -1597,6 +1645,8 @@ class ClaudeGuard:
         review-kit; маска или подстановка, которая может их задеть."""
         absolute = resolve_in(word, cwd)
         if absolute is None:
+            if self.unknown_path(word, cwd, lambda w: self.remove(w, cwd, in_claude), removing=True):
+                return
             if is_claude_dir(word) or (in_claude and is_relative(word) and mask_hits(word, True, True)):
                 self.verdicts.append(('deny', 'dir' if is_claude_dir(word) else 'mask'))
             else:
@@ -2697,10 +2747,11 @@ CODEX_PLUGIN_REASON = (
     'почему — он решит сам.'
 )
 HEREDOC_REASON = (
-    'В команде есть <<, для которого хук не нашёл тела так, как его прочитает bash (нет слова-метки или '
-    'строки, равной метке, до конца команды): что получит команда, не видно, а она задевает .claude, '
-    'настройки или плагины. Поэтому команда отклонена. Закрой heredoc строкой-меткой или запиши файл '
-    'через Write или Edit.'
+    'В команде есть heredoc с меткой, которую хук не разбирает, или без строки-метки до конца команды. Хук '
+    "понимает только простую метку из букв, цифр и _ (<<EOF, <<'EOF', <<\"EOF\") и тело до строки, равной "
+    "ей; <<\\EOF, <<E'O'P, <<E-P, << в $((…)) или ${…} он не разбирает. Что получит команда, не видно, а "
+    'она задевает .claude, настройки или плагины. Поэтому команда отклонена: возьми простую метку и закрой '
+    'heredoc или запиши файл через Write или Edit.'
 )
 CODEX_MASK_REASON = (
     'Команда меняет или удаляет файл в .codex проекта или в ~/.codex ($CODEX_HOME), имя которого задано '
@@ -2708,12 +2759,21 @@ CODEX_MASK_REASON = (
     '<имя>.config.toml): так можно выключить хуки review-kit. Назови файл явно или правь его через Write '
     'или Edit.'
 )
+UNKNOWN_PATH_REASON = (
+    'Команда пишет или удаляет путь из подстановки или переменной ($(…), `…`, $X, ${X:-…}), а он может '
+    'оказаться настройками Claude Code или Codex или файлом исключений: имя из подстановки в .codex или '
+    '$CODEX_HOME, config.toml, <имя>.config.toml, settings*.json или third-party-guard.json в каталоге из '
+    'подстановки или путь целиком из подстановки, когда команда упоминает .claude, .codex, $CODEX_HOME или '
+    '$CLAUDE_CONFIG_DIR, либо $CODEX_HOME, который в окружении хука не задан. Хук не видит, куда уйдёт '
+    'запись, поэтому команда отклонена. Назови путь явно или правь файл через Write или Edit.'
+)
 LINK_REASON = (
     'Команда делает жёсткую ссылку (ln без -s, cp -l, rsync --link-dest) на файл исключений, настройки '
     'Claude Code или Codex или файл установленного review-kit: правка ссылки меняет сам файл в обход '
     'проверки. Поэтому команда отклонена; если нужна копия, сделай обычную (cp без -l).'
 )
 REASONS = {'heredoc': HEREDOC_REASON, 'codex-mask': CODEX_MASK_REASON, 'link': LINK_REASON,
+           'unknown-path': UNKNOWN_PATH_REASON,
            'dir': DIR_REASON, 'mask': MASK_REASON, 'switch': SWITCH_REASON, 'unclear': SWITCH_ASK_REASON,
            'codex-switch': CODEX_SWITCH_REASON, 'codex-unclear': CODEX_UNCLEAR_REASON,
            'codex-plugin': CODEX_PLUGIN_REASON,
