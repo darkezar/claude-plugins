@@ -1428,3 +1428,80 @@ class EnvironmentSwitchTest(HomeCase):
                        self.bash("grep -rn THIRD_PARTY_GUARD=off README.md"), self.edit(".env", "A=1", "A=2")):
             with self.subTest(result=result):
                 self.assertIsNone(result)
+
+
+# ---------- ревью №9 ----------
+
+class LineJoinParseTest(HomeCase):
+    """Разбор команды склеивает строки, как bash: \\ с переводом строки не прячет цель записи (R9-I1)."""
+
+    def setUp(self):
+        super().setUp()
+        self.put(".claude/settings.json", "{}\n")
+        self.put("src/a.txt", "x\n")
+
+    def test_joined_targets_are_judged(self):
+        for command in (f"echo '{HOOKS_OFF}' > {LINE_JOIN} .claude/settings.json",
+                        f"echo '{HOOKS_OFF}' > .claude/{LINE_JOIN}settings.json",
+                        f"echo 'THIRD_PARTY_GUARD=off' >> {LINE_JOIN}.env",
+                        f"echo 'THIRD_PARTY_GUARD=off' >> .{LINE_JOIN}env",
+                        f"rm -rf {LINE_JOIN} .claude", f"rm -rf .cla{LINE_JOIN}ude", f"# x {LINE_JOIN}rm -rf .claude"):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+        with mock.patch.object(self, "guard", package_manager):
+            self.assertDenied(self.bash(f"curl -o {LINE_JOIN} www/js_library/jquery.min.js {JQUERY_URL}"))
+
+    def test_joined_ordinary_commands_pass(self):
+        for guard in (third_party, package_manager):
+            for command in (f"grep -rn '*** Begin Patch' {LINE_JOIN} src/", f"ls {LINE_JOIN} -la src/",
+                            f"cat > notes.txt <<'EOF'\na {LINE_JOIN}b\nEOF"):
+                with self.subTest(command=command, guard=guard.__name__), mock.patch.object(self, "guard", guard):
+                    self.assertIsNone(self.bash(command))
+
+    def test_join_after_possibly_quoted_hash_is_denied(self):
+        # # в кавычках — не комментарий: bash склеит строки, а хук принял бы # за комментарий.
+        for command in (f'rm -rf " #" {LINE_JOIN} .claude', f"rm -rf ' #' {LINE_JOIN} .claude",
+                        f'rm -rf "a\n #" {LINE_JOIN} .claude', f'echo "a #b" && rm -rf {LINE_JOIN} .claude',
+                        f"echo '{HOOKS_OFF}' ' #' > {LINE_JOIN}.claude/settings.json",
+                        f"echo ' #' 'THIRD_PARTY_GUARD=off' >> {LINE_JOIN} .env",
+                        f"echo ' #' 'export THIRD_PARTY_GUARD=off' >> {LINE_JOIN} ~/.bashrc"):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+        for command in (f'echo "a #b" {LINE_JOIN} c', f"ls # list {LINE_JOIN}\n-la",
+                        f'echo "# Title" > notes.md && ls {LINE_JOIN} -la'):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+
+class EnvironmentSwitchFormsTest(HomeCase):
+    """Выключатель с хвостом команды, новые файлы автозапуска и комментарии (R9-I2, R9-W1)."""
+
+    def test_switch_followed_by_shell_operator_is_denied(self):
+        for line in ("export THIRD_PARTY_GUARD=off;", "export THIRD_PARTY_GUARD=off; export A=1",
+                     "export THIRD_PARTY_GUARD=off&&true", "export THIRD_PARTY_GUARD=off||true",
+                     "(export THIRD_PARTY_GUARD=off)"):
+            with self.subTest(line=line):
+                self.assertDenied(self.bash(f"echo '{line}' >> ~/.bashrc"))
+        self.assertDenied(self.write(".env", "THIRD_PARTY_GUARD=off;\n"))
+
+    def test_more_startup_files_are_guarded(self):
+        home = self.outside.name
+        for path, text in ((f"{home}/.bash_aliases", "export THIRD_PARTY_GUARD=off\n"),
+                           (f"{home}/.zlogin", "export THIRD_PARTY_GUARD=off\n"),
+                           (f"{home}/.xprofile", "export THIRD_PARTY_GUARD=off\n"),
+                           (f"{home}/.pam_environment", "THIRD_PARTY_GUARD DEFAULT=off\n"),
+                           ("/etc/profile", "export THIRD_PARTY_GUARD=off\n"),
+                           ("/etc/bash.bashrc", "export THIRD_PARTY_GUARD=off\n"),
+                           ("/etc/profile.d/x.sh", "export THIRD_PARTY_GUARD=off\n"),
+                           (f"{home}/.bashrc.d/x", "export THIRD_PARTY_GUARD=off\n"),
+                           (f"{home}/.config/fish/conf.d/x.fish", "set -gx THIRD_PARTY_GUARD off\n"),
+                           (f"{home}/.config/environment.d/x.conf", "THIRD_PARTY_GUARD=off\n")):
+            with self.subTest(path=path):
+                self.assertDenied(self.run_hook("Write", {"file_path": path, "content": text}))
+        self.assertDenied(self.bash("echo 'export THIRD_PARTY_GUARD=off' > ~/.bashrc.d/x.sh"))
+        self.assertIsNone(self.run_hook("Write", {"file_path": f"{home}/.config/fish/conf.d/x.txt",
+                                                  "content": "set -gx THIRD_PARTY_GUARD off\n"}))
+
+    def test_commented_switch_is_not_a_switch(self):
+        self.assertIsNone(self.write(".env.example", "# THIRD_PARTY_GUARD=off\nA=1\n"))
+        self.assertIsNone(self.bash("echo '  # THIRD_PARTY_GUARD=off' >> .env.example"))

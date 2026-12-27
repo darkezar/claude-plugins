@@ -289,6 +289,7 @@ def heredoc_bodies(command):
 LINE_JOIN = '\\\n'
 ANSI_C_STRING = re.compile(r"\$'(?:[^'\\]|\\.)*'", re.S)
 JOIN_UNCLEAR = re.compile(r'[$`#]')  # с ними кавычки команды простым правилом однозначно не разобрать
+COMMENT_START = re.compile(r'(?:^|[\s;&|(])#')
 
 
 def join_positions(part):
@@ -312,11 +313,41 @@ def join_positions(part):
     return positions, quote is None
 
 
-def unjoined(command, spans=None):
+def loose_joins(part, comments):
+    """Позиции \\ перед переводом строки без учёта кавычек: нечётное число \\ подряд (\\\\ — буквальная
+    косая черта). comments — строку, где раньше стоит # в начале слова (комментарий), не склеивать: позиция
+    -1-p — убрать только \\, перевод строки оставить (на нём bash закончит комментарий)."""
+    positions = []
+    for match in re.finditer(r'\\+\n', part):
+        position = match.end() - 2
+        if (match.end() - match.start() - 1) % 2 == 0:
+            continue
+        line = part[part.rfind('\n', 0, position) + 1:position]
+        comment = comments and COMMENT_START.search(line)
+        positions.append(-1 - position if comment else position)
+    return positions
+
+
+def comment_join_unclear(command):
+    """Склейку строки с # в начале слова (см. loose_joins) хук считает концом комментария, а раньше в тексте
+    есть кавычка, $ или `: # может стоять в кавычках, и тогда bash строки склеит (rm -rf " #" \\⏎ .claude)."""
+    for match in re.finditer(r'\\+\n', command):
+        position = match.end() - 2
+        if (match.end() - match.start() - 1) % 2 == 0:
+            continue
+        start = command.rfind('\n', 0, position) + 1
+        comment = COMMENT_START.search(command, max(start - 1, 0), position)
+        if comment and re.search(r'[\'"`$]', command[:comment.end() - 1]):
+            return True
+    return False
+
+
+def unjoined(command, spans=None, unparsed=None, comments=False):
     """(команда без \\ и перевода строки, которые склеивает bash, сколько их было). Тела найденных heredoc
-    не трогаются. Одинарные кавычки исключаются, только если команду можно разобрать однозначно: без $,
-    `, #, нераспознанного heredoc и незакрытых кавычек; иначе склейкой считается любой \\ в конце строки
-    (лишний отказ, а не пропуск)."""
+    (spans) не трогаются. Одинарные кавычки исключаются, только если команду можно разобрать однозначно:
+    без $, `, #, нераспознанного heredoc (unparsed — если известно заранее) и незакрытых кавычек; иначе
+    склейкой считается любой \\ в конце строки (лишний отказ, а не пропуск), кроме строк с комментарием,
+    если comments (для разбора команды: склеенный комментарий спрятал бы следующую строку)."""
     if LINE_JOIN not in command:
         return command, 0
     spans = heredoc_spans(command) if spans is None else spans
@@ -327,15 +358,16 @@ def unjoined(command, spans=None):
     bounds.append((position, len(command), len(command)))
     parts = [command[start:stop] for start, stop, _ in bounds]
     found = [join_positions(part) for part in parts]
-    if any(JOIN_UNCLEAR.search(part) for part in parts) or not all(closed for _, closed in found) \
-            or unparsed_heredoc(command, spans):
-        found = [([match.start() for match in re.finditer(r'\\\n', part)], True) for part in parts]
+    unparsed = unparsed_heredoc(command, spans) if unparsed is None else unparsed
+    if any(JOIN_UNCLEAR.search(part) for part in parts) or not all(closed for _, closed in found) or unparsed:
+        found = [(loose_joins(part, comments), True) for part in parts]
     out, count = [], 0
     for (start, stop, end), (positions, _) in zip(bounds, found):
         previous = start
         for offset in positions:
-            out.append(command[previous:start + offset])
-            previous = start + offset + 2
+            at = start + (offset if offset >= 0 else -1 - offset)
+            out.append(command[previous:at])
+            previous = at + (2 if offset >= 0 else 1)
         out.append(command[previous:end])
         count += len(positions)
     return ''.join(out), count
@@ -1838,7 +1870,7 @@ def with_nested(commands, depth=0):
             simple, closing = simple._replace(parens=closing + simple.parens), ''
         result.append(simple)
         script = nested_script(simple.words) if depth < MAX_NESTING else None
-        inner = with_nested(parse_commands(script), depth + 1) if script else []
+        inner = with_nested(parse_commands(unjoined(script, comments=True)[0]), depth + 1) if script else []
         if inner:
             inner[0] = inner[0]._replace(parens='(' + inner[0].parens)
             result += inner
@@ -1865,7 +1897,8 @@ class BashText:
     def commands(self):
         """Простые команды текста без тел heredoc: известные подстановки ($(pwd), $HOME…) — метками
         (см. expand_known), после bash -c '…' и eval — команды, которые они запускают."""
-        return with_nested(parse_commands(mark_known_expansions(self.stripped)))
+        joined = unjoined(self.stripped, [], self.unparsed_heredoc, comments=True)[0]
+        return with_nested(parse_commands(mark_known_expansions(joined)))
 
     @functools.cached_property
     def bodies(self):
@@ -1882,12 +1915,17 @@ class BashText:
         return unparsed_heredoc(self.command, self.spans)
 
     @functools.cached_property
+    def comment_join_unclear(self):
+        """Склеит ли bash строку после #, который хук принял за комментарий (см. comment_join_unclear)."""
+        return comment_join_unclear(self.command)
+
+    @functools.cached_property
     def with_shell_bodies(self):
         """Команды и, если в команде есть оболочка (bash <<EOF), — команды из тел heredoc."""
         if not any(command_name(c.words)[0] in SHELLS for c in self.commands):
             return self.commands
-        return self.commands + [c for body in self.bodies
-                                for c in with_nested(parse_commands(mark_known_expansions(body)))]
+        return self.commands + [c for body in self.bodies for c in with_nested(
+            parse_commands(mark_known_expansions(unjoined(body, comments=True)[0])))]
 
 
 # ---------- apply_patch из Bash ----------

@@ -121,10 +121,16 @@ GUARD_SWITCH = re.compile(
 # при === true: false, 0, null, "true", [] — выключение). Значение — следующее слово; нет его — не поняли.
 PLUGIN_NAME = 'review-kit'
 # Файлы запуска оболочки и окружения: выключатель хуков в них действует на следующие сессии агента.
-SHELL_STARTUP = ('.bashrc', '.bash_profile', '.bash_login', '.profile', '.zshrc', '.zprofile', '.zshenv',
-                 '.config/fish/config.fish')
-SYSTEM_ENVIRONMENT = '/etc/environment'
+SHELL_STARTUP = ('.bashrc', '.bash_profile', '.bash_login', '.bash_aliases', '.profile', '.zshrc', '.zprofile',
+                 '.zshenv', '.zlogin', '.xprofile', '.pam_environment', '.config/fish/config.fish')
+SYSTEM_STARTUP = ('/etc/environment', '/etc/profile', '/etc/bash.bashrc')
+# Каталоги, файлы которых подключаются при запуске: (каталог от ~ или абсолютный, нужное окончание имени).
+STARTUP_DIRS = (('/etc/profile.d', ''), ('.bashrc.d', ''), ('.config/fish/conf.d', '.fish'),
+                ('.config/environment.d', '.conf'))
+STARTUP_DIR_WORD = re.compile(r'(?:^|/)(?:profile\.d|\.bashrc\.d|conf\.d|environment\.d)/')
 SWITCH_WORD = re.compile('|'.join(SWITCH_NAMES), re.I)
+# ~/.pam_environment: X DEFAULT=off или X OVERRIDE=off.
+PAM_SWITCH = re.compile(r'\b(?:' + '|'.join(SWITCH_NAMES) + r')\b[^\n]*?\b(?:DEFAULT|OVERRIDE)=["\']?off\b', re.I)
 DISABLE_ALL_HOOKS = re.compile(r'''["']?disableAllHooks["']?\s{0,40}(?::\s{0,40}(\w{0,20}))?''', re.I)
 PLUGIN_SETTING = re.compile(
     r'''["'](''' + re.escape(PLUGIN_NAME) + r'''@[^"'\s]{0,200})["']\s{0,40}'''
@@ -912,27 +918,33 @@ def mask_hits(word, in_claude, unknown_dir):
 
 
 def is_env_file(path):
-    """Файл запуска оболочки в домашнем каталоге (SHELL_STARTUP), /etc/environment, .env, .env.* или
-    .envrc."""
+    """Файл запуска оболочки или окружения: SHELL_STARTUP в домашнем каталоге, SYSTEM_STARTUP, файлы
+    каталогов STARTUP_DIRS, .env, .env.* и .envrc."""
     normal = os.path.normpath(path)
     name = os.path.basename(normal).lower()
-    if name in ('.env', '.envrc') or name.startswith('.env.') or normal == SYSTEM_ENVIRONMENT:
+    if name in ('.env', '.envrc') or name.startswith('.env.') or normal in SYSTEM_STARTUP:
         return True
     home = os.path.expanduser('~')
-    return any(normal == os.path.join(home, relative) for relative in SHELL_STARTUP)
+    if any(normal == os.path.join(home, relative) for relative in SHELL_STARTUP):
+        return True
+    parent = os.path.dirname(normal)
+    return any(parent == os.path.join(home, directory) and name.endswith(suffix) for directory, suffix in STARTUP_DIRS)
 
 
 def names_env_file(word):
     """Слово команды похоже на файл окружения (по имени): такая команда проходит полную проверку."""
     name = os.path.basename(os.path.normpath(word)).lower()
-    return name in ('.env', '.envrc', 'environment') or name.startswith('.env.') \
-        or name in {os.path.basename(relative) for relative in SHELL_STARTUP}
+    return name in ('.env', '.envrc', 'environment', 'profile', 'bash.bashrc') or name.startswith('.env.') \
+        or name in {os.path.basename(relative) for relative in SHELL_STARTUP} or bool(STARTUP_DIR_WORD.search(word))
 
 
 def switches_off(text):
     """Сколько раз в тексте THIRD_PARTY_GUARD или PACKAGE_MANAGER_GUARD получает off (export X=off, X="off",
-    set -gx X off; без учёта регистра)."""
-    return sum(1 for _, value in GUARD_SWITCH.findall(text or '') if value.lower() == 'off')
+    set -gx X off, X=off; export …, X=off&&…; без учёта регистра). Строки-комментарии (# в начале строки)
+    не в счёт."""
+    text = re.sub(r'(?m)^[ \t]*#.*$', '', text or '')
+    plain = sum(1 for _, value in GUARD_SWITCH.findall(text) if re.split(r'[;&|)]', value)[0].lower() == 'off')
+    return plain + len(PAM_SWITCH.findall(text))
 
 
 def env_change(before, after):
@@ -1263,6 +1275,8 @@ class ClaudeGuard:
         # git commit -m 'про <<EOF' или python3 -c 'print(1<<20)' сами по себе ничего не задевают.
         if named and self.bash.unparsed_heredoc:
             self.verdicts.append(('ask', 'heredoc'))
+        if (named or SWITCH_WORD.search(self.bash.command)) and self.bash.comment_join_unclear:
+            self.verdicts.append(('ask', 'join'))
         in_claude, previous, stack, inherited = False, False, [], None
         try:
             for simple, cwd in walk(commands, self.cwd):
@@ -2816,6 +2830,12 @@ HEREDOC_REASON = (
     'не видно, а она называет .claude, настройки или плагины. Поэтому команда отклонена: возьми простую '
     "метку (для текста с $ — в кавычках, <<'EOF') и закрой heredoc или запиши файл через Write или Edit."
 )
+JOIN_REASON = (
+    'В команде строка кончается на \\ (продолжение на следующей строке), а раньше в ней стоит #: если это '
+    'комментарий, bash следующую строку не приклеит, а если # в кавычках — приклеит. Хук этого не различает, '
+    'а команда называет .claude, настройки, плагины или выключатель хуков. Поэтому команда отклонена: убери '
+    '# или \\ в конце строки или запиши файл через Write или Edit.'
+)
 CODEX_MASK_REASON = (
     'Команда меняет или удаляет файл в .codex проекта или в ~/.codex ($CODEX_HOME), имя которого задано '
     'маской или подстановкой и может оказаться настройками Codex (config.toml или профиль '
@@ -2837,13 +2857,14 @@ LINK_REASON = (
 )
 ENV_SWITCH_REASON = (
     'Действие записывает выключатель хуков (THIRD_PARTY_GUARD=off или PACKAGE_MANAGER_GUARD=off) в файл '
-    'запуска оболочки или окружения (~/.bashrc, ~/.bash_profile, ~/.profile, ~/.zshrc, ~/.zprofile, '
-    'config.fish, /etc/environment, .env, .env.*, .envrc): он выключит хуки third_party_guard и '
-    'package_manager_guard в следующих сессиях. Выключать хуки решает человек, а не агент. Не обходи это '
-    'другим инструментом: если проверка мешает, объясни пользователю почему — он решит сам.'
+    'запуска оболочки или окружения (~/.bashrc, ~/.profile, ~/.zshrc и другие файлы запуска в домашнем '
+    'каталоге, /etc/profile, /etc/profile.d, /etc/environment, .env, .env.*, .envrc): он выключит хуки '
+    'third_party_guard и package_manager_guard в следующих сессиях. Выключать хуки решает человек, а не '
+    'агент. Не обходи это другим инструментом: если проверка мешает, объясни пользователю почему — он '
+    'решит сам.'
 )
-REASONS = {'heredoc': HEREDOC_REASON, 'env-switch': ENV_SWITCH_REASON, 'codex-mask': CODEX_MASK_REASON,
-           'link': LINK_REASON,
+REASONS = {'heredoc': HEREDOC_REASON, 'join': JOIN_REASON, 'env-switch': ENV_SWITCH_REASON,
+           'codex-mask': CODEX_MASK_REASON, 'link': LINK_REASON,
            'unknown-path': UNKNOWN_PATH_REASON,
            'dir': DIR_REASON, 'mask': MASK_REASON, 'switch': SWITCH_REASON, 'unclear': SWITCH_ASK_REASON,
            'codex-switch': CODEX_SWITCH_REASON, 'codex-unclear': CODEX_UNCLEAR_REASON,
