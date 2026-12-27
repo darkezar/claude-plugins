@@ -15,6 +15,8 @@ lock; в Yii2 — asset-packagist: npm-asset/*, bower-asset/*). Тогда ве�
     каталога или ~/Downloads и копию в проект файла, скачанного или распакованного в этой же
     команде, или каталога с ним (curl -o ~/x.js && cp ~/x.js public/, mv x.part x.js);
   - Bash: *.min.*, текст которого агент вводит сам (echo, printf, cat/tee с heredoc);
+  - Bash: $(…) или `…` в кавычках там, где bash вычисляет индекс массива или арифметику
+    ([[ 'a[$(…)]' -eq 0 ]], printf -v, read…): команду внутри хук не видит (_common.hidden_substitution);
   - Write/Edit/MultiEdit: минифицированный бандл (*.min.js, строки длиннее ~1000 символов
     кода) или файл с лицензионной шапкой чужой библиотеки вне node_modules/vendor.
 
@@ -68,9 +70,10 @@ def _fallback(error):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from _common import (  # noqa: E402
-        MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELLS, STYLE_EXTENSIONS, VALUE_OPTIONS, ancestors,
-        command_options, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of, git_toplevel,
-        in_vendor_dir, last_value, mark_known_expansions, parse_options, project_root, read_config, read_text,
+        MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELLS, STYLE_EXTENSIONS, SUBSTITUTION_REASON, VALUE_OPTIONS, BashText,
+        ancestors, command_options, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of,
+        git_toplevel, hidden_substitution, in_vendor_dir, last_value, mark_known_expansions, parse_options,
+        project_root, read_config, read_text,
         run_hook, shell_script, split_operators, strip_heredocs, strip_wrappers, tar_extract, text_of,
         unzip_extract, url_host, wget_outputs, within,
     )
@@ -817,6 +820,10 @@ def reason(found):
 
 
 def decide(tool_name, tool_input, cwd):
+    """Подстановка, которую bash выполнит из индекса массива или арифметики (hidden_substitution), —
+    отказ до разбора: команду внутри неё хук не видит. Иначе — находки check."""
+    if tool_name == 'Bash' and hidden_substitution(BashText(text_of(tool_input.get('command')))):
+        return 'deny', SUBSTITUTION_REASON
     found = check(tool_name, tool_input, cwd)
     return ('deny', reason(found)) if found else None
 

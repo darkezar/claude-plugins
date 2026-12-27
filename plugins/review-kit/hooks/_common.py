@@ -3,7 +3,8 @@
 Каркас PreToolUse (вход, решение, вывод, бюджет времени), корень проекта и файл исключений,
 чтение файлов, применение Edit/MultiEdit, разбор адресов, таблица опций команд и их разбор (curl,
 wget, cp, tar, unzip, git), обёртки (sudo, timeout, xargs…), bash -c и eval, известные подстановки
-($(pwd), $PWD, $HOME…), лексер Bash для third_party_guard и защиты настроек.
+($(pwd), $PWD, $HOME…), лексер Bash для third_party_guard и защиты настроек, отказ обоих хуков для
+подстановки, которую bash выполнит из индекса массива или арифметики (hidden_substitution).
 
 Модуль лежит рядом с хуками: hooks.json запускает python3 <каталог>/<хук>.py, и каталог скрипта
 уже в sys.path. Если модуль не загрузился, хук пропускает действие с причиной для агента и
@@ -1294,3 +1295,149 @@ class BashText:
             return self.commands
         return self.commands + [c for body in self.bodies
                                 for c in with_nested(parse_commands(mark_known_expansions(body)))]
+
+
+# ---------- подстановка, которую bash выполнит из текста в кавычках ----------
+# Индекс массива bash вычисляет арифметически и раскрывает в нём $(…) и `…` даже из текста в одинарных
+# кавычках: [[ 'a[$(cmd)]' -eq 0 ]], test -v, printf -v, read, let, declare, unset, (( … )), a['$(cmd)']=1,
+# ${a['$(cmd)']}. Так же он вычисляет значение переменной, попавшей в арифметику ([[ $x -eq 0 ]], $((x)),
+# ${!x}), а ${x@P} раскрывает значение как приглашение. Лексер видит там строку, а не команду; разбирать
+# это хук не берётся: такая команда — отказ (hidden_substitution).
+
+# Команды, которые вычисляют индекс в своих словах (bash 5.2: [ и test — с -v, printf — с -v). export,
+# readonly, mapfile, readarray и getopts на 5.2 индекс не вычисляют, но берут имя переменной — строже.
+INDEX_COMMANDS = frozenset({'[[', '[', 'test', 'let', 'declare', 'typeset', 'local', 'readonly', 'export',
+                            'unset', 'read', 'mapfile', 'readarray', 'wait', 'getopts'})
+# Где bash вычисляет и значения переменных (см. hidden_substitution), в команде подозрителен любой текст с $(
+# или ` — кроме слов самих [[, [ и test: [[ $x == '$(foo)' ]] — сравнение строк.
+DECLARERS = frozenset({'declare', 'typeset', 'local'})  # с -i или -n значения дальше вычисляются
+STDIN_READERS = frozenset({'read', 'mapfile', 'readarray'})  # тело heredoc — значение переменной
+TEST_COMMANDS = frozenset({'[[', '[', 'test'})
+TEST_ARITHMETIC = frozenset({'-eq', '-ne', '-lt', '-le', '-gt', '-ge', '-v'})  # [[ … ]] с ними — арифметика
+# Тело ${…} с арифметикой или раскрытием значения: ${a[…]}, ${#a[…]}, ${!x}, ${s:offset}, ${x@P}
+# (${x:-y}, ${x:=y}, ${x:+y}, ${x:?y} — не арифметика).
+PARAMETER_ARITHMETIC = re.compile(r'!|[^:]*\[|#?\w+:(?![-=+?])|.*@P$', re.S)
+UNESCAPED_BRACKET = re.compile(r'(?<!\\)\[')
+LITERAL_SUBSTITUTION = re.compile(r'\$\(|`')
+EXPANSION = re.compile(r'[$`]')
+ANSI_ESCAPE = re.compile(r'\\(?:x([0-9a-fA-F]{1,2})|([0-7]{1,3})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8}))')
+SUBSTITUTION_REASON = (
+    'В команде есть $(…) или `…` в кавычках там, где bash вычисляет индекс массива или арифметику '
+    "([[ 'a[$(…)]' -eq 0 ]], test -v, printf -v, read, let, declare, unset, (( … )), $(( … )), a['$(…)']=1, "
+    '${a[…]}, переменная со значением a[$(…)] в арифметике, ${x@P}): bash выполнит подстановку в индексе '
+    'массива, а хук её не судит, поэтому команда отклонена. Запиши действие явной командой, без подстановки '
+    'внутри индекса или арифметики.'
+)
+
+
+def ansi_decoded(word):
+    """Слово, где \\xHH, \\nnn, \\uHHHH и \\UHHHHHHHH раскрыты, как в $'…' (shlex их не раскрывает)."""
+    def char(match):
+        digits = next(group for group in match.groups() if group)
+        value = int(digits, 8 if match.group(2) else 16)
+        return chr(value) if value < 0x110000 else match.group(0)
+    return ANSI_ESCAPE.sub(char, word)
+
+
+def unquoted_text(text):
+    """Текст без того, что в одинарных кавычках и в $'…' (там bash ничего не раскрывает), и без
+    экранированных символов."""
+    out, position, size, double = [], 0, len(text), False
+    while position < size:
+        char = text[position]
+        if char == '\\':
+            position += 2
+            continue
+        if char == "'" and not double:
+            if text.endswith('$', 0, position):  # $'…': внутри \' не закрывает
+                position += 1
+                while position < size and text[position] != "'":
+                    position += 2 if text[position] == '\\' else 1
+            else:
+                end = text.find("'", position + 1)
+                position = size if end < 0 else end
+        else:
+            double = double != (char == '"')
+            out.append(char)
+        position += 1
+    return ''.join(out)
+
+
+def in_subscript(word, pattern):
+    """Есть ли в слове после «[» (не \\[) совпадение pattern. Без регулярки с .*: на слове из тысяч «[»
+    она перебирала бы его квадратично."""
+    bracket = UNESCAPED_BRACKET.search(word)
+    return bool(bracket and pattern.search(word, bracket.end()))
+
+
+def subscript_substitution(word):
+    """Индекс с $( или ` в слове: [[ 'a[$(cmd)]' -eq 0 ]]."""
+    return in_subscript(word, LITERAL_SUBSTITUTION)
+
+
+def subscript_expansion(word):
+    """Индекс с $ или ` в слове: printf -v "a[$p" — значение p bash раскроет в индексе."""
+    return in_subscript(word, EXPANSION)
+
+
+def arithmetic_text(text):
+    """Есть ли вне одинарных кавычек (( … )), $(( … )) или ${…} с арифметикой (PARAMETER_ARITHMETIC).
+    Каждое ${ ищет свою «}» один раз и разбор продолжается после неё: проход линейный."""
+    text = unquoted_text(text)
+    if '((' in text:
+        return True
+    start = text.find('${')
+    while start >= 0:
+        end = text.find('}', start)
+        if PARAMETER_ARITHMETIC.match(text, start + 2, end if end >= 0 else len(text)):
+            return True
+        if end < 0:
+            return False
+        start = text.find('${', end)
+    return False
+
+
+def evaluates(name, args):
+    """Вычисляет ли команда индекс в своих словах: INDEX_COMMANDS, printf — только с -v."""
+    if name == 'printf':
+        return bool(args) and args[0].startswith('-v')
+    return name in INDEX_COMMANDS
+
+
+def hidden_substitution(bash):
+    """Выполнит ли bash подстановку, которую хук не видит: $( или ` из текста в кавычках там, где bash
+    вычисляет индекс массива или арифметику.
+
+    Да, если слово с индексом, где $( или ` (после снятия кавычек и раскрытия $'…'), — присваивание или
+    обёртка перед командой, имя команды, слово команды из INDEX_COMMANDS или внутри [[ … ]]. Если bash в
+    команде вычисляет и значения переменных — arithmetic_text, let, declare/typeset/local с -i или -n,
+    [[ … ]] с TEST_ARITHMETIC, индекс с $ в слове команды из INDEX_COMMANDS ("a[$p") — то и любое другое
+    слово, строка <<< или тело heredoc read/mapfile с $( или `: текст может попасть в индекс через
+    переменную или вывод подстановки. Текст из файлов и окружения хук не видит.
+    """
+    commands = bash.with_shell_bodies
+    decode = ansi_decoded if "$'" in bash.command else (lambda word: word)
+
+    def has(check, words):
+        return any(check(word) or check(decode(word)) for word in words)
+
+    shell_bodies = bash.bodies if commands is not bash.commands else []
+    texts = [bash.stripped] + shell_bodies + [s for s in (nested_script(c.words) for c in commands) if s]
+    arithmetic = any(arithmetic_text(text) for text in texts)
+    others, inside_test, heredoc = [], False, False
+    for simple in commands:
+        wrappers_and_name = len(simple.words) - len(strip_wrappers(simple.words)) + 1
+        name, args = command_name(simple.words)
+        test = inside_test or name == '[['
+        inside_test = test and ']]' not in simple.words
+        words = simple.words + simple.outputs + simple.inputs + simple.herestrings
+        indexed = test or evaluates(name, args)
+        if has(subscript_substitution, words if indexed else simple.words[:wrappers_and_name]):
+            return True
+        arithmetic = arithmetic or name == 'let' or (test and not TEST_ARITHMETIC.isdisjoint(simple.words)) \
+            or (name in DECLARERS and any(a.startswith('-') and ('i' in a or 'n' in a) for a in args)) \
+            or (indexed and has(subscript_expansion, words))
+        heredoc = heredoc or (simple.heredoc and name in STDIN_READERS)
+        if not (test or name in TEST_COMMANDS):
+            others += words
+    return arithmetic and has(LITERAL_SUBSTITUTION.search, others + (bash.bodies if heredoc else []))

@@ -33,9 +33,10 @@ import time
 
 from _common import (
     CONFIG_NAME, COPIERS, FILE_TOOLS, FIND_EXEC, INTERPRETERS, MARK, MAX_READ, REMOTE_TARGET, SHELL_KEYWORDS, SHELLS,
-    TAR_NAMES, VALUE_OPTIONS, WRITE_HINT, BashText, OverBudget, Simple, SlowRegex, TooLarge, applied_edit,
-    command_name, command_options, copy_parts, curl_outputs, edit_pairs, expand_home, expand_known, file_path_of,
-    find_exec, git_subcommand, git_toplevel, nested_script, option_values, parse_options, project_root,
+    SUBSTITUTION_REASON, TAR_NAMES, VALUE_OPTIONS, WRITE_HINT, BashText, OverBudget, Simple, SlowRegex, TooLarge,
+    applied_edit, command_name, command_options, copy_parts, curl_outputs, edit_pairs, expand_home, expand_known,
+    file_path_of, find_exec, git_subcommand, git_toplevel, hidden_substitution, nested_script, option_values,
+    parse_options, project_root,
     read_budgeted, resolve_in, tar_extract, text_of, time_budget, unwrap, unzip_extract, walk, within, wget_outputs,
 )
 from _sed import apply_sed, perl_inplace, sed_commands, sed_reads_only, sed_script_and_files, sed_script_writes
@@ -2312,9 +2313,13 @@ def guard_claude(tool_name, tool_input, cwd, bash=None):
 
     Внутренний вердикт ask («не уверен») — тоже отказ: правку .claude и ~/.claude ревью не видит,
     а пропуск без человека её бы не остановил. Вид неуверенности и выход для агента — в причине.
+    Подстановку, которую bash выполнит из индекса массива или арифметики (hidden_substitution), хук не
+    судит: отказ до разбора — поэтому third_party_guard отклоняет её раньше проверки подключений.
     """
     if tool_name == 'Bash':
         bash = bash or BashText(text_of(tool_input.get('command')))
+        if hidden_substitution(bash):
+            return 'deny', SUBSTITUTION_REASON
         verdict = ClaudeGuard(bash, cwd).verdict()
     else:
         verdict = file_verdict(tool_name, tool_input, cwd)
