@@ -197,10 +197,14 @@ def has_glob(path):
 # ---------- разбор команды ----------
 
 def logical_lines(command):
-    """Строки команды: перенос внутри кавычек и после \\ команды не разделяет; комментарии убраны."""
+    """Строки команды: перенос внутри кавычек команды не разделяет, \\ с переводом строки вне одинарных
+    кавычек убирается, как в bash (склейка: x\\⏎.js — x.js); комментарии убраны."""
     lines, current, quote, i, size = [], [], None, 0, len(command)
     while i < size:
         char = command[i]
+        if quote == '"' and char == '\\' and command.startswith('\n', i + 1):
+            i += 2
+            continue
         if quote:
             current.append(char)
             if char == '\\' and quote == '"' and i + 1 < size:
@@ -209,12 +213,13 @@ def logical_lines(command):
             elif char == quote:
                 quote = None
         elif char == '\\' and i + 1 < size:
-            current.append(' ' if command[i + 1] == '\n' else command[i:i + 2])
+            if command[i + 1] != '\n':  # склейка ничего не добавляет: начало слова — как до \\
+                current.append(command[i:i + 2])
             i += 1
         elif char in '"\'':
             quote = char
             current.append(char)
-        elif char == '#' and (not current or current[-1] in (' ', '\t', ';', '&', '|', '(', ')')):
+        elif char == '#' and (not current or current[-1] in (' ', '\t', ';', '&', '|', '(', ')', '<', '>')):
             while i + 1 < size and command[i + 1] != '\n':
                 i += 1
         elif char == '\n':

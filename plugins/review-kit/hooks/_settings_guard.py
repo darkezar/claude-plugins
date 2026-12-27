@@ -121,13 +121,18 @@ GUARD_SWITCH = re.compile(
 # при === true: false, 0, null, "true", [] — выключение). Значение — следующее слово; нет его — не поняли.
 PLUGIN_NAME = 'review-kit'
 # Файлы запуска оболочки и окружения: выключатель хуков в них действует на следующие сессии агента.
+# Список не исчерпывающий: см. README.
 SHELL_STARTUP = ('.bashrc', '.bash_profile', '.bash_login', '.bash_aliases', '.profile', '.zshrc', '.zprofile',
-                 '.zshenv', '.zlogin', '.xprofile', '.pam_environment', '.config/fish/config.fish')
-SYSTEM_STARTUP = ('/etc/environment', '/etc/profile', '/etc/bash.bashrc')
+                 '.zshenv', '.zlogin', '.xprofile', '.xsessionrc', '.pam_environment', '.config/fish/config.fish')
+SYSTEM_STARTUP = ('/etc/environment', '/etc/profile', '/etc/bash.bashrc', '/etc/zshenv', '/etc/zprofile', '/etc/zshrc',
+                  '/etc/zlogin', '/etc/zsh/zshenv', '/etc/zsh/zprofile', '/etc/zsh/zshrc', '/etc/zsh/zlogin')
 # Каталоги, файлы которых подключаются при запуске: (каталог от ~ или абсолютный, нужное окончание имени).
 STARTUP_DIRS = (('/etc/profile.d', ''), ('.bashrc.d', ''), ('.config/fish/conf.d', '.fish'),
                 ('.config/environment.d', '.conf'))
-STARTUP_DIR_WORD = re.compile(r'(?:^|/)(?:profile\.d|\.bashrc\.d|conf\.d|environment\.d)/')
+STARTUP_DIR_WORD = re.compile(r'(?:^|/)(?:profile\.d|\.bashrc\.d|conf\.d|environment\.d)(?:/|$)')
+# Выключатель в файле окружения: имя (не $X), разделитель и сырое слово значения до пробела или ;&|)<>.
+ENV_SWITCH = re.compile(r'''(\$\{|\$)?\b(?:''' + '|'.join(SWITCH_NAMES)
+                        + r''')\b["']?[ \t]{0,40}[:=]?[ \t]{0,40}([^\s;&|)<>]{0,200})''', re.I)
 SWITCH_WORD = re.compile('|'.join(SWITCH_NAMES), re.I)
 # ~/.pam_environment: X DEFAULT=off или X OVERRIDE=off.
 PAM_SWITCH = re.compile(r'\b(?:' + '|'.join(SWITCH_NAMES) + r')\b[^\n]*?\b(?:DEFAULT|OVERRIDE)=["\']?off\b', re.I)
@@ -928,23 +933,54 @@ def is_env_file(path):
     if any(normal == os.path.join(home, relative) for relative in SHELL_STARTUP):
         return True
     parent = os.path.dirname(normal)
-    return any(parent == os.path.join(home, directory) and name.endswith(suffix) for directory, suffix in STARTUP_DIRS)
+    # Сам каталог тоже: cp x.sh ~/.bashrc.d, пока каталога нет, создаёт файл с этим именем.
+    return any(normal == os.path.join(home, directory) or (parent == os.path.join(home, directory)
+                                                           and name.endswith(suffix))
+               for directory, suffix in STARTUP_DIRS)
 
 
 def names_env_file(word):
     """Слово команды похоже на файл окружения (по имени): такая команда проходит полную проверку."""
     name = os.path.basename(os.path.normpath(word)).lower()
-    return name in ('.env', '.envrc', 'environment', 'profile', 'bash.bashrc') or name.startswith('.env.') \
+    return name in ('.env', '.envrc', 'environment', 'profile', 'bash.bashrc', 'zshenv', 'zprofile', 'zshrc',
+                    'zlogin') or name.startswith('.env.') \
         or name in {os.path.basename(relative) for relative in SHELL_STARTUP} or bool(STARTUP_DIR_WORD.search(word))
 
 
 def switches_off(text):
     """Сколько раз в тексте THIRD_PARTY_GUARD или PACKAGE_MANAGER_GUARD получает off (export X=off, X="off",
-    set -gx X off, X=off; export …, X=off&&…; без учёта регистра). Строки-комментарии (# в начале строки)
-    не в счёт."""
-    text = re.sub(r'(?m)^[ \t]*#.*$', '', text or '')
-    plain = sum(1 for _, value in GUARD_SWITCH.findall(text) if re.split(r'[;&|)]', value)[0].lower() == 'off')
-    return plain + len(PAM_SWITCH.findall(text))
+    X=o''ff, set -gx X off, X=off; export …, ${X:=off}; без учёта регистра) или значение, которое хук не
+    вычисляет ($, `: X=$Y, X=off$(:)). Строки-комментарии (# в начале строки) не в счёт, только если текст
+    однозначен (uncommented)."""
+    text = uncommented(text or '')
+    return sum(1 for prefix, value in ENV_SWITCH.findall(text) if switch_value_off(prefix, value)) \
+        + len(PAM_SWITCH.findall(text))
+
+
+def uncommented(text):
+    """Текст без строк-комментариев, если для bash они точно комментарии: ни одна другая строка не кончается
+    нечётным числом \\ (склейка) и в каждой другой строке чётное число ' и " (нет многострочной кавычки);
+    иначе текст как есть."""
+    lines = text.split('\n')
+    comment = [bool(re.match(r'[ \t]*#', line)) for line in lines]
+    for line, skipped in zip(lines, comment):
+        if skipped:
+            continue
+        if (len(line) - len(line.rstrip('\\'))) % 2 or line.count("'") % 2 or line.count('"') % 2:
+            return text
+    return '\n'.join(line for line, skipped in zip(lines, comment) if not skipped)
+
+
+def switch_value_off(prefix, value):
+    """Значение выключателя — off: $X — это чтение, не запись; в ${X…} — off внутри скобок; иначе off после
+    снятия кавычек и \\ или подстановка ($, `), которую хук не вычисляет."""
+    if prefix == '$':
+        return False
+    if prefix:
+        return 'off' in value.split('}')[0].lower()
+    if '$' in value or '`' in value:
+        return True
+    return re.sub(r'''['"\\]''', '', value).lower() == 'off'
 
 
 def env_change(before, after):

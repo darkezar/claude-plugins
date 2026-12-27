@@ -289,7 +289,8 @@ def heredoc_bodies(command):
 LINE_JOIN = '\\\n'
 ANSI_C_STRING = re.compile(r"\$'(?:[^'\\]|\\.)*'", re.S)
 JOIN_UNCLEAR = re.compile(r'[$`#]')  # с ними кавычки команды простым правилом однозначно не разобрать
-COMMENT_START = re.compile(r'(?:^|[\s;&|(])#')
+PARSE_UNCLEAR = re.compile(r'[$`]')  # то же для разбора команды: # там разбирается сам (comment_joins)
+WORD_BREAKS = frozenset(' \t\n;&|()<>')  # неэкранированный метасимвол bash: дальше начинается слово
 
 
 def join_positions(part):
@@ -313,54 +314,86 @@ def join_positions(part):
     return positions, quote is None
 
 
-def loose_joins(part, comments):
+def loose_joins(part):
     """Позиции \\ перед переводом строки без учёта кавычек: нечётное число \\ подряд (\\\\ — буквальная
-    косая черта). comments — строку, где раньше стоит # в начале слова (комментарий), не склеивать: позиция
-    -1-p — убрать только \\, перевод строки оставить (на нём bash закончит комментарий)."""
-    positions = []
-    for match in re.finditer(r'\\+\n', part):
-        position = match.end() - 2
-        if (match.end() - match.start() - 1) % 2 == 0:
-            continue
-        line = part[part.rfind('\n', 0, position) + 1:position]
-        comment = comments and COMMENT_START.search(line)
-        positions.append(-1 - position if comment else position)
-    return positions
+    косая черта)."""
+    return [match.end() - 2 for match in re.finditer(r'\\+\n', part) if (match.end() - match.start() - 1) % 2]
 
 
-def comment_join_unclear(command):
-    """Склейку строки с # в начале слова (см. loose_joins) хук считает концом комментария, а раньше в тексте
-    есть кавычка, $ или `: # может стоять в кавычках, и тогда bash строки склеит (rm -rf " #" \\⏎ .claude)."""
-    for match in re.finditer(r'\\+\n', command):
-        position = match.end() - 2
-        if (match.end() - match.start() - 1) % 2 == 0:
+def comment_joins(part, quotes):
+    """Склейки для разбора команды: (позиции, закрыты ли кавычки). # в начале слова вне кавычек — комментарий
+    до конца строки, кавычки в нём не в счёт; \\ в его конце — не склейка (позиция -1-p: убрать только \\,
+    перевод строки оставить). Начало слова — начало текста или место после неэкранированного метасимвола
+    (WORD_BREAKS); склейка признак не меняет (a \\⏎#b — комментарий, a\\⏎#b — нет), \\x — середина слова.
+    quotes=False — кавычки не различаются (грубый режим: в тексте $ или `)."""
+    positions, quote, start, index, size = [], None, True, 0, len(part)
+    while index < size:
+        char = part[index]
+        if quote == "'":
+            quote = None if char == "'" else quote
+        elif char == '\\':
+            if part.startswith('\n', index + 1):
+                positions.append(index)
+            else:
+                start = False
+            index += 2
             continue
-        start = command.rfind('\n', 0, position) + 1
-        comment = COMMENT_START.search(command, max(start - 1, 0), position)
-        if comment and re.search(r'[\'"`$]', command[:comment.end() - 1]):
-            return True
-    return False
+        elif quote == '"':
+            quote = None if char == '"' else quote
+        elif char == '#' and start:
+            end = part.find('\n', index)
+            if end < 0:
+                break
+            tail = end
+            while tail > index and part[tail - 1] == '\\':
+                tail -= 1
+            positions += [-1 - position for position in range(tail, end)]
+            index = end
+            continue
+        elif quotes and char in '\'"':
+            quote, start = char, False
+        else:
+            start = char in WORD_BREAKS
+        index += 1
+    return positions, quote is None
+
+
+def join_parts(command, spans):
+    """Границы частей команды вне тел найденных heredoc: [(начало, конец части, конец тела после неё)]."""
+    bounds, position = [], 0
+    for _, newline, _, end, _ in spans:
+        bounds.append((position, newline + 1, end))
+        position = end
+    bounds.append((position, len(command), len(command)))
+    return bounds
+
+
+def coarse_parse(parts, unparsed):
+    """Разбор команды (comments) идёт грубо, без кавычек: в тексте $ или `, нераспознанный heredoc или
+    незакрытая кавычка."""
+    return unparsed or any(PARSE_UNCLEAR.search(part) for part in parts) \
+        or not all(comment_joins(part, True)[1] for part in parts)
 
 
 def unjoined(command, spans=None, unparsed=None, comments=False):
     """(команда без \\ и перевода строки, которые склеивает bash, сколько их было). Тела найденных heredoc
     (spans) не трогаются. Одинарные кавычки исключаются, только если команду можно разобрать однозначно:
     без $, `, #, нераспознанного heredoc (unparsed — если известно заранее) и незакрытых кавычек; иначе
-    склейкой считается любой \\ в конце строки (лишний отказ, а не пропуск), кроме строк с комментарием,
-    если comments (для разбора команды: склеенный комментарий спрятал бы следующую строку)."""
+    склейкой считается любой \\ в конце строки (лишний отказ, а не пропуск). comments — для разбора команды:
+    комментарии разбираются (comment_joins), # грубого режима не требует."""
     if LINE_JOIN not in command:
         return command, 0
     spans = heredoc_spans(command) if spans is None else spans
-    bounds, position = [], 0
-    for _, newline, _, end, _ in spans:
-        bounds.append((position, newline + 1, end))
-        position = end
-    bounds.append((position, len(command), len(command)))
+    bounds = join_parts(command, spans)
     parts = [command[start:stop] for start, stop, _ in bounds]
-    found = [join_positions(part) for part in parts]
     unparsed = unparsed_heredoc(command, spans) if unparsed is None else unparsed
-    if any(JOIN_UNCLEAR.search(part) for part in parts) or not all(closed for _, closed in found) or unparsed:
-        found = [(loose_joins(part, comments), True) for part in parts]
+    if comments:
+        coarse = coarse_parse(parts, unparsed)
+        found = [comment_joins(part, not coarse) for part in parts]
+    else:
+        found = [join_positions(part) for part in parts]
+        if any(JOIN_UNCLEAR.search(part) for part in parts) or not all(closed for _, closed in found) or unparsed:
+            found = [(loose_joins(part), True) for part in parts]
     out, count = [], 0
     for (start, stop, end), (positions, _) in zip(bounds, found):
         previous = start
@@ -371,6 +404,24 @@ def unjoined(command, spans=None, unparsed=None, comments=False):
         out.append(command[previous:end])
         count += len(positions)
     return ''.join(out), count
+
+
+def comment_join_unclear(command, spans=None, unparsed=None):
+    """Разбор команды идёт грубо (coarse_parse), а на строке, которая кончается склейкой, раньше стоит #:
+    хук не знает, комментарий ли это или # в кавычках, и склеит ли bash строки (rm -rf "$x #" \\⏎ .claude)."""
+    if LINE_JOIN not in command or '#' not in command:
+        return False
+    spans = heredoc_spans(command) if spans is None else spans
+    parts = [command[start:stop] for start, stop, _ in join_parts(command, spans)]
+    unparsed = unparsed_heredoc(command, spans) if unparsed is None else unparsed
+    if not coarse_parse(parts, unparsed):
+        return False
+    for part in parts:
+        for line in part.split('\n')[:-1]:
+            text = line.rstrip('\\')
+            if (len(line) - len(text)) % 2 and '#' in text:
+                return True
+    return False
 
 
 def hidden_exec(command, spans=None):
@@ -1916,8 +1967,13 @@ class BashText:
 
     @functools.cached_property
     def comment_join_unclear(self):
-        """Склеит ли bash строку после #, который хук принял за комментарий (см. comment_join_unclear)."""
-        return comment_join_unclear(self.command)
+        """Склеит ли bash строку после #, который хук принял за комментарий (comment_join_unclear): в тексте
+        команды без тел heredoc, в текстах bash -c и eval и в телах, которые читает оболочка."""
+        if comment_join_unclear(self.stripped, [], self.unparsed_heredoc):
+            return True
+        scripts = [script for script in map(nested_script, (c.words for c in self.with_shell_bodies)) if script]
+        bodies = self.bodies if self.with_shell_bodies is not self.commands else []
+        return any(comment_join_unclear(text) for text in scripts + bodies)
 
     @functools.cached_property
     def with_shell_bodies(self):

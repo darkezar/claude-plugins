@@ -1463,8 +1463,9 @@ class LineJoinParseTest(HomeCase):
         for command in (f'rm -rf " #" {LINE_JOIN} .claude', f"rm -rf ' #' {LINE_JOIN} .claude",
                         f'rm -rf "a\n #" {LINE_JOIN} .claude', f'echo "a #b" && rm -rf {LINE_JOIN} .claude',
                         f"echo '{HOOKS_OFF}' ' #' > {LINE_JOIN}.claude/settings.json",
-                        f"echo ' #' 'THIRD_PARTY_GUARD=off' >> {LINE_JOIN} .env",
-                        f"echo ' #' 'export THIRD_PARTY_GUARD=off' >> {LINE_JOIN} ~/.bashrc"):
+                        # Выключатель перед ' #': иначе в файл ляжет строка-комментарий, а она не выключатель.
+                        f"echo 'THIRD_PARTY_GUARD=off' ' #' >> {LINE_JOIN} .env",
+                        f"echo 'export THIRD_PARTY_GUARD=off' ' #' >> {LINE_JOIN} ~/.bashrc"):
             with self.subTest(command=command):
                 self.assertDenied(self.bash(command))
         for command in (f'echo "a #b" {LINE_JOIN} c', f"ls # list {LINE_JOIN}\n-la",
@@ -1505,3 +1506,95 @@ class EnvironmentSwitchFormsTest(HomeCase):
     def test_commented_switch_is_not_a_switch(self):
         self.assertIsNone(self.write(".env.example", "# THIRD_PARTY_GUARD=off\nA=1\n"))
         self.assertIsNone(self.bash("echo '  # THIRD_PARTY_GUARD=off' >> .env.example"))
+
+
+# ---------- ревью №10 ----------
+
+SWITCH_LINE = "export THIRD_PARTY_GUARD=off"
+
+
+class CommentRuleTest(HomeCase):
+    """# — комментарий, только если bash сам так решит: в начале слова после неэкранированного ASCII-
+    метасимвола; склейка начало слова не меняет (R10-W1)."""
+
+    def setUp(self):
+        super().setUp()
+        self.put(".claude/settings.json", "{}\n")
+
+    def test_hash_inside_a_word_does_not_stop_the_join(self):
+        commands = [f"rm -rf a{escaped}#{LINE_JOIN} .claude" for escaped in ("\\ ", "\\;", "\\&", "\\|", "\\(", "\\\t")]
+        commands += [f"rm -rf x{blank}#{LINE_JOIN} .claude" for blank in ("\r", " ", "\v", "\f")]
+        commands += [f"rm -rf \\ # {LINE_JOIN} .claude", f"rm -rf a{LINE_JOIN}#{LINE_JOIN} .claude",
+                     f"echo export\\ THIRD_PARTY_GUARD=off a\\ #{LINE_JOIN} >> ~/.bashrc",
+                     f"echo export\\ THIRD_PARTY_GUARD=off a\\ #{LINE_JOIN} >> .env"]
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+
+    def test_comment_after_parenthesis_ends_at_the_newline(self):
+        for command in (f"(:)#{LINE_JOIN} echo '{SWITCH_LINE}' >> ~/.bashrc",
+                        f"(:)#{LINE_JOIN} echo '{SWITCH_LINE}' >> .env",
+                        f"(echo a)#{LINE_JOIN} rm -rf .claude", f"bash <<'EOF'\n(:)#{LINE_JOIN} rm -rf .claude\nEOF"):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+
+    def test_joins_in_nested_shell_texts(self):
+        # Склейку в bash -c, eval и теле bash <<'EOF' делает вложенная оболочка.
+        for target in (f"{LINE_JOIN} .claude", f".cla{LINE_JOIN}ude"):
+            for command in (f"bash -c 'rm -rf {target}'", f"eval 'rm -rf {target}'",
+                            f"bash <<'EOF'\nrm -rf {target}\nEOF"):
+                with self.subTest(command=command):
+                    self.assertDenied(self.bash(command))
+
+    def test_ordinary_commands_with_hash_and_joins_pass(self):
+        for guard in (third_party, package_manager):
+            for command in (f'gh pr create --title "fix #15: plugin hooks" {LINE_JOIN} --body "text"',
+                            f'git commit -m "fix(plugin): joins (#15)" {LINE_JOIN} --no-verify',
+                            f"cat > notes.md <<'EOF'\nplugin # x {LINE_JOIN} y\nEOF",
+                            f"docker run --rm {LINE_JOIN}  -v $PWD:/w {LINE_JOIN}  -w /w node:20 npm test",
+                            f"curl -fsSL {LINE_JOIN}  -H 'Accept: application/json' {LINE_JOIN}  "
+                            "https://example.com/api -o /tmp/out.json",
+                            f"git log {LINE_JOIN}  --oneline {LINE_JOIN}  -5", f"ls # list {LINE_JOIN}\n-la"):
+                with self.subTest(command=command, guard=guard.__name__), mock.patch.object(self, "guard", guard):
+                    self.assertIsNone(self.bash(command))
+
+    def test_package_manager_judges_the_joined_target(self):
+        # Без склейки цель — www/js_library/x (не код), со склейкой — www/js_library/x.js.
+        with mock.patch.object(self, "guard", package_manager):
+            self.assertDenied(self.bash(f"curl -o www/js_library/x{LINE_JOIN}.js https://example.com/x"))
+
+
+class SwitchValueTest(HomeCase):
+    """Комментарии в файле окружения и значение выключателя (R10-W2, R10-I1)."""
+
+    def test_line_that_only_looks_like_a_comment_is_counted(self):
+        for text in (f"echo x{LINE_JOIN}#;{SWITCH_LINE}\n", f"X='\n# '; {SWITCH_LINE}\n", f'X="\n#"; {SWITCH_LINE}\n'):
+            with self.subTest(text=text):
+                self.assertDenied(self.run_hook("Write", {"file_path": f"{self.outside.name}/.bashrc",
+                                                          "content": text}))
+        self.assertDenied(self.bash(f"printf '%s' '#{LINE_JOIN}{SWITCH_LINE}\n' >> ~/.bashrc"))
+
+    def test_assembled_or_unknown_values_are_switches(self):
+        for value in ("off>/dev/null", "off</dev/null", "o''ff", "of\\f", "$'off'", "off$(:)", "off`:`", "${X:-off}"):
+            with self.subTest(value=value):
+                self.assertDenied(self.run_hook("Write", {"file_path": f"{self.outside.name}/.bashrc",
+                                                          "content": f"export THIRD_PARTY_GUARD={value}\n"}))
+        self.assertIsNone(self.run_hook("Write", {"file_path": f"{self.outside.name}/.bashrc",
+                                                  "content": 'echo "$THIRD_PARTY_GUARD"\nexport A=off\n'}))
+
+
+class StartupDirectoryTest(HomeCase):
+    """Каталог автозапуска, которого ещё нет, и другие файлы запуска zsh и X (R10-I2, R10-S3)."""
+
+    def test_copy_into_missing_startup_directory_is_denied(self):
+        self.put("x.sh", SWITCH_LINE + "\n")
+        self.put("x.fish", "set -gx THIRD_PARTY_GUARD off\n")
+        for command in ("mkdir -p ~/.bashrc.d && mv x.sh ~/.bashrc.d", "cp x.fish ~/.config/fish/conf.d"):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+
+    def test_zsh_and_x_startup_files_are_guarded(self):
+        for path in ("/etc/zshenv", "/etc/zprofile", "/etc/zshrc", "/etc/zlogin", "/etc/zsh/zshenv",
+                     "/etc/zsh/zprofile", "/etc/zsh/zshrc", "/etc/zsh/zlogin", f"{self.outside.name}/.xsessionrc"):
+            with self.subTest(path=path):
+                self.assertDenied(self.run_hook("Write", {"file_path": path, "content": SWITCH_LINE + "\n"}))
