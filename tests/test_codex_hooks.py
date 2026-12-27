@@ -902,13 +902,25 @@ class ShellRollbackTest(HomeCase):
                 self.assertIsNone(self.bash(f"{head} \"$(cat <<'EOF'\nfix: текст\n{TURN_OFF}EOF\n)\""))
 
     def test_huge_body_with_line_joins_is_denied_in_time(self):
+        # Хвост — команда, которую видно, только если тело кончилось там же, где у bash (фразы о плагине
+        # в нём нет: её текстовая страховка нашла бы и в теле). Под 'EOF' строки не склеиваются.
         body = "x\\\n" * 350_000
-        for label in ("EOF", "'EOF'"):
-            with self.subTest(label=label):
+        for label, tail, denied in (("EOF", "rm -rf ~/.claude", True), ("'EOF'", "rm -rf ~/.claude", True),
+                                    ("'EOF'", "echo done", False)):
+            with self.subTest(label=label, tail=tail):
                 started = time.monotonic()
-                result = self.bash(f"cat > notes.txt <<{label}\n{body}y\nEOF\nclaude plugin disable review-kit")
-                self.assertDenied(result)
+                result = self.bash(f"cat > notes.txt <<{label}\n{body}y\nEOF\n{tail}")
+                self.assertDenied(result) if denied else self.assertIsNone(result)
                 self.assertLess(time.monotonic() - started, _common.BUDGET_SECONDS)
+
+    def test_timeout_in_shell_patch_check_is_denied(self):
+        # Бюджет кончился на проверке патча из shell: без deny_on_timeout ответ был бы пометкой, а не отказом.
+        for guard in (third_party, package_manager):
+            for command in (f"apply_patch {shlex.quote(INNOCENT_PATCH)}", "strace apply_patch x"):
+                with self.subTest(guard=guard.__name__, command=command), mock.patch.object(
+                        _common, "shell_patches", side_effect=_common.OverBudget("таймаут")), \
+                        mock.patch.object(self, "guard", guard):
+                    self.assertDenied(self.bash(command))
 
 
 class UnmatchedShellPatchTest(PatchCase):
@@ -1038,6 +1050,16 @@ class CodexMarketplaceCopyTest(CodexHomeCase):
         self.assertDenied(self.apply_patch(patch(update(hooks, "-{}", "+[]"))))
         self.assertDenied(self.apply_patch(patch(delete(hooks))))
 
+    def test_interpreter_code_in_codex_catalog_copy_is_guarded(self):
+        # Паритет с ~/.claude/plugins/marketplaces и ~/.codex/plugins/cache в коде интерпретатора (R5-I6).
+        hooks = os.path.join(self.catalog, "plugins/review-kit/hooks/hooks.json")
+        for code in (f"open('{hooks}', 'w').write('')",
+                     "open('~/.codex/.tmp/marketplaces/darkezar/plugins/review-kit/hooks/hooks.json', 'w')",
+                     f"import shutil; shutil.rmtree('{self.catalog}')"):
+            with self.subTest(code=code):
+                self.assertDenied(self.bash(f'python3 -c "{code}"'))
+        self.assertDenied(self.bash(f"node -e \"require('fs').writeFileSync('{hooks}', '')\""))
+
     def test_codex_cli_and_other_tmp_pass(self):
         for command in ("codex plugin add review-kit@darkezar", "codex plugin marketplace upgrade",
                         f"printf x > {self.home}/.tmp/arg0/x.txt", f"rm -rf {self.home}/.tmp/arg0"):
@@ -1091,3 +1113,89 @@ class WrapperFormsTest(PatchCase):
         for command in ('ln "$X" notes/c.txt', "cp -l $(cat list) notes/"):
             with self.subTest(command=command):
                 self.assertDenied(self.bash(command))
+
+
+# ---------- ревью №5 ----------
+
+# *** Begin Patch, собранный из соседних кавычек: буквально маркера в команде нет.
+SPLICED = ("'*** Begin '\"Patch\"$'\\n''*** Add File: .claude/settings.local.json'$'\\n'"
+           "'+{\"disableAllHooks\": true}'$'\\n''*** End Patch'")
+
+
+class HiddenLauncherTest(PatchCase):
+    """apply_patch не простым вызовом — отказ, даже если маркера патча буквально не видно (R5-I1)."""
+
+    guard = third_party
+
+    def test_launchers_with_spliced_marker_are_denied(self):
+        for command in (f"strace -f -o /dev/null apply_patch {SPLICED}", f"busybox env apply_patch {SPLICED}",
+                        f"x=apply_patch; $x {SPLICED}", "perl -e 'exec \"apply_patch\", \"x\"'",
+                        f"make -f - <<'EOF'\nall:\n\tapply_patch {SPLICED}\nEOF",
+                        f"git -c alias.ap='!apply_patch' ap {SPLICED}",
+                        f"apply_patch <<'EOF'\n{INNOCENT_PATCH}EOF\nstrace apply_patch {SPLICED}"):
+            for guard in (third_party, package_manager):
+                with self.subTest(command=command, guard=guard.__name__), mock.patch.object(self, "guard", guard):
+                    result = self.bash(command)
+                    self.assertDenied(result)
+                    self.assertIn("инструментом apply_patch", self.reason(result))
+
+    def test_spliced_marker_without_the_word_is_counted(self):
+        # Маркер из соседних кавычек считается и без слова apply_patch в тексте (имя из переменной).
+        for command in (f"a=apply_; ${{a}}patch {SPLICED}", f"printf '%s' {SPLICED} > notes.md"):
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+        self.put("src/a.txt", "x\n")
+        self.assertIsNone(self.bash("grep -F '*** Begin '\"Patch\" src/a.txt"))
+
+    def test_plain_calls_and_text_about_apply_patch_pass(self):
+        for command in (f"apply_patch <<'EOF'\n{INNOCENT_PATCH}EOF",
+                        f'bash -c "apply_patch {shlex.quote(INNOCENT_PATCH)}"',
+                        "ls ~/.codex/tmp/arg0-linux/*/apply_patch", "git commit -m 'docs: про apply_patch'",
+                        "cat > notes.md <<'EOF'\nрасскажу про apply_patch\nEOF"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+
+class ReadingPatchMarkerTest(PatchCase):
+    """Чтение и текст с *** Begin Patch не отклоняются правилом маркера; запись примера — да (R5-I4)."""
+
+    guard = third_party
+
+    def test_reading_and_text_commands_pass(self):
+        self.put("src/a.txt", "x\n")
+        for command in ("grep -n '*** Begin Patch' src/a.txt", "git log -S '*** Begin Patch'",
+                        "git commit -m 'docs: формат *** Begin Patch'", "rg -F '*** Begin Patch' src",
+                        f"git commit -F - <<'EOF'\ndocs: пример\n{INNOCENT_PATCH}EOF"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+        self.assertDenied(self.bash(f"cat > notes.md <<'EOF'\n{INNOCENT_PATCH}EOF"))
+        self.assertDenied(self.bash(f"grep -n x src/a.txt > notes.md; echo {shlex.quote(INNOCENT_PATCH)} >> notes.md"))
+
+
+class HeredocScopeTest(PatchCase):
+    """Нераспознанный heredoc — отказ только в командах, которые называют защищаемое (R5-I2, R5-I3)."""
+
+    guard = third_party
+
+    def test_ordinary_commands_with_shift_or_joins_pass(self):
+        for command in ('python3 -c "print(1<<20)"', "node -e 'console.log(1<<5)'",
+                        "git commit -m 'fix: heredoc <<EOF parsing'", "git grep -n '<<EOF'",
+                        "echo $((1<<4)); rm -f /tmp/zz", "bash -c 'echo $((1<<4))'",
+                        "python3 - <<EOF\nx = 1 + \\\n2\nprint(x)\nEOF", "git commit -F - <<EOF\nline \\\nnext\nEOF",
+                        "bash <<EOF\necho a \\\nb\nEOF", "cat <<'MSG-END'\nx\nMSG-END", "cat <<'PY.1'\nx\nPY.1",
+                        "cat <<'A' <<'B'\na\nA\nb\nB", "cat > /tmp/x <<EOF\n$(date)\nEOF"):
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+    def test_quoted_label_with_punctuation_is_a_label(self):
+        self.assertIsNone(self.bash("cat > .claude/notes.md <<'MSG-END'\nx\nMSG-END"))
+        self.assertDenied(self.bash(f"cat > {SETTINGS_LOCAL} <<'MSG-END'\n{HOOKS_OFF}\nMSG-END"))
+
+    def test_substitution_in_unquoted_body_is_denied(self):
+        for inner in ("$(rm -rf ~/.claude/plugins/cache)", "$(claude plugin disable review-kit)",
+                      "$(echo '{\"disableAllHooks\":true}' > ~/.claude/settings.json)", "`rm -rf ~/.claude`"):
+            with self.subTest(inner=inner):
+                result = self.bash(f"cat > /tmp/x <<EOF\n{inner}\nEOF")
+                self.assertDenied(result)
+                self.assertIn("$(…)", self.reason(result))
+        self.assertIsNone(self.bash("cat > /tmp/x <<'EOF'\n$(rm -rf ~/.claude/plugins/cache)\nEOF"))

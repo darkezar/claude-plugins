@@ -45,12 +45,15 @@ SCRIPT_EXTENSIONS = ('.js', '.mjs', '.cjs')
 STYLE_EXTENSIONS = ('.css', '.scss', '.sass', '.less')
 
 HOSTNAME = re.compile(r'^(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*|[0-9a-f:.]+)$')
-# Начало heredoc (<<< — строка, не heredoc); конец ищется отдельно, по строкам (см. strip_heredocs).
-# Метка, после которой слово продолжается (<<E'O'P, <<E-P, $((1<<2)), ${x:-<<EOF}), не разбирается.
-HEREDOC_START = re.compile(r'''(?<!<)<<(?!<)(-?)[ \t]*(['"]?)(\w+)\2''')
+# Начало heredoc (<<< — строка, не heredoc; слитно с цифрой, ) или ] — сдвиг: 1<<20, $((x)<<2), a[i]<<1);
+# конец ищется отдельно, по строкам (см. strip_heredocs). Метка без кавычек — \w+, в кавычках — слово без
+# пробелов ('MSG-END', "PY.1"). Метка, после которой слово продолжается (<<E'O'P, <<E-P, ${x:-<<EOF}),
+# не разбирается.
+HEREDOC_OPERATOR = re.compile(r'(?<![<\d)\]])<<(?![<\d])')
+HEREDOC_START = re.compile(HEREDOC_OPERATOR.pattern + r'''(-?)[ \t]*(?:'([^'\s]+)'|"([^"\s\\$`]+)"|(\w+))''')
 HEREDOC_LABEL_END = re.compile(r'[ \t\n;&|<>]|\Z')
-HEREDOC_OPERATOR = re.compile(r'(?<!<)<<(?!<)')
-HEREDOC_END = re.compile(r'^(\t*)(\w+)$', re.M)  # строка-метка: ровно метка, у <<- — с табами впереди
+HEREDOC_END = re.compile(r'^(\t*)(\S+)$', re.M)  # строка-метка: ровно метка, у <<- — с табами впереди
+BODY_SUBSTITUTION = re.compile(r'\$\(|`')  # подстановка в теле heredoc под меткой без кавычек
 ASSIGNMENT = re.compile(r'^[A-Za-z_]\w*=')
 # Слова оболочки и обёртки перед настоящей командой (sudo -u x curl …, if curl …).
 SHELL_KEYWORDS = {'do', 'then', 'else', 'elif', '!', '{', 'if', 'while', 'until'}
@@ -235,9 +238,10 @@ def url_host(url):
 
 def heredoc_spans(command):
     """Тела heredoc: [(начало <<, перевод строки перед телом, конец тела, конец строки-метки, метка в
-    кавычках ли)]. Правило простое, не bash: метка — слово из букв, цифр и _ (в кавычках или без), тело —
-    до первой строки, равной метке (у <<- — с табами впереди). Тело не находится (см. unparsed_heredoc),
-    если метка не кончилась, строка с << кончается на \\ или в теле под меткой без кавычек есть \\ в
+    кавычках ли)]. Правило простое, не bash: метка — слово из букв, цифр и _ (в кавычках — любое слово
+    без пробелов), тело — до первой строки, равной метке (у <<- — с табами впереди). Тело не находится
+    (см. unparsed_heredoc), если метка не кончилась, строка с << кончается на \\ или в теле под меткой
+    без кавычек есть \\ в
     конце строки: там bash склеивает строки, и тело у него другое. Концы ищутся по заранее собранным
     строкам-меткам: без регулярки с [\\s\\S]*? на каждое <<, которая на тысячах незакрытых heredoc
     перебирает команду квадратично."""
@@ -254,11 +258,12 @@ def heredoc_spans(command):
         newline = command.find('\n', start.end())
         if not HEREDOC_LABEL_END.match(command, start.end()) or newline < 0 or command[newline - 1] == '\\':
             continue
-        candidates = (tabbed if start.group(1) else exact).get(start.group(3), [])
+        quoted = start.group(4) is None
+        label = start.group(4) if not quoted else start.group(2) or start.group(3)
+        candidates = (tabbed if start.group(1) else exact).get(label, [])
         index = bisect.bisect_left(candidates, newline + 1)
         if index == len(candidates):
             continue
-        quoted = bool(start.group(2))
         if not quoted and bisect.bisect_left(joins, candidates[index]) > bisect.bisect_left(joins, newline + 1):
             continue
         position = HEREDOC_END.match(command, candidates[index]).end()
@@ -283,8 +288,12 @@ def heredoc_bodies(command):
 
 def unparsed_heredoc(command, spans=None):
     """Есть << (не <<<), для которого heredoc_spans не нашёл тела: метку не разобрать (<<\\EOF, <<E'O'P,
-    <<"E P", $((1<<2))) или строки-метки нет до конца команды. << внутри найденных тел не в счёт."""
+    <<"E P", ${x:-<<EOF}) или строки-метки нет до конца команды; или тело под меткой без кавычек с $(…)
+    или `…`: их bash выполнит, а хук не разбирает. << внутри найденных тел не в счёт."""
     spans = heredoc_spans(command) if spans is None else spans
+    if any(not quoted and BODY_SUBSTITUTION.search(command, newline + 1, body_end)
+           for _, newline, body_end, _, quoted in spans):
+        return True
     starts = {span[0] for span in spans}
     newlines = [span[1] for span in spans]
     for operator in HEREDOC_OPERATOR.finditer(command):
@@ -1806,6 +1815,13 @@ SHELL_PATCH_UNMATCHED = (
     'который хук не судил, не проходит. Передай патч инструментом apply_patch; если это пример патча в '
     'тексте, а не патч, запиши файл через Write или Edit.'
 )
+SHELL_PATCH_LAUNCHER = (
+    'В команде есть apply_patch (applypatch, --codex-run-as-apply-patch) не простым вызовом, который хук '
+    'разбирает: через другую программу (strace, busybox, perl, make, git alias…), в коде интерпретатора, '
+    'в присваивании (имя команды из переменной) или в теле heredoc, которое читает не apply_patch. Что '
+    'получит apply_patch, хук не '
+    'видит, поэтому команда отклонена. Передай патч инструментом apply_patch.'
+)
 
 
 def apply_patch_args(words):
@@ -1834,7 +1850,7 @@ def shell_patches(bash, cwd):
     каталог неизвестен. stdin из конвейера, файла или терминала и запуск из find -exec не видны. Больше
     одного аргумента apply_patch не принимает и ничего не меняет.
     """
-    if PATCH_BEGIN not in bash.command and not APPLY_PATCH_HINT.search(re.sub(r'''['"\\]''', '', bash.command)):
+    if not patch_marks(bash.command) and not apply_patch_named(bash.command):
         return []
     found, fed = [], set()
     for simple, directory in walk(bash.with_shell_bodies, cwd):
@@ -1863,30 +1879,80 @@ def shell_patches(bash, cwd):
     return found
 
 
-def unmatched_patch(bash, found):
-    """В команде больше *** Begin Patch, чем в судимых текстах found, которые есть в ней дословно: часть
-    патча хук не сопоставил с вызовом apply_patch (другой запускатель, нераспознанный heredoc, текст из
-    кавычек и экранирования)."""
-    total = bash.command.count(PATCH_BEGIN)
+def unmatched_patch(bash, found, reads_only):
+    """В команде (кавычки и \\ не в счёт: '*** Begin '"Patch" — тоже маркер) больше *** Begin Patch, чем в
+    судимых текстах found, которые есть в ней дословно: часть патча хук не сопоставил с вызовом
+    apply_patch (другой запускатель, нераспознанный heredoc, текст из кавычек и экранирования). Не в счёт
+    команда, где все простые команды только читают или несут текст (reads_only: grep, git log,
+    git commit -m…) без записи в файл и без слова apply_patch."""
+    total = patch_marks(bash.command)
+    if not total or (not apply_patch_named(bash.command) and all(
+            reads_only(c.words) and not c.outputs for c in bash.with_shell_bodies)):
+        return False
     texts = [text for text, _ in found if text and PATCH_BEGIN in text]
     if len(texts) > total:
         return True
     return sum(text.count(PATCH_BEGIN) for text in texts if text in bash.command) < total
 
 
+def patch_marks(text):
+    """Сколько *** Begin Patch в тексте без кавычек, \\ и $ перед кавычкой ($'…')."""
+    return re.sub(r'''['"\\]|\$(?=['"])''', '', text).count(PATCH_BEGIN)
+
+
+def apply_patch_named(text):
+    """В тексте есть apply_patch в любом написании (apply-patch, applypatch, a'p'ply_patch) или
+    --codex-run-as-apply-patch."""
+    return bool(APPLY_PATCH_HINT.search(re.sub(r'''['"\\]''', '', text))) or APPLY_PATCH_FLAG in text
+
+
+# Кроме читающих команд, тело heredoc с apply_patch в тексте как данные читают только эти.
+HEREDOC_DATA = {'cat', 'tee', 'mkdir', 'touch'}
+
+
+def hidden_launcher(bash, reads_only):
+    """apply_patch назван в команде не простым вызовом, который хук судит: слово есть в простой команде,
+    которая не вызов apply_patch, не bash -c/eval (их команды разобраны отдельно), не find -exec и не
+    только читает (strace apply_patch, x=apply_patch, perl -e 'exec "apply_patch"'); в теле heredoc,
+    когда тела не разобраны как команды, а в команде есть не только чтение и запись данных (make -f -,
+    python3 -); или в тексте, но ни в одном слове и ни в одном теле."""
+    if not apply_patch_named(bash.command):
+        return False
+    seen, data_only = False, True
+    for simple in bash.with_shell_bodies:
+        name, rest = command_name(simple.words)
+        recognized = apply_patch_args(simple.words) is not None
+        reading = reads_only(simple.words) and not simple.outputs
+        data_only = data_only and (recognized or reading or name in HEREDOC_DATA)
+        if not any(apply_patch_named(word) for word in simple.words + simple.herestrings):
+            continue
+        seen = True
+        exec_patch = name == 'find' and any(apply_patch_args(words) is not None for words in find_exec(rest))
+        if not (recognized or reading or exec_patch or nested_script(simple.words) is not None):
+            return True
+    if any(apply_patch_named(body) for body in bash.bodies):
+        seen = True
+        if bash.with_shell_bodies is bash.commands and not data_only:
+            return True
+    return not seen
+
+
 def shell_patch_verdict(hook_name, phases, bash, cwd):
     """Решение по вызовам apply_patch в Bash-команде: видимый патч — как инструмент apply_patch
-    (patch_verdict); невидимый, в неизвестном каталоге или не сопоставленный с вызовом (unmatched_patch) —
-    отказ, как и не уложившаяся в бюджет проверка команды с *** Begin Patch; None — вызовов нет или все
-    проходят."""
+    (patch_verdict); невидимый, в неизвестном каталоге, apply_patch не простым вызовом (hidden_launcher)
+    или патч, не сопоставленный с вызовом (unmatched_patch), — отказ, как и не уложившаяся в бюджет
+    проверка команды с *** Begin Patch или apply_patch; None — вызовов нет или все проходят."""
     def verdicts():
         found = shell_patches(bash, cwd)
         if any(text is None or directory is None for text, directory in found):
             return [('deny', SHELL_PATCH_UNSEEN)]
-        if unmatched_patch(bash, found):
+        from _settings_guard import reads_only  # _settings_guard сам импортирует _common
+        if hidden_launcher(bash, reads_only):
+            return [('deny', SHELL_PATCH_LAUNCHER)]
+        if unmatched_patch(bash, found, reads_only):
             return [('deny', SHELL_PATCH_UNMATCHED)]
         return (patch_verdict(hook_name, phases, text, directory) for text, directory in found)
-    if PATCH_BEGIN not in bash.command:
-        return combined(verdicts())
+    if not patch_marks(bash.command) and not apply_patch_named(bash.command):
+        return None  # ни патча, ни apply_patch
     with deny_on_timeout(SHELL_PATCH_UNMATCHED):
         return deny_on_timeout.settle(combined(verdicts()))

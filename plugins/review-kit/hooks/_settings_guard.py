@@ -153,8 +153,10 @@ PLUGIN_REGISTRY = ('installed_plugins.json', 'known_marketplaces.json')
 SETTINGS_IN_CODE = re.compile(r'''\.claude/settings[^'"\s/]{0,40}\.json''', re.I)
 PLUGINS_IN_CODE = re.compile(r'''\.claude/plugins((?:/[^'"`\s)]{0,1000})?)(?=/?(?:['"`\s)]|$))''', re.I)
 CLAUDE_DIR_IN_CODE = re.compile(r'''(?:^|['"`/~\s])\.claude/?(?=['"`\s)]|$)''', re.I)  # путь к .claude
-# То же для Codex: каталог плагинов, сам ~/.codex (.codex проекта), упоминание Codex и config.toml в коде.
-CODEX_PLUGINS_IN_CODE = re.compile(r'''\.codex/plugins((?:/[^'"`\s)]{0,1000})?)(?=/?(?:['"`\s)]|$))''', re.I)
+# То же для Codex: каталог плагинов и копии каталогов в .tmp/marketplaces, сам ~/.codex (.codex проекта),
+# упоминание Codex и config.toml в коде.
+CODEX_PLUGIN_PARTS = r'''(plugins|\.tmp/marketplaces)((?:/[^'"`\s)]{0,1000})?)'''
+CODEX_PLUGINS_IN_CODE = re.compile(r'\.codex/' + CODEX_PLUGIN_PARTS + r'''(?=/?(?:['"`\s)]|$))''', re.I)
 CODEX_DIR_IN_CODE = re.compile(r'''(?:^|['"`/~\s])\.codex/?(?=['"`\s)]|$)''', re.I)
 CODEX_WORD = re.compile(r'\.codex\b|CODEX_HOME', re.I)
 CODEX_HOME_WORD = re.compile(r'CODEX_HOME')  # os.environ['CODEX_HOME'], process.env.CODEX_HOME
@@ -1214,15 +1216,17 @@ class ClaudeGuard:
         commands = self.bash.with_shell_bodies
         lowered = self.bash.command.lower()
         vocabulary = ' '.join(w for c in commands for w in c.words + c.outputs + c.inputs + c.herestrings).lower()
-        if not any(word in lowered or word in vocabulary for word in KEYWORDS + codex_home_spellings()) \
-                and not any(command_name(c.words)[0] in TOUCHING for c in commands) \
-                and not inside_claude_dir(self.cwd) and not any(within(self.cwd, home) for home in self.homes) \
+        named = any(word in lowered or word in vocabulary for word in KEYWORDS + codex_home_spellings()) \
+            or inside_claude_dir(self.cwd) or any(within(self.cwd, home) for home in self.homes)
+        if not named and not any(command_name(c.words)[0] in TOUCHING for c in commands) \
                 and not self.links_named(commands):
             return None  # ни .claude, ни настроек, ни плагинов, ни удаления, ни файла исключений
         if (CONFIG_NAME in lowered or CONFIG_NAME in vocabulary) \
                 and not all(reads_only(c.words) and not c.outputs for c in commands):
             self.verdicts.append(('deny', 'config'))
-        if self.bash.unparsed_heredoc:
+        # Нераспознанный heredoc — отказ только там, где команда называет защищаемое (или идёт в нём):
+        # git commit -m 'про <<EOF' или python3 -c 'print(1<<20)' сами по себе ничего не задевают.
+        if named and self.bash.unparsed_heredoc:
             self.verdicts.append(('ask', 'heredoc'))
         in_claude, previous, stack, inherited = False, False, [], None
         try:
@@ -2079,19 +2083,18 @@ class ClaudeGuard:
 
     def codex_code(self, code):
         """Код, который пишет или удаляет файлы, задевает каталог плагинов Codex (.codex/plugins…,
-        $CODEX_HOME/plugins…) или удаляет сам ~/.codex ($CODEX_HOME)."""
+        $CODEX_HOME/plugins…), копию каталога в .codex/.tmp/marketplaces или удаляет сам ~/.codex
+        ($CODEX_HOME)."""
         home = codex_home()
         lowered = code.lower()
         spelled = [spelling for spelling in codex_home_spellings() if spelling in lowered]
-        for match in CODEX_PLUGINS_IN_CODE.finditer(code):
-            path = os.path.normpath(os.path.join(home, 'plugins') + (match.group(1) or '').rstrip('/'))
+        matches = list(CODEX_PLUGINS_IN_CODE.finditer(code))
+        for spelling in spelled:
+            matches += re.finditer(re.escape(spelling) + '/' + CODEX_PLUGIN_PARTS, lowered)
+        for match in matches:
+            path = os.path.normpath(os.path.join(home, match.group(1).lower()) + (match.group(2) or '').rstrip('/'))
             area = removes_plugins(path, self.plugin_dirs) or 'plugin'
             self.verdicts.append(('deny' if area == 'plugin' else 'ask', area))
-        for spelling in spelled:
-            for match in re.finditer(re.escape(spelling) + r'''/plugins((?:/[^'"`\s)]{0,1000})?)''', lowered):
-                path = os.path.normpath(os.path.join(home, 'plugins') + (match.group(1) or '').rstrip('/'))
-                area = removes_plugins(path, self.plugin_dirs) or 'plugin'
-                self.verdicts.append(('deny' if area == 'plugin' else 'ask', area))
         named = any(re.search(re.escape(spelling) + r'''/?(?=['"`\s)]|$)''', lowered) for spelling in spelled)
         if (CODEX_DIR_IN_CODE.search(code) or named or CODEX_HOME_WORD.search(code)) and REMOVE_HINT.search(code):
             self.verdicts.append(('deny', 'remove'))
@@ -2747,11 +2750,12 @@ CODEX_PLUGIN_REASON = (
     'почему — он решит сам.'
 )
 HEREDOC_REASON = (
-    'В команде есть heredoc с меткой, которую хук не разбирает, или без строки-метки до конца команды. Хук '
-    "понимает только простую метку из букв, цифр и _ (<<EOF, <<'EOF', <<\"EOF\") и тело до строки, равной "
-    "ей; <<\\EOF, <<E'O'P, <<E-P, << в $((…)) или ${…} он не разбирает. Что получит команда, не видно, а "
-    'она задевает .claude, настройки или плагины. Поэтому команда отклонена: возьми простую метку и закрой '
-    'heredoc или запиши файл через Write или Edit.'
+    'В команде есть heredoc с меткой, которую хук не разбирает, без строки-метки до конца команды или с '
+    'подстановкой $(…) или `…` в теле под меткой без кавычек (её выполнит bash). Хук понимает только '
+    "простую метку из букв, цифр и _ (<<EOF) или слово без пробелов в кавычках (<<'EOF', <<'MSG-END') и "
+    "тело до строки, равной ей; <<\\EOF, <<E'O'P, <<E-P, << в ${…} он не разбирает. Что получит команда, "
+    'не видно, а она называет .claude, настройки или плагины. Поэтому команда отклонена: возьми простую '
+    "метку (для текста с $ — в кавычках, <<'EOF') и закрой heredoc или запиши файл через Write или Edit."
 )
 CODEX_MASK_REASON = (
     'Команда меняет или удаляет файл в .codex проекта или в ~/.codex ($CODEX_HOME), имя которого задано '
