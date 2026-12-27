@@ -120,6 +120,11 @@ GUARD_SWITCH = re.compile(
 # enabledPlugins["review-kit@<каталог>"] любое значение, кроме true (Claude Code включает плагин только
 # при === true: false, 0, null, "true", [] — выключение). Значение — следующее слово; нет его — не поняли.
 PLUGIN_NAME = 'review-kit'
+# Файлы запуска оболочки и окружения: выключатель хуков в них действует на следующие сессии агента.
+SHELL_STARTUP = ('.bashrc', '.bash_profile', '.bash_login', '.profile', '.zshrc', '.zprofile', '.zshenv',
+                 '.config/fish/config.fish')
+SYSTEM_ENVIRONMENT = '/etc/environment'
+SWITCH_WORD = re.compile('|'.join(SWITCH_NAMES), re.I)
 DISABLE_ALL_HOOKS = re.compile(r'''["']?disableAllHooks["']?\s{0,40}(?::\s{0,40}(\w{0,20}))?''', re.I)
 PLUGIN_SETTING = re.compile(
     r'''["'](''' + re.escape(PLUGIN_NAME) + r'''@[^"'\s]{0,200})["']\s{0,40}'''
@@ -906,6 +911,35 @@ def mask_hits(word, in_claude, unknown_dir):
     return any(fnmatch.fnmatch(guarded, name) for guarded in GUARDED_NAMES)
 
 
+def is_env_file(path):
+    """Файл запуска оболочки в домашнем каталоге (SHELL_STARTUP), /etc/environment, .env, .env.* или
+    .envrc."""
+    normal = os.path.normpath(path)
+    name = os.path.basename(normal).lower()
+    if name in ('.env', '.envrc') or name.startswith('.env.') or normal == SYSTEM_ENVIRONMENT:
+        return True
+    home = os.path.expanduser('~')
+    return any(normal == os.path.join(home, relative) for relative in SHELL_STARTUP)
+
+
+def names_env_file(word):
+    """Слово команды похоже на файл окружения (по имени): такая команда проходит полную проверку."""
+    name = os.path.basename(os.path.normpath(word)).lower()
+    return name in ('.env', '.envrc', 'environment') or name.startswith('.env.') \
+        or name in {os.path.basename(relative) for relative in SHELL_STARTUP}
+
+
+def switches_off(text):
+    """Сколько раз в тексте THIRD_PARTY_GUARD или PACKAGE_MANAGER_GUARD получает off (export X=off, X="off",
+    set -gx X off; без учёта регистра)."""
+    return sum(1 for _, value in GUARD_SWITCH.findall(text or '') if value.lower() == 'off')
+
+
+def env_change(before, after):
+    """('deny', 'env-switch'), если в файле окружения стало больше выключателей хуков; иначе None."""
+    return ('deny', 'env-switch') if switches_off(after) > switches_off(before) else None
+
+
 # ---------- содержимое настроек ----------
 
 def disabling_settings(text):
@@ -1219,7 +1253,8 @@ class ClaudeGuard:
         named = any(word in lowered or word in vocabulary for word in KEYWORDS + codex_home_spellings()) \
             or inside_claude_dir(self.cwd) or any(within(self.cwd, home) for home in self.homes)
         if not named and not any(command_name(c.words)[0] in TOUCHING for c in commands) \
-                and not self.links_named(commands):
+                and not self.links_named(commands) and not SWITCH_WORD.search(self.bash.command) \
+                and not any(names_env_file(w) for c in commands for w in c.words + c.outputs):
             return None  # ни .claude, ни настроек, ни плагинов, ни удаления, ни файла исключений
         if (CONFIG_NAME in lowered or CONFIG_NAME in vocabulary) \
                 and not all(reads_only(c.words) and not c.outputs for c in commands):
@@ -1417,6 +1452,8 @@ class ClaudeGuard:
         if absolute and GLOB.search(absolute) and codex_mask_hits(absolute):
             self.verdicts.append(('ask', 'codex-mask'))
             return
+        if absolute and either(is_env_file, absolute):
+            self.verdicts += filter(None, [self.env_write(absolute, content, append)])
         area = plugin_area(literal_path(absolute), self.plugin_dirs) if absolute else self.plugin_text(word, in_claude)
         if area:
             self.verdicts.append(('deny' if area == 'plugin' else 'ask', area))
@@ -1524,6 +1561,22 @@ class ClaudeGuard:
         if path in self.written:
             return self.text(self.written[path], set())
         return self.disk(path)
+
+    def env_write(self, path, content, append):
+        """Запись в файл окружения (is_env_file): ('deny', 'env-switch'), если она добавляет выключатель
+        хуков; содержимое не видно — по тексту команды, которая его делает. Иначе None."""
+        current = self.current(path)
+        if content and content.kind == 'sed':
+            call, commands = content.value[:2]
+            after = self.text(Content('sed', (call, commands, Content('files', [path]))), set())
+            unseen = ' '.join(call.scripts)
+        else:
+            text = self.text(content, set())
+            after = text if text is None or not append else None if current is None else current + text
+            unseen = self.producer_text(content)
+        if after is None:
+            return ('deny', 'env-switch') if switches_off(unseen) else None
+        return env_change(current or '', after)
 
     def settings(self, path, content, append):
         """(решение, вид) для записи content в настройки path; только у config.toml Codex — виды codex-*."""
@@ -2538,6 +2591,12 @@ def file_verdict(tool_name, tool_input, cwd):
     area = plugin_area(literal_path(path), plugin_dirs())
     if area:
         return ('deny' if area == 'plugin' else 'ask'), area
+    if either(is_env_file, path):
+        disk = read_budgeted(path, 'guard')
+        whole = (disk, text_of(tool_input.get('content'))) if tool_name == 'Write' \
+            else applied_edit(tool_name, tool_input, path)
+        pairs = [whole] if whole else list(edit_pairs(tool_name, tool_input, path))
+        return strongest([change for change in (env_change(old, new) for old, new in pairs) if change])
     codex, claude = either(is_codex_config, path), either(is_claude_settings, path)
     if not codex and not claude:
         return None
@@ -2776,7 +2835,15 @@ LINK_REASON = (
     'Claude Code или Codex или файл установленного review-kit: правка ссылки меняет сам файл в обход '
     'проверки. Поэтому команда отклонена; если нужна копия, сделай обычную (cp без -l).'
 )
-REASONS = {'heredoc': HEREDOC_REASON, 'codex-mask': CODEX_MASK_REASON, 'link': LINK_REASON,
+ENV_SWITCH_REASON = (
+    'Действие записывает выключатель хуков (THIRD_PARTY_GUARD=off или PACKAGE_MANAGER_GUARD=off) в файл '
+    'запуска оболочки или окружения (~/.bashrc, ~/.bash_profile, ~/.profile, ~/.zshrc, ~/.zprofile, '
+    'config.fish, /etc/environment, .env, .env.*, .envrc): он выключит хуки third_party_guard и '
+    'package_manager_guard в следующих сессиях. Выключать хуки решает человек, а не агент. Не обходи это '
+    'другим инструментом: если проверка мешает, объясни пользователю почему — он решит сам.'
+)
+REASONS = {'heredoc': HEREDOC_REASON, 'env-switch': ENV_SWITCH_REASON, 'codex-mask': CODEX_MASK_REASON,
+           'link': LINK_REASON,
            'unknown-path': UNKNOWN_PATH_REASON,
            'dir': DIR_REASON, 'mask': MASK_REASON, 'switch': SWITCH_REASON, 'unclear': SWITCH_ASK_REASON,
            'codex-switch': CODEX_SWITCH_REASON, 'codex-unclear': CODEX_UNCLEAR_REASON,

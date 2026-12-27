@@ -286,6 +286,101 @@ def heredoc_bodies(command):
     return [command[newline + 1:body_end] for _, newline, body_end, _, _ in heredoc_spans(command)]
 
 
+LINE_JOIN = '\\\n'
+ANSI_C_STRING = re.compile(r"\$'(?:[^'\\]|\\.)*'", re.S)
+JOIN_UNCLEAR = re.compile(r'[$`#]')  # с ними кавычки команды простым правилом однозначно не разобрать
+
+
+def join_positions(part):
+    """Позиции \\ перед переводом строки, которые склеит bash, в тексте без тел heredoc: вне кавычек и в
+    двойных, но не в одинарных; и закрыты ли кавычки к концу текста."""
+    positions, quote, index = [], None, 0
+    while index < len(part):
+        char = part[index]
+        if quote == "'":
+            quote = None if char == "'" else quote
+        elif char == '\\':
+            if part.startswith('\n', index + 1):
+                positions.append(index)
+            index += 2
+            continue
+        elif char == '"':
+            quote = None if quote == '"' else '"'
+        elif char == "'" and quote is None:
+            quote = "'"
+        index += 1
+    return positions, quote is None
+
+
+def unjoined(command, spans=None):
+    """(команда без \\ и перевода строки, которые склеивает bash, сколько их было). Тела найденных heredoc
+    не трогаются. Одинарные кавычки исключаются, только если команду можно разобрать однозначно: без $,
+    `, #, нераспознанного heredoc и незакрытых кавычек; иначе склейкой считается любой \\ в конце строки
+    (лишний отказ, а не пропуск)."""
+    if LINE_JOIN not in command:
+        return command, 0
+    spans = heredoc_spans(command) if spans is None else spans
+    bounds, position = [], 0
+    for _, newline, _, end, _ in spans:
+        bounds.append((position, newline + 1, end))
+        position = end
+    bounds.append((position, len(command), len(command)))
+    parts = [command[start:stop] for start, stop, _ in bounds]
+    found = [join_positions(part) for part in parts]
+    if any(JOIN_UNCLEAR.search(part) for part in parts) or not all(closed for _, closed in found) \
+            or unparsed_heredoc(command, spans):
+        found = [([match.start() for match in re.finditer(r'\\\n', part)], True) for part in parts]
+    out, count = [], 0
+    for (start, stop, end), (positions, _) in zip(bounds, found):
+        previous = start
+        for offset in positions:
+            out.append(command[previous:start + offset])
+            previous = start + offset + 2
+        out.append(command[previous:end])
+        count += len(positions)
+    return ''.join(out), count
+
+
+def hidden_exec(command, spans=None):
+    """В команде есть код, который bash выполнит внутри слова, а parse_commands отдельной командой не
+    разбирает: `…` вне одинарных кавычек, <(…) и >(…) вне кавычек, $(…) или `…` в теле heredoc под меткой
+    без кавычек (unparsed_heredoc). Тела найденных heredoc и комментарии (# в начале слова) не в счёт."""
+    spans = heredoc_spans(command) if spans is None else spans
+    if unparsed_heredoc(command, spans):
+        return True
+    parts, position = [], 0
+    for _, newline, _, end, _ in spans:
+        parts.append(command[position:newline + 1])
+        position = end
+    parts.append(command[position:])
+    for part in parts:
+        quote, index = None, 0
+        while index < len(part):
+            char = part[index]
+            if quote == "'":
+                quote = None if char == "'" else quote
+            elif char == '\\':
+                index += 1
+            elif char == '`':
+                return True
+            elif char == '"':
+                quote = None if quote == '"' else '"'
+            elif quote is None and part.startswith("$'", index):
+                ansi = ANSI_C_STRING.match(part, index)
+                index = ansi.end() if ansi else len(part)  # $'…': \' кавычку не закрывает
+                continue
+            elif quote is None and char == "'":
+                quote = "'"
+            elif quote is None and char in '<>' and part.startswith('(', index + 1):
+                return True
+            elif quote is None and char == '#' and (index == 0 or part[index - 1] in ' \t\n;&|('):
+                newline = part.find('\n', index)
+                index = len(part) if newline < 0 else newline
+                continue
+            index += 1
+    return False
+
+
 def unparsed_heredoc(command, spans=None):
     """Есть << (не <<<), для которого heredoc_spans не нашёл тела: метку не разобрать (<<\\EOF, <<E'O'P,
     <<"E P", ${x:-<<EOF}) или строки-метки нет до конца команды; или тело под меткой без кавычек с $(…)
@@ -1834,6 +1929,16 @@ def apply_patch_args(words):
     return None
 
 
+def joins_lines(bash):
+    """В команде есть \\ в конце строки, которую склеит bash (unjoined), или любой \\ в конце строки в тексте,
+    который выполнит вложенная оболочка (bash -c '…', eval, тело bash <<'EOF'): там склейку делает она."""
+    if unjoined(bash.command, bash.spans)[1]:
+        return True
+    scripts = [script for script in map(nested_script, (c.words for c in bash.with_shell_bodies)) if script]
+    bodies = bash.bodies if bash.with_shell_bodies is not bash.commands else []
+    return any(LINE_JOIN in text for text in scripts + bodies)
+
+
 def shell_patches(bash, cwd):
     """Патчи apply_patch, которые запускает Bash-команда: [(текст или None — не виден, каталог или None)].
 
@@ -1841,20 +1946,25 @@ def shell_patches(bash, cwd):
     (под меткой без кавычек — тоже без $: его раскрывает оболочка). Тела не привязываются к своей команде:
     каждое судится один раз в каталоге команд apply_patch, читающих heredoc; каталогов больше одного —
     каталог неизвестен. stdin из конвейера, файла или терминала и запуск из find -exec не видны. Больше
-    одного аргумента apply_patch не принимает и ничего не меняет.
+    одного аргумента apply_patch не принимает, поэтому вызов с несколькими словами (`cat p` разбирается в
+    два, а с IFS= даёт один аргумент) — текст не виден, как и аргумент или <<<, когда в команде есть \\
+    в конце строки, которую склеивает bash (см. unjoined): хук видит одну строку, apply_patch — другую.
     """
     if not patch_marks(bash.command) and not apply_patch_named(bash.command):
         return []
     found, fed = [], set()
+    joined = functools.lru_cache(maxsize=None)(lambda: joins_lines(bash))
     for simple, directory in walk(bash.with_shell_bodies, cwd):
         name, rest = command_name(simple.words)
         if name == 'find' and any(apply_patch_args(words) is not None for words in find_exec(rest)):
             found.append((None, directory))
             continue
         args = apply_patch_args(simple.words)
-        if args is None or len(args) > 1:
+        if args is None:
             continue
-        if args:
+        if len(args) > 1:
+            texts = [None]
+        elif args:
             texts = args
         elif simple.herestrings:
             texts = simple.herestrings[-1:]
@@ -1863,7 +1973,8 @@ def shell_patches(bash, cwd):
             continue
         else:
             texts = [None]
-        found += [(None if text is None or UNSEEN_TEXT.search(text) else text, directory) for text in texts]
+        found += [(None if text is None or UNSEEN_TEXT.search(text) or joined() else text, directory)
+                  for text in texts]
     if fed:
         directory = next(iter(fed)) if len(fed) == 1 else None
         bodies = [body if quoted or not UNSEEN_TEXT.search(body) else None
@@ -1877,10 +1988,16 @@ def unmatched_patch(bash, found, reads_only):
     судимых текстах found, которые есть в ней дословно: часть патча хук не сопоставил с вызовом
     apply_patch (другой запускатель, нераспознанный heredoc, текст из кавычек и экранирования). Не в счёт
     команда, где все простые команды только читают или несут текст (reads_only: grep, git log,
-    git commit -m…) без записи в файл и без слова apply_patch."""
+    git commit -m…) без записи в файл и ни одна не вызывает apply_patch (apply_patch_args: в том числе за
+    xargs). Слово apply_patch в тексте или имени файла (grep … src/apply_patch.py) исключению не мешает:
+    читающие команды своих слов не запускают; мешает, только если в команде есть то, что bash выполнит
+    внутри слова и хук отдельно не разбирает (hidden_exec: echo `apply_patch …`, cat <(apply_patch …))."""
     total = patch_marks(bash.command)
-    if not total or (not apply_patch_named(bash.command) and all(
-            reads_only(c.words) and not c.outputs for c in bash.with_shell_bodies)):
+    if not total:
+        return False
+    if all(reads_only(c.words) and not c.outputs and apply_patch_args(c.words) is None
+           for c in bash.with_shell_bodies) \
+            and not (apply_patch_named(bash.command) and hidden_exec(bash.command, bash.spans)):
         return False
     texts = [text for text, _ in found if text and PATCH_BEGIN in text]
     if len(texts) > total:
@@ -1889,8 +2006,14 @@ def unmatched_patch(bash, found, reads_only):
 
 
 def patch_marks(text):
-    """Сколько *** Begin Patch в тексте без кавычек, \\ и $ перед кавычкой ($'…')."""
-    return re.sub(r'''['"\\]|\$(?=['"])''', '', text).count(PATCH_BEGIN)
+    """Сколько *** Begin Patch в тексте без кавычек, \\ и $ перед кавычкой ($'…'); \\ с переводом
+    строки, которые склеивает bash ("*** Begin \\⏎Patch"), сняты до подсчёта (см. unjoined)."""
+    def marks(value):
+        return re.sub(r'''['"\\]|\$(?=['"])''', '', value).count(PATCH_BEGIN)
+    count = marks(text)
+    if LINE_JOIN in text and marks(text.replace(LINE_JOIN, '')) > count:
+        count = marks(unjoined(text)[0])  # снятие всех склеек — верхняя граница: разбор, только если она больше
+    return count
 
 
 def apply_patch_named(text):

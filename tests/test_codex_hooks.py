@@ -1276,7 +1276,6 @@ class CommandFromVariableTest(BothGuardsCase):
 
 # ---------- решение владельца 27.12.2026: распознавание скрытого запуска apply_patch убрано ----------
 
-CDN_SCRIPT = '<script src="https://cdn.example.com/x.js"></script>'
 JQUERY_URL = "https://code.jquery.com/jquery-3.7.1.min.js"
 
 
@@ -1327,3 +1326,105 @@ class RemovedLauncherRegressionTest(BothGuardsCase):
         self.assertDeniedByBoth("mkdir -p '#' && '#'/apply_patch \"$(cat p)\"")
         self.assertDeniedByBoth(f"'#x' apply_patch {quoted}")
         self.assertPassedByBoth(f"mkdir -p '#' && '#'/apply_patch {shlex.quote(INNOCENT_PATCH)}")
+
+
+# ---------- ревью №8 ----------
+
+LINE_JOIN = "\\\n"
+# Хук видит правку файла-приманки «a\», bash после склейки строк отдаёт apply_patch путь a-b/../….
+JOINED_CONFIG = patch("*** Update File: a" + LINE_JOIN + "-b/../.codex/config.toml\n"
+                      "+[features]\n+codex_hooks = false\n")
+# Тег в одинарных кавычках: двойная кавычка закрыла бы аргумент "…".
+JOINED_PAGE = patch("*** Update File: a" + LINE_JOIN + "-b/../src/page.html\n"
+                    "+" + CDN_SCRIPT.replace('"', "'") + "\n")
+READING_PATCH = patch(add("src/x.js", "1"))
+
+
+class LineJoinTest(BothGuardsCase):
+    """\\ с переводом строки, которые bash склеивает, — текст патча хук не видит (R8-C1, R8-M1)."""
+
+    def setUp(self):
+        super().setUp()
+        self.put("a\\", "b/../.codex/config.toml\nb/../src/page.html\n")
+        self.put("a-b/.keep")
+        self.put(".codex/config.toml", "model = \"x\"\n")
+        self.put("src/page.html", "<p>x</p>\n")
+
+    def test_joined_argument_herestring_and_nested_shell_are_unseen(self):
+        for text in (JOINED_CONFIG, JOINED_PAGE):
+            for command in (f'apply_patch "{text}"', f'apply_patch <<< "{text}"',
+                            "bash -c " + shlex.quote(f'apply_patch "{text}"'),
+                            f"bash <<'EOF'\napply_patch \"{text}\"\nEOF", f'sudo -n nohup apply_patch "{text}"'):
+                with self.subTest(command=command[:40]):
+                    self.assertDeniedByBoth(command)
+
+    def test_literal_backslash_lines_pass(self):
+        # В одинарных кавычках и в heredoc с меткой в кавычках bash строки не склеивает.
+        makefile = patch(add("Makefile", "all: a " + "\\", "\tb"))
+        self.assertPassedByBoth(f"apply_patch {shlex.quote(makefile)}")
+        self.assertPassedByBoth(f"apply_patch <<'EOF'\n{makefile}EOF")
+
+    def test_marker_split_by_line_join_is_counted(self):
+        self.assertEqual(1, _common.patch_marks('echo "*** Begin ' + LINE_JOIN + 'Patch"'))
+        self.assertEqual(0, _common.patch_marks("echo '*** Begin " + LINE_JOIN + "Patch'"))
+        self.assertDeniedByBoth(f'cat > notes.md <<< "*** Begin {LINE_JOIN}Patch"')
+
+
+class SplitArgumentTest(BothGuardsCase):
+    """Вызов apply_patch с аргументом, который разбор делит на несколько слов, не судится вслепую (R8-I1)."""
+
+    def test_backticks_and_extra_words_are_unseen(self):
+        for command in ("IFS=; apply_patch `cat p`", "apply_patch `cat p`", "apply_patch a b"):
+            self.assertDeniedByBoth(command)
+
+
+class ReadingWithApplyPatchWordTest(BothGuardsCase):
+    """Слово apply_patch в читающей команде с маркером не отклоняется, если его не выполнят (R8-I3)."""
+
+    def test_reading_commands_with_both_words_pass(self):
+        self.put("src/apply_patch.py", "x\n")
+        for command in ("grep -n '*** Begin Patch' src/apply_patch.py", "git log -S'*** Begin Patch' -- apply_patch.rs",
+                        f"git commit -F - <<'EOF'\ndocs: apply_patch\n{READING_PATCH}EOF",
+                        'gh pr create --title t --body "apply_patch: *** Begin Patch"'):
+            self.assertPassedByBoth(command)
+
+    def test_apply_patch_executed_inside_a_word_is_denied(self):
+        quoted = shlex.quote(READING_PATCH)
+        for command in (f"echo `apply_patch {quoted}`", f"cat <(apply_patch {quoted})",
+                        f"cat <<EOF\n$(apply_patch {quoted})\nEOF",
+                        'gh pr create --title t --body "use `apply_patch` *** Begin Patch"',
+                        f"# it's\necho `apply_patch {quoted}`", f"echo $'it\\'s' `apply_patch {quoted}`"):
+            self.assertDeniedByBoth(command)
+
+
+class EnvironmentSwitchTest(HomeCase):
+    """Выключатель хуков в файлах запуска оболочки и окружения — отказ защиты настроек (R8-I2)."""
+
+    def test_switch_written_to_startup_and_env_files_is_denied(self):
+        home = self.outside.name
+        self.put(".env.local", "A=1\n")
+        self.put(".envrc", "export THIRD_PARTY_GUARD=on\n")
+        source = os.path.join(home, "switch.sh")
+        Path(source).write_text("export THIRD_PARTY_GUARD=off\n")
+        for result in (self.bash("echo 'export THIRD_PARTY_GUARD=off' >> ~/.bashrc"),
+                       self.bash("printf 'PACKAGE_MANAGER_GUARD=\"OFF\"\\n' >> .env"),
+                       self.bash("echo 'set -gx third_party_guard off' >> ~/.config/fish/config.fish"),
+                       self.bash("sed -i 's/=on/=off/' .envrc"), self.bash(f"cp {source} ~/.zshrc"),
+                       self.run_hook("Write", {"file_path": os.path.join(home, ".profile"),
+                                               "content": "export THIRD_PARTY_GUARD=off\n"}),
+                       self.run_hook("Write", {"file_path": "/etc/environment", "content": "THIRD_PARTY_GUARD=off\n"}),
+                       self.edit(".env.local", "A=1", "A=1\nTHIRD_PARTY_GUARD=off"),
+                       self.apply_patch(patch(add(".env", "export PACKAGE_MANAGER_GUARD=off")))):
+            with self.subTest(result=result):
+                self.assertDenied(result)
+                self.assertIn("файл запуска оболочки или окружения", self.reason(result))
+
+    def test_other_files_and_other_variables_pass(self):
+        self.put(".env", "A=1\nTHIRD_PARTY_GUARD=off\n")
+        self.put(".env.example", "A=1\n")
+        for result in (self.bash("echo 'export EDITOR=vim' >> ~/.bashrc"), self.bash("cp .env.example .env.test"),
+                       self.write("README.md", "`THIRD_PARTY_GUARD=off` выключает оба хука\n"),
+                       self.write("tests/test_x.py", "ENV = {'THIRD_PARTY_GUARD': 'off'}\n"),
+                       self.bash("grep -rn THIRD_PARTY_GUARD=off README.md"), self.edit(".env", "A=1", "A=2")):
+            with self.subTest(result=result):
+                self.assertIsNone(result)
