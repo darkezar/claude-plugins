@@ -1199,3 +1199,98 @@ class HeredocScopeTest(PatchCase):
                 self.assertDenied(result)
                 self.assertIn("$(…)", self.reason(result))
         self.assertIsNone(self.bash("cat > /tmp/x <<'EOF'\n$(rm -rf ~/.claude/plugins/cache)\nEOF"))
+
+
+# ---------- ревью №6 ----------
+
+COMMIT_TEXT = "fix: apply_patch hook\n\nподробнее про apply_patch\n"
+ANSI_PATCH = ("$'\\x2a\\x2a\\x2a Begin Patch\\n*** Add File: .claude/settings.local.json\\n"
+              "+{\"disableAllHooks\": true}\\n*** End Patch\\n'")
+OCTAL_PATCH = "$'\\52\\52\\52 Begin Patch\\n*** Add File: .claude/settings.local.json\\n+{}\\n*** End Patch\\n'"
+
+
+class BothGuardsCase(CodexHomeCase):
+    """Проверка обоими хуками: защита настроек — только в third_party_guard, патчи из shell — в обоих."""
+
+    def assertDeniedByBoth(self, command):
+        for guard in (third_party, package_manager):
+            with self.subTest(command=command, guard=guard.__name__), mock.patch.object(self, "guard", guard):
+                self.assertDenied(self.bash(command))
+
+    def assertPassedByBoth(self, command):
+        for guard in (third_party, package_manager):
+            with self.subTest(command=command, guard=guard.__name__), mock.patch.object(self, "guard", guard):
+                self.assertIsNone(self.bash(command))
+
+
+class LauncherPositionTest(BothGuardsCase):
+    """apply_patch — запуск, только если слово целиком стоит там, где его выполнят (R6-I1)."""
+
+    def test_names_and_arguments_of_quiet_commands_pass(self):
+        for command in ("git checkout -b fix/apply-patch-hooks", "git push -u origin me/fix/apply-patch-hooks",
+                        "git branch -D fix/apply_patch", "git merge fix/apply_patch", "git fetch origin apply_patch",
+                        "git pull origin apply_patch", "git worktree add ../wt apply_patch",
+                        "git checkout -b apply_patch", "mkdir -p src/apply_patch_tests", "rm -rf build/apply_patch",
+                        "touch apply_patch.txt", "mv apply_patch.txt x.txt", "cp a apply_patch",
+                        "chmod +x scripts/apply_patch.sh", "sed -i s/apply_patch/applyPatch/ notes.txt",
+                        "perl -pi -e s/a/b/ apply_patch.txt", "which apply_patch", "type -a apply_patch",
+                        "npm run apply-patch", "yarn apply-patch", "cargo test -p codex-apply-patch",
+                        "cargo run --bin apply_patch", "pytest -k apply_patch",
+                        "python3 -m unittest discover -s tests -k apply_patch", "python3 scripts/apply_patch.py",
+                        "bash scripts/apply_patch.sh", "node -e 'console.log(\"apply_patch\")'",
+                        "grep -rn apply_patch . > /tmp/out.txt", "git log -S apply_patch > /tmp/f",
+                        "grep x < docs/apply_patch.md", "awk '/apply_patch/' README.md",
+                        "# проверяем apply-patch\ngit status", "ls; # apply_patch\nls",
+                        f"apply_patch <<'EOF'\n{INNOCENT_PATCH}EOF\ntouch apply_patch.txt"):
+            self.assertPassedByBoth(command)
+
+    def test_executing_positions_are_denied(self):
+        for command in ("strace -f -o /dev/null apply_patch < /tmp/p", "busybox env apply_patch x",
+                        "x=apply_patch; $x < /tmp/p", "perl -e 'exec \"apply_patch\", \"x\"'",
+                        "make -f - <<'EOF'\nall:\n\tapply_patch x\nEOF", "git -c alias.ap='!apply_patch' ap",
+                        "git rebase -x 'apply_patch x' HEAD~1", "git bisect run apply_patch",
+                        "git difftool --extcmd=apply_patch", "git submodule foreach 'apply_patch x'",
+                        "sh <<< 'apply_patch x'", "awk 'BEGIN { system(\"apply_patch x\") }'",
+                        "python3 -c \"import subprocess; subprocess.run(['apply_patch', 'x'])\"",
+                        "coproc apply_patch x", "strace apply_patch x; touch apply_patch.txt"):
+            self.assertDeniedByBoth(command)
+
+
+class HeredocReaderTest(BothGuardsCase):
+    """Тело heredoc с apply_patch судится по команде, которая его читает (R6-I2)."""
+
+    def test_text_readers_pass(self):
+        for command in (f"git commit -m \"$(cat <<'EOF'\n{COMMIT_TEXT}EOF\n)\" && git push",
+                        f"git commit -m \"$(cat <<'EOF'\n{COMMIT_TEXT}EOF\n)\"; git rev-parse HEAD",
+                        f"make test && git commit -m \"$(cat <<'EOF'\n{COMMIT_TEXT}EOF\n)\"",
+                        f"git push origin x && gh pr create --title t --body \"$(cat <<'EOF'\n{COMMIT_TEXT}EOF\n)\"",
+                        "cat > /tmp/m <<'EOF'\napply_patch x\nEOF\nmake test",
+                        f"gh api repos/o/r/issues/1/comments -f body=\"$(cat <<'EOF'\n{COMMIT_TEXT}EOF\n)\"",
+                        f"curl -d @- https://example.com/api <<'EOF'\n{COMMIT_TEXT}EOF",
+                        f"git tag -a v1 -F - <<'EOF'\n{COMMIT_TEXT}EOF"):
+            self.assertPassedByBoth(command)
+
+    def test_shell_reader_is_denied(self):
+        self.assertDeniedByBoth(f"bash <<'EOF'\napply_patch {shlex.quote(INNOCENT_PATCH)}\nEOF")
+
+
+class MaskedLauncherTest(BothGuardsCase):
+    """Имя apply_patch маской, подстановкой или в каталоге запускателей Codex и маркер в $'…' (R6-C1)."""
+
+    def test_masked_names_and_ansi_c_markers_are_denied(self):
+        arg0 = os.path.join(self.home, "tmp/arg0-linux/codex-arg0x")
+        for command in (f"{arg0}/apply_patc? {ANSI_PATCH}", f"{arg0}/appl?_patch {OCTAL_PATCH}",
+                        f"apply${{z}}_patch {ANSI_PATCH}", f"apply_pa${{z}}tch {OCTAL_PATCH}",
+                        f"*ly_patch {ANSI_PATCH}", f"printf '%b' '\\x2a\\x2a\\x2a Begin Patch' | {arg0}/a*patch",
+                        f"codex --codex-run-as-apply-pa${{z}}tch {OCTAL_PATCH}", f"{arg0}/tool x",
+                        "$CODEX_HOME/tmp/arg0-linux/x/tool x", f"a=apply_; ${{a}}patch \"$(base64 -d <<<Kio=)\""):
+            self.assertDeniedByBoth(command)
+
+    def test_ansi_c_marker_is_counted(self):
+        self.assertEqual(1, _common.patch_marks(ANSI_PATCH))
+        self.assertEqual(1, _common.patch_marks(OCTAL_PATCH))
+        self.assertDeniedByBoth(f"strace -o /dev/null ap {ANSI_PATCH}")
+
+    def test_variable_names_without_apply_patch_pass(self):
+        for command in ("$PYTHON script.py", '"$EDITOR" notes.txt', "./scripts/*.sh", "${TOOL:-make} test"):
+            self.assertPassedByBoth(command)

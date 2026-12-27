@@ -12,7 +12,9 @@ Bash), разбор адресов, таблица опций команд и и
 """
 import bisect
 import collections
+import fnmatch
 import functools
+import itertools
 import json
 import os
 import re
@@ -1816,11 +1818,12 @@ SHELL_PATCH_UNMATCHED = (
     'тексте, а не патч, запиши файл через Write или Edit.'
 )
 SHELL_PATCH_LAUNCHER = (
-    'В команде есть apply_patch (applypatch, --codex-run-as-apply-patch) не простым вызовом, который хук '
-    'разбирает: через другую программу (strace, busybox, perl, make, git alias…), в коде интерпретатора, '
-    'в присваивании (имя команды из переменной) или в теле heredoc, которое читает не apply_patch. Что '
-    'получит apply_patch, хук не '
-    'видит, поэтому команда отклонена. Передай патч инструментом apply_patch.'
+    'Команда может запустить apply_patch (applypatch, --codex-run-as-apply-patch) не простым вызовом, '
+    'который хук разбирает: через другую программу (strace, busybox, make, git alias…), из кода '
+    'интерпретатора (system, exec…), через присваивание (имя команды из переменной), из тела heredoc или '
+    'строки <<<, которые читает оболочка или такая программа, или по имени команды из маски, подстановки '
+    'или каталога запускателей Codex (…/.codex/tmp/arg0*/…). Что получит apply_patch, хук не видит, '
+    'поэтому команда отклонена. Передай патч инструментом apply_patch.'
 )
 
 
@@ -1895,8 +1898,29 @@ def unmatched_patch(bash, found, reads_only):
     return sum(text.count(PATCH_BEGIN) for text in texts if text in bash.command) < total
 
 
+ANSI_C = re.compile(r"""\$'((?:[^'\\]|\\.)*)'""", re.S)
+ANSI_ESCAPE = re.compile(r'\\(x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|c.|.)', re.S)
+ANSI_SIMPLE = {'n': '\n', 't': '\t', 'r': '\r', 'a': '\a', 'b': '\b', 'e': '\x1b', 'E': '\x1b', 'f': '\f',
+               'v': '\v'}
+
+
+def ansi_c(text):
+    """Escape-последовательности строки ANSI-C ($'…' без $ и кавычек): \\xNN, \\NNN, \\uNNNN, \\n, \\cX…"""
+    def char(match):
+        code = match.group(1)
+        if code[0] in 'xuU':
+            return chr(min(int(code[1:], 16), 0x10FFFF))
+        if code[0].isdigit():
+            return chr(int(code, 8) & 0xFF)
+        if code[0] == 'c' and len(code) > 1:
+            return chr(ord(code[1]) & 0x1F)
+        return ANSI_SIMPLE.get(code, code)
+    return ANSI_ESCAPE.sub(char, text)
+
+
 def patch_marks(text):
-    """Сколько *** Begin Patch в тексте без кавычек, \\ и $ перед кавычкой ($'…')."""
+    """Сколько *** Begin Patch в тексте: строки $'…' раскрыты, кавычки и \\ сняты."""
+    text = ANSI_C.sub(lambda match: ansi_c(match.group(1)), text)
     return re.sub(r'''['"\\]|\$(?=['"])''', '', text).count(PATCH_BEGIN)
 
 
@@ -1906,35 +1930,102 @@ def apply_patch_named(text):
     return bool(APPLY_PATCH_HINT.search(re.sub(r'''['"\\]''', '', text))) or APPLY_PATCH_FLAG in text
 
 
-# Кроме читающих команд, тело heredoc с apply_patch в тексте как данные читают только эти.
-HEREDOC_DATA = {'cat', 'tee', 'mkdir', 'touch'}
+# apply_patch или applypatch целым словом (не fix/apply-patch-hooks, не apply_patch.py).
+LAUNCHER_WORD = re.compile(r'(?<![\w.-])(?:apply_patch|applypatch)(?![\w.-])')
+# Команда, где может быть запуск apply_patch: дальше разбор слов (см. hidden_launcher).
+LAUNCHER_HINT = re.compile(r'appl|patc|atch|arg0|codex-run', re.I)
+# Вызов программы в коде интерпретатора: только рядом с ним слово apply_patch — запуск.
+EXEC_IN_CODE = re.compile(r'system|exec|spawn|popen|subprocess|child_process|check_output|check_call|'
+                          r'\brun\b|\bcall\b|\bqx\b|passthru|proc_open|`', re.I)
+CODEX_ARG0 = re.compile(r'(?:\.codex|CODEX_HOME\}?)/tmp/arg0')
+SUBSTITUTION_PART = re.compile(r'\$\{[^}]*\}|\$\w+|`|' + MARK + r'\w*' + MARK)
+CODE_COMMANDS = INTERPRETERS | {'awk', 'gawk', 'mawk', 'nawk'}
+# Команды, которые не запускают свои аргументы: слово apply_patch в них — имя ветки, файла, теста.
+QUIET_COMMANDS = {'which', 'type', 'whereis', 'man', 'help', 'cd', 'ls', 'mkdir', 'touch', 'rm', 'rmdir',
+                  'unlink', 'mv', 'cp', 'ln', 'chmod', 'chown', 'chgrp', 'install', 'tee', 'cat', 'gh', 'curl',
+                  'wget', 'cargo', 'pytest', 'npm', 'yarn', 'pnpm', 'go', 'pip', 'pip3', 'codex', 'claude'}
+# git, который запускает команды: rebase -x, bisect run, difftool --extcmd, submodule foreach, alias…
+GIT_RUNNERS = {'rebase', 'bisect', 'difftool', 'mergetool', 'submodule', 'filter-branch', 'config'}
 
 
-def hidden_launcher(bash, reads_only):
-    """apply_patch назван в команде не простым вызовом, который хук судит: слово есть в простой команде,
-    которая не вызов apply_patch, не bash -c/eval (их команды разобраны отдельно), не find -exec и не
-    только читает (strace apply_patch, x=apply_patch, perl -e 'exec "apply_patch"'); в теле heredoc,
-    когда тела не разобраны как команды, а в команде есть не только чтение и запись данных (make -f -,
-    python3 -); или в тексте, но ни в одном слове и ни в одном теле."""
-    if not apply_patch_named(bash.command):
+def could_be(word, names):
+    """Слово с маской или подстановкой может оказаться одним из names: подстановки — как *, и в слове есть
+    буквальный символ (apply${z}_patch, a*patch, appl?_patch; не $PYTHON и не *)."""
+    mask = SUBSTITUTION_PART.sub('*', word)
+    if mask == word and not re.search(r'[*?\[]', word):
         return False
-    seen, data_only = False, True
+    return bool(re.sub(r'[*?\[\]]', '', mask)) and any(fnmatch.fnmatchcase(name, mask) for name in names)
+
+
+def arg0_path(word):
+    """Путь в каталог запускателей Codex $CODEX_HOME/tmp/arg0* (CODEX_HOME — из окружения хука)."""
+    home = os.path.realpath(os.path.expanduser(os.environ.get('CODEX_HOME') or '~/.codex'))
+    return os.path.normpath(expand_home(word)).startswith(os.path.join(home, 'tmp', 'arg0'))
+
+
+def launcher_kind(simple, lists):
+    """Как простая команда обходится со своими словами: 'apply' — вызов apply_patch (его судят);
+    'quiet' — не запускает их; 'code' — запускает код интерпретатора; 'run' — может запустить слово."""
+    reads_only, harmless, sed_runs_nothing = lists
+    if apply_patch_args(simple.words) is not None:
+        return 'apply'
+    name, args = command_name(simple.words)
+    options, sub = git_subcommand(['git'] + args) if name == 'git' else ([], [])
+    if name == 'git':
+        runs = {'-c', '--config-env'} & {option for option, _ in options} or sub[:1] and sub[0] in GIT_RUNNERS
+        return 'run' if runs else 'quiet'
+    if name == 'sed':
+        return 'quiet' if sed_runs_nothing(args) else 'run'
+    if name == 'find':
+        return 'run' if any(a.startswith(('-exec', '-ok')) for a in args) else 'quiet'
+    if name in CODE_COMMANDS:
+        return 'code'
+    if name in QUIET_COMMANDS or name in harmless or reads_only(simple.words):
+        return 'quiet'
+    return 'run'
+
+
+def launches(kind, text):
+    """Текст, который команда вида kind запускает, называет apply_patch целым словом."""
+    return bool(LAUNCHER_WORD.search(text)) and (kind == 'run' or (kind == 'code' and EXEC_IN_CODE.search(text)))
+
+
+def hidden_launcher(bash, lists):
+    """apply_patch запускается не простым вызовом, который хук судит. Отказ — когда целое слово
+    apply_patch (applypatch) стоит там, где его выполнят: в словах команды, которая может их запустить
+    (strace, busybox, make, git -c alias…, код с system/exec у интерпретатора), в присваивании, в строке
+    <<< и в теле heredoc, которое читает такая команда или оболочка; или когда имя команды — маска или
+    подстановка, совместимая с apply_patch (a*patch, apply${z}_patch), путь в каталог запускателей Codex
+    (…/.codex/tmp/arg0*/…), а флаг — с подстановкой (--codex-run-as-apply-pa${z}tch). Команды, которые
+    слов не запускают (git checkout, mkdir, which, cargo, pytest, grep…), цели перенаправлений и
+    комментарии (# в начале команды) не в счёт; bash -c и eval разобраны как свои команды."""
+    if not apply_patch_named(bash.command) and not LAUNCHER_HINT.search(bash.command):
+        return False
+    readers = set()
     for simple in bash.with_shell_bodies:
-        name, rest = command_name(simple.words)
-        recognized = apply_patch_args(simple.words) is not None
-        reading = reads_only(simple.words) and not simple.outputs
-        data_only = data_only and (recognized or reading or name in HEREDOC_DATA)
-        if not any(apply_patch_named(word) for word in simple.words + simple.herestrings):
+        if not simple.words or simple.words[0].startswith('#'):
             continue
-        seen = True
-        exec_patch = name == 'find' and any(apply_patch_args(words) is not None for words in find_exec(rest))
-        if not (recognized or reading or exec_patch or nested_script(simple.words) is not None):
+        kind = launcher_kind(simple, lists)
+        name = strip_wrappers(simple.words)[:1]
+        if kind != 'apply' and name:
+            spelled = {os.path.basename(name[0]), os.path.basename(re.sub(
+                r'\$(\\\S*)', lambda match: ansi_c(match.group(1)), name[0]))}
+            if spelled & set(APPLY_PATCH_COMMANDS) or CODEX_ARG0.search(name[0]) or arg0_path(name[0]) \
+                    or any(could_be(spell, APPLY_PATCH_COMMANDS) for spell in spelled):
+                return True
+        if any(word.startswith('--c') and could_be(word, (APPLY_PATCH_FLAG,)) for word in simple.words):
             return True
-    if any(apply_patch_named(body) for body in bash.bodies):
-        seen = True
-        if bash.with_shell_bodies is bash.commands and not data_only:
+        assignments = list(itertools.takewhile(ASSIGNMENT.match, simple.words))
+        if any(LAUNCHER_WORD.search(word.split('=', 1)[1]) for word in assignments):
+            return True  # x=apply_patch; $x …
+        if simple.heredoc:
+            readers.add(kind)
+        if kind == 'apply' or (nested_script(simple.words) is not None and not simple.herestrings):
+            continue
+        texts = simple.words[len(assignments) + 1:] + simple.herestrings
+        if any(launches(kind, text) for text in (texts if kind == 'run' else [' '.join(texts)])):
             return True
-    return not seen
+    return any(launches(kind, body) for kind in readers for body in bash.bodies)
 
 
 def shell_patch_verdict(hook_name, phases, bash, cwd):
@@ -1946,13 +2037,15 @@ def shell_patch_verdict(hook_name, phases, bash, cwd):
         found = shell_patches(bash, cwd)
         if any(text is None or directory is None for text, directory in found):
             return [('deny', SHELL_PATCH_UNSEEN)]
-        from _settings_guard import reads_only  # _settings_guard сам импортирует _common
-        if hidden_launcher(bash, reads_only):
+        # _settings_guard сам импортирует _common: его списки команд — при вызове.
+        from _settings_guard import HARMLESS, reads_only, sed_runs_nothing
+        if hidden_launcher(bash, (reads_only, HARMLESS, sed_runs_nothing)):
             return [('deny', SHELL_PATCH_LAUNCHER)]
         if unmatched_patch(bash, found, reads_only):
             return [('deny', SHELL_PATCH_UNMATCHED)]
         return (patch_verdict(hook_name, phases, text, directory) for text, directory in found)
-    if not patch_marks(bash.command) and not apply_patch_named(bash.command):
+    if not patch_marks(bash.command) and not apply_patch_named(bash.command) \
+            and not LAUNCHER_HINT.search(bash.command):
         return None  # ни патча, ни apply_patch
     with deny_on_timeout(SHELL_PATCH_UNMATCHED):
         return deny_on_timeout.settle(combined(verdicts()))
