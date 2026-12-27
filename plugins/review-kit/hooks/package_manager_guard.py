@@ -246,13 +246,15 @@ def tokens(line):
 
 
 def shlex_tokens(line):
+    """Слова строки; лексер не разобрал её (незакрытая кавычка, \\ в самом конце, $'…' с \\') — грубое деление,
+    как PLAIN_TOKEN, а из слов сняты кавычки и \\ ('www/css/b.css' — www/css/b.css)."""
     lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ''
     try:
         return list(lexer)
     except ValueError:
-        return line.split()
+        return [word for word in (re.sub(r'''['"\\]''', '', token) for token in PLAIN_TOKEN.findall(line)) if word]
 
 
 def events(command):

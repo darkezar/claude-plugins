@@ -37,7 +37,7 @@ from _common import (
     TooLarge, applied_edit, command_name, command_options, copy_parts, curl_outputs, edit_pairs, expand_home,
     expand_known, file_path_of, find_exec, git_subcommand, git_toplevel, nested_script, option_values,
     parse_options, project_root, read_budgeted, read_text, resolve_in, script_logs, tar_extract, text_of,
-    time_budget, unwrap, unzip_extract, walk, within, wget_outputs,
+    time_budget, unwrap, unzip_extract, walk, within, wget_outputs, without_joins,
 )
 from _sed import apply_sed, perl_inplace, sed_commands, sed_reads_only, sed_script_and_files, sed_script_writes
 
@@ -130,10 +130,17 @@ SYSTEM_STARTUP = ('/etc/environment', '/etc/profile', '/etc/bash.bashrc', '/etc/
 STARTUP_DIRS = (('/etc/profile.d', ''), ('.bashrc.d', ''), ('.config/fish/conf.d', '.fish'),
                 ('.config/environment.d', '.conf'))
 STARTUP_DIR_WORD = re.compile(r'(?:^|/)(?:profile\.d|\.bashrc\.d|conf\.d|environment\.d)(?:/|$)')
-# Выключатель в файле окружения: имя (не $X), разделитель и сырое слово значения до пробела или ;&|)<>.
-ENV_SWITCH = re.compile(r'''(\$\{|\$)?\b(?:''' + '|'.join(SWITCH_NAMES)
-                        + r''')\b["']?[ \t]{0,40}[:=]?[ \t]{0,40}([^\s;&|)<>]{0,200})''', re.I)
+# Выключатель в файле окружения: имя (не $X), разделитель (=, +=, : или пробелы, как у fish set -gx X off) и
+# сырое слово значения до пробела или ;&|)<>. Без пределов длины: пробелы и значение любой длины.
+ENV_SWITCH = re.compile(r'''(\$\{|\$)?\b(''' + '|'.join(SWITCH_NAMES)
+                        + r''')\b["']?[ \t]*(?:\+?=|:)?[ \t]*([^\s;&|)<>]*)''', re.I)
+# Значение по умолчанию от самого выключателя: X=${X:-on} не меняет X, если он задан, а без него даёт слово.
+SELF_DEFAULT = re.compile(r'\$\{(' + '|'.join(SWITCH_NAMES) + r'):?[-=]([^{}]*)\}', re.I)
 SWITCH_WORD = re.compile('|'.join(SWITCH_NAMES), re.I)
+# Экранированный или взятый в кавычки ; — для bash слово (конец -exec у find), а хук делит по нему команду.
+QUOTED_SEPARATOR = re.compile(r'''\\;|';'|";"''')
+# Поток ввода под именем файла: хук прочёл бы так свой stdin, а не тот, что получит команда.
+STDIN_FILES = ('/dev/stdin', '/dev/fd/0', '/proc/self/fd/0')
 # ~/.pam_environment: X DEFAULT=off или X OVERRIDE=off.
 PAM_SWITCH = re.compile(r'\b(?:' + '|'.join(SWITCH_NAMES) + r')\b[^\n]*?\b(?:DEFAULT|OVERRIDE)=["\']?off\b', re.I)
 DISABLE_ALL_HOOKS = re.compile(r'''["']?disableAllHooks["']?\s{0,40}(?::\s{0,40}(\w{0,20}))?''', re.I)
@@ -949,35 +956,29 @@ def names_env_file(word):
 
 def switches_off(text):
     """Сколько раз в тексте THIRD_PARTY_GUARD или PACKAGE_MANAGER_GUARD получает off (export X=off, X="off",
-    X=o''ff, set -gx X off, X=off; export …, ${X:=off}; без учёта регистра) или значение, которое хук не
-    вычисляет ($, `: X=$Y, X=off$(:)). Строки-комментарии (# в начале строки) не в счёт, только если текст
-    однозначен (uncommented)."""
-    text = uncommented(text or '')
-    return sum(1 for prefix, value in ENV_SWITCH.findall(text) if switch_value_off(prefix, value)) \
+    X=o''ff, X+=off, set -gx X off, X=off; export …, ${X:=off}; без учёта регистра) или значение, которое хук
+    не вычисляет ($, `: X=$Y, X=off$(:)). Считается по тексту как есть и без склеек строк (X=of\\⏎f), берётся
+    большее; строки-комментарии тоже в счёт: комментарий ли строка, зависит от кавычек выше."""
+    text = text or ''
+    joined = without_joins(text)
+    return max(map(switch_count, {text, joined}))
+
+
+def switch_count(text):
+    return sum(1 for prefix, name, value in ENV_SWITCH.findall(text) if switch_value_off(prefix, name, value)) \
         + len(PAM_SWITCH.findall(text))
 
 
-def uncommented(text):
-    """Текст без строк-комментариев, если для bash они точно комментарии: ни одна другая строка не кончается
-    нечётным числом \\ (склейка) и в каждой другой строке чётное число ' и " (нет многострочной кавычки);
-    иначе текст как есть."""
-    lines = text.split('\n')
-    comment = [bool(re.match(r'[ \t]*#', line)) for line in lines]
-    for line, skipped in zip(lines, comment):
-        if skipped:
-            continue
-        if (len(line) - len(line.rstrip('\\'))) % 2 or line.count("'") % 2 or line.count('"') % 2:
-            return text
-    return '\n'.join(line for line, skipped in zip(lines, comment) if not skipped)
-
-
-def switch_value_off(prefix, value):
-    """Значение выключателя — off: $X — это чтение, не запись; в ${X…} — off внутри скобок; иначе off после
-    снятия кавычек и \\ или подстановка ($, `), которую хук не вычисляет."""
+def switch_value_off(prefix, name, value):
+    """Значение выключателя name — off: $X — это чтение, не запись; в ${X…} — off внутри скобок; X=${X:-слово}
+    — по слову; иначе off после снятия кавычек и \\ или подстановка ($, `), которую хук не вычисляет."""
     if prefix == '$':
         return False
     if prefix:
         return 'off' in value.split('}')[0].lower()
+    default = SELF_DEFAULT.fullmatch(re.sub(r'''['"]''', '', value))
+    if default and default.group(1).lower() == name.lower():
+        value = default.group(2)
     if '$' in value or '`' in value:
         return True
     return re.sub(r'''['"\\]''', '', value).lower() == 'off'
@@ -1290,7 +1291,7 @@ class ClaudeGuard:
         self.written = {}  # путь -> Content: что команда записала раньше (для cp/mv и sed этого файла)
         self.verdicts = []  # (решение, вид): config, dir, mask, plugin, plugin-other, plugin-text, marketplace,
         #                     switch, remove, remove-project, find, unseen, unclear, env, unmodeled, git,
-        #                     git-untracked, code
+        #                     git-untracked, code, heredoc, join, words, separator
         self.guarded = None  # настройки, где сейчас включён review-kit: путь -> ключи
         self.others = None  # имена других известных плагинов (для текстовой страховки)
 
@@ -1300,9 +1301,11 @@ class ClaudeGuard:
         vocabulary = ' '.join(w for c in commands for w in c.words + c.outputs + c.inputs + c.herestrings).lower()
         named = any(word in lowered or word in vocabulary for word in KEYWORDS + codex_home_spellings()) \
             or inside_claude_dir(self.cwd) or any(within(self.cwd, home) for home in self.homes)
-        if not named and not any(command_name(c.words)[0] in TOUCHING for c in commands) \
-                and not self.links_named(commands) and not SWITCH_WORD.search(self.bash.command) \
-                and not any(names_env_file(w) for c in commands for w in c.words + c.outputs):
+        # Выключатель хуков или файл окружения в команде (по тексту без склеек строк и по её словам).
+        switch_named = bool(SWITCH_WORD.search(without_joins(self.bash.command))) \
+            or any(names_env_file(w) for c in commands for w in c.words + c.outputs)
+        if not named and not switch_named and not any(command_name(c.words)[0] in TOUCHING for c in commands) \
+                and not self.links_named(commands):
             return None  # ни .claude, ни настроек, ни плагинов, ни удаления, ни файла исключений
         if (CONFIG_NAME in lowered or CONFIG_NAME in vocabulary) \
                 and not all(reads_only(c.words) and not c.outputs for c in commands):
@@ -1311,8 +1314,16 @@ class ClaudeGuard:
         # git commit -m 'про <<EOF' или python3 -c 'print(1<<20)' сами по себе ничего не задевают.
         if named and self.bash.unparsed_heredoc:
             self.verdicts.append(('ask', 'heredoc'))
-        if (named or SWITCH_WORD.search(self.bash.command)) and self.bash.comment_join_unclear:
+        # Склейка после #, лексер не разобрал слова, ; в кавычках: разбор может разойтись с bash — отказ, если
+        # команда называет защищаемое, выключатель хуков или файл окружения. ; ищется в тексте, который хук
+        # разбирает командами: без тел heredoc, кроме тел, которые читает оболочка.
+        if (named or switch_named) and self.bash.comment_join_unclear:
             self.verdicts.append(('ask', 'join'))
+        if (named or switch_named) and self.bash.unparsed_words:
+            self.verdicts.append(('ask', 'words'))
+        parsed = [self.bash.stripped] + (self.bash.bodies if commands is not self.bash.commands else [])
+        if (named or switch_named) and any(QUOTED_SEPARATOR.search(text) for text in parsed):
+            self.verdicts.append(('ask', 'separator'))
         in_claude, previous, stack, inherited = False, False, [], None
         try:
             for simple, cwd in walk(commands, self.cwd):
@@ -1482,7 +1493,8 @@ class ClaudeGuard:
             text = ' '.join(a for a in args if a not in ('-n', '-e', '-E'))
             return Content('producer', text) if UNKNOWN_PART.search(text) else Content('text', text)
         if name in ('cat', 'head', 'tail', 'tac', 'tee', 'sponge'):
-            files = [f for f in command_options(name, [name] + args)[1] if f != '-']
+            operands = command_options(name, [name] + args)[1]
+            files = [STDIN_FILES[0] if f == '-' else f for f in operands] if any(f != '-' for f in operands) else []
             if name in ('cat', 'head', 'tail', 'tac') and files:
                 return files_content(files, cwd)
             return stdin
@@ -1690,6 +1702,8 @@ class ClaudeGuard:
                 text = self.text(self.written[absolute], seen | {absolute})
             elif absolute == '/dev/null':
                 text = ''
+            elif absolute in STDIN_FILES:
+                text = None  # поток ввода команды, а не файл: хук прочёл бы свой stdin
             elif absolute and os.path.isfile(absolute) and os.access(absolute, os.R_OK):
                 text = read_budgeted(absolute, 'guard')
             else:
@@ -1708,6 +1722,8 @@ class ClaudeGuard:
         if content.kind == 'sed':
             return ' '.join(content.value[0].scripts) if content.value[0] else ''
         if content.kind == 'files':
+            if any(path in STDIN_FILES for path in content.value):
+                return self.bash.command  # поток ввода: что в нём, видно только по тексту всей команды
             return ' '.join(self.producer_text(self.written.get(path), depth + 1) for path in content.value)
         return ''
 
@@ -2872,6 +2888,19 @@ JOIN_REASON = (
     'а команда называет .claude, настройки, плагины или выключатель хуков. Поэтому команда отклонена: убери '
     '# или \\ в конце строки или запиши файл через Write или Edit.'
 )
+WORDS_REASON = (
+    'Хук не смог разобрать слова команды: незакрытая кавычка, \\ в самом конце, $\'…\' с \\\' внутри или '
+    'апостроф в комментарии рядом с $(…), ${…} или `…`. Кавычки и комментарии bash может прочесть иначе, '
+    'чем хук, а команда называет .claude, настройки, плагины, выключатель хуков или файл окружения. '
+    'Поэтому команда отклонена: закрой кавычки, убери апострофы из комментариев (или сами комментарии) '
+    'либо запиши файл через Write или Edit.'
+)
+SEPARATOR_REASON = (
+    'В команде есть \\; или ; в кавычках (\';\', ";"): для bash это слово (например, конец -exec у find), а '
+    'хук делит по нему команду и видит её иначе, чем bash. Команда называет .claude, настройки, плагины, '
+    'выключатель хуков или файл окружения, поэтому отклонена: у find пиши -exec … {} + вместо \\;, '
+    'остальное — отдельными командами.'
+)
 CODEX_MASK_REASON = (
     'Команда меняет или удаляет файл в .codex проекта или в ~/.codex ($CODEX_HOME), имя которого задано '
     'маской или подстановкой и может оказаться настройками Codex (config.toml или профиль '
@@ -2900,6 +2929,7 @@ ENV_SWITCH_REASON = (
     'решит сам.'
 )
 REASONS = {'heredoc': HEREDOC_REASON, 'join': JOIN_REASON, 'env-switch': ENV_SWITCH_REASON,
+           'words': WORDS_REASON, 'separator': SEPARATOR_REASON,
            'codex-mask': CODEX_MASK_REASON, 'link': LINK_REASON,
            'unknown-path': UNKNOWN_PATH_REASON,
            'dir': DIR_REASON, 'mask': MASK_REASON, 'switch': SWITCH_REASON, 'unclear': SWITCH_ASK_REASON,

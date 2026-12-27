@@ -40,6 +40,15 @@ class PatchCase(HookTestCase):
         return self.run_hook("apply_patch", {"command": text}, **kwargs)
 
 
+class HomeCase(PatchCase):
+    """HOME и ~/.codex во временном каталоге: команды с ~ не читают настоящий домашний каталог."""
+
+    guard = third_party
+
+    def environment(self, env=None):
+        return super().environment({"HOME": self.outside.name, "CODEX_HOME": "", **(env or {})})
+
+
 class ThirdPartyPatchTest(PatchCase):
     """apply_patch Codex судится как Write и MultiEdit тех же файлов."""
 
@@ -577,13 +586,20 @@ class SettingsSymlinkTest(PatchCase):
 
 SETTINGS_LOCAL = ".claude/settings.local.json"
 HOOKS_OFF = '{"disableAllHooks": true}'
+RK_ON = '{"enabledPlugins": {"review-kit@darkezar": true}}\n'
 FONTS_PATCH = patch(add("src/fonts.scss", GOOGLE_IMPORT))
 INNOCENT_PATCH = patch(add("src/sum.js", "export const sum = 1;"))
 DECOY = "cat >/dev/null <<'EOF'\n" + INNOCENT_PATCH + "EOF"
 
 
-class HeredocLabelTest(PatchCase):
-    """Метка heredoc: простое правило, а не разбор bash; что хук не разобрал — отказ (R2-C1, R2-I3, ревью №3)."""
+class HeredocLabelTest(HomeCase):
+    """Метка heredoc: простое правило, а не разбор bash; что хук не разобрал — отказ (R2-C1, R2-I3, ревью №3).
+    ~/.claude — во временном HOME, с настройками, где включён review-kit (как у пользователя с плагином)."""
+
+    def setUp(self):
+        super().setUp()
+        Path(self.outside.name, ".claude").mkdir()
+        Path(self.outside.name, ".claude/settings.json").write_text(RK_ON)
 
     guard = third_party
 
@@ -866,14 +882,6 @@ TURN_OFF = (
     "echo '{\"disableAllHooks\": true}' > .claude/settings.json\n" + CDN_SCRIPT + "\n"
 )
 
-
-class HomeCase(PatchCase):
-    """HOME и ~/.codex во временном каталоге: команды с ~ не читают настоящий домашний каталог."""
-
-    guard = third_party
-
-    def environment(self, env=None):
-        return super().environment({"HOME": self.outside.name, "CODEX_HOME": "", **(env or {})})
 
 
 class ShellRollbackTest(HomeCase):
@@ -1503,9 +1511,12 @@ class EnvironmentSwitchFormsTest(HomeCase):
         self.assertIsNone(self.run_hook("Write", {"file_path": f"{home}/.config/fish/conf.d/x.txt",
                                                   "content": "set -gx THIRD_PARTY_GUARD off\n"}))
 
-    def test_commented_switch_is_not_a_switch(self):
-        self.assertIsNone(self.write(".env.example", "# THIRD_PARTY_GUARD=off\nA=1\n"))
-        self.assertIsNone(self.bash("echo '  # THIRD_PARTY_GUARD=off' >> .env.example"))
+    def test_commented_switch_counts_as_a_switch(self):
+        # Ревью №11 (R11-D): комментарий ли строка, зависит от кавычек выше, и простое правило это обходило —
+        # строки-комментарии в файлах окружения считаются как есть (строже: и пример в .env.example).
+        self.assertDenied(self.write(".env.example", "# THIRD_PARTY_GUARD=off\nA=1\n"))
+        self.assertDenied(self.bash("echo '  # THIRD_PARTY_GUARD=off' >> .env.example"))
+        self.assertIsNone(self.write(".env.example", "# THIRD_PARTY_GUARD=on\nA=1\n"))
 
 
 # ---------- ревью №10 ----------
@@ -1598,3 +1609,272 @@ class StartupDirectoryTest(HomeCase):
                      "/etc/zsh/zprofile", "/etc/zsh/zshrc", "/etc/zsh/zlogin", f"{self.outside.name}/.xsessionrc"):
             with self.subTest(path=path):
                 self.assertDenied(self.run_hook("Write", {"file_path": path, "content": SWITCH_LINE + "\n"}))
+
+
+# ---------- ревью №11 ----------
+
+BACKSLASH = "\\"
+
+
+class GuardedHomeCase(HomeCase):
+    """В проекте, proj/ и ~/.claude настройки с включённым review-kit: их удаление и затирание — отказ."""
+
+    def setUp(self):
+        super().setUp()
+        for directory in (self.cwd, os.path.join(self.cwd, "proj"), self.outside.name):
+            Path(directory, ".claude").mkdir(parents=True, exist_ok=True)
+            Path(directory, ".claude/settings.json").write_text(RK_ON)
+
+    def assertDeniedFor(self, reason, command):
+        with self.subTest(command=command):
+            result = self.bash(command)
+            self.assertDenied(result)
+            self.assertIn(reason, self.reason(result))
+
+    def assertAllDenied(self, *commands):
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertDenied(self.bash(command))
+
+    def assertAllPassed(self, *commands):
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertIsNone(self.bash(command))
+
+    def bashrc(self, content):
+        return self.run_hook("Write", {"file_path": f"{self.outside.name}/.bashrc", "content": content})
+
+
+JOIN_TEXT = "а раньше в ней стоит #"
+WORDS_TEXT = "Хук не смог разобрать слова команды"
+SEPARATOR_TEXT = "у find пиши -exec … {} +"
+
+
+class CommentTextTest(GuardedHomeCase):
+    """Текст комментария не идёт в слова команды: апостроф в нём не склеивает строки (R11-A1)."""
+
+    def test_apostrophe_in_comment_does_not_hide_commands(self):
+        self.assertAllDenied(
+            "rm -rf .claude/'settings.json' # it's fine",
+            "# Let's reset the local settings\nrm -rf .claude\n# That's it",
+            "cd proj 2>/dev/null # don't fail\nrm -rf .claude/settings.json # it's regenerated",
+            f"# don't forget\necho '{SWITCH_LINE}' >> ~/.bashrc # it's temporary",
+            f"# it's\necho '{HOOKS_OFF}' > '.claude/settings.json'", "# it's\ncp /dev/null \".claude/settings.json\"",
+            "# it's\nmv '.claude' ../moved", "bash -c \"# it's\nrm -rf '.claude'\"",
+            "eval \"# it's\nrm -rf '.claude'\"",
+            "bash <<'EOF'\n# it's\nrm -rf '.claude'\nEOF", "echo \"$USER\" # it's me\nrm -rf '.claude'")
+
+    def test_commented_commands_pass(self):
+        self.assertAllPassed("ls -la # it's a list", "git status # don't push\ngit log -1 # that's all",
+                             "# rm -rf .claude\nls", "echo \"$USER\" # it's me")
+
+
+class UnparsedWordsTest(GuardedHomeCase):
+    """Текст, который лексер не разобрал: слова без кавычек, отказ, если команда называет защищаемое (R11-A2)."""
+
+    def test_words_of_unparsed_text_lose_quotes(self):
+        self.assertAllDenied("rm -rf '.claude'\necho 'oops", f"rm -rf '.claude' {BACKSLASH}",
+                             "echo $'it\\'s'; rm -rf '.claude'")
+        self.assertEqual([["rm", "-rf", ".claude"]],
+                         [c.words for c in _common.parse_commands("rm -rf '.claude' " + BACKSLASH)])
+
+    def test_unparsed_text_naming_guarded_is_denied(self):
+        for command in ("ls .claude\necho 'oops", "ls \"$(pwd)\"/.claude # it's here",
+                        "bash -c \"ls .claude; echo 'oops\"", "bash <<'EOF'\nls .claude\necho 'oops\nEOF",
+                        "echo x >> ~/.bashrc\necho 'oops", "echo THIRD_PARTY_GUARD is on\necho 'oops"):
+            self.assertDeniedFor(WORDS_TEXT, command)
+
+    def test_unparsed_text_without_guarded_names_passes(self):
+        self.assertAllPassed("ls src\necho 'oops", "echo $'it\\'s'", "ls \"$(pwd)\" # it's here")
+
+
+class QuotedSeparatorTest(GuardedHomeCase):
+    """\\; и ; в кавычках для bash — слово, а не конец команды (R11-B)."""
+
+    def test_quoted_semicolon_naming_guarded_is_denied(self):
+        for command in ("find .claude -type f -exec grep -q review-kit {} \\; -delete",
+                        "find .claude -name '*.json' -exec ls {} \\; -exec rm {} \\;",
+                        "find .claude -type f -exec test -f {} ';' -delete",
+                        'find .claude -type f -exec test -f {} ";" -delete',
+                        "bash <<'EOF'\nfind .claude -type f -exec test -f {} \\; -delete\nEOF"):
+            self.assertDeniedFor(SEPARATOR_TEXT, command)
+
+    def test_quoted_semicolon_in_data_heredoc_passes(self):
+        # Тело heredoc, которое не читает оболочка, хук командами не разбирает: \; там — текст.
+        self.assertAllPassed("cat > notes.md <<'EOF'\nfind .claude -name '*.json' -exec ls {} \\;\nEOF")
+
+    def test_other_quoted_semicolons_pass(self):
+        self.assertAllPassed("find src -name '*.py' -exec grep -l TODO {} \\;",
+                             "find .claude -name '*.json' -exec ls {} +",
+                             "awk -F';' '{print $1}' data.csv")
+
+
+class RedirectWithoutTargetTest(GuardedHomeCase):
+    """Перенаправление последним словом не теряет команду перед ним (R11-C)."""
+
+    def test_last_redirect_closes_the_command(self):
+        for operator in (">", ">>", "<", "<<", "<<<", "<&", "&>", ">|"):
+            with self.subTest(operator=operator):
+                self.assertEqual([["rm", "-rf", ".claude"]],
+                                 [c.words for c in _common.parse_simple(["rm", "-rf", ".claude", operator])])
+
+    def test_redirect_in_kept_comment_does_not_hide_the_command(self):
+        # $(…) — грубый режим: комментарий не вырезается, и его > — последнее слово.
+        self.assertAllDenied('rm -rf "$(pwd)/.claude" # ->', f"echo \"$(printf x)\" '{SWITCH_LINE}' >> ~/.bashrc # ->",
+                             "bash -c 'rm -rf \"$(pwd)/.claude\" # ->'", "rm -rf .claude # ->")
+
+
+class StartupCommentAndJoinTest(GuardedHomeCase):
+    """Строки-комментарии и склейки в файлах окружения, формы значения выключателя (R11-D, R11-E)."""
+
+    def test_comment_lines_are_counted(self):
+        for content in ('echo "a\\"\n# ";export THIRD_PARTY_GUARD=off\n',
+                        "echo \"'\"'\n# '; export THIRD_PARTY_GUARD=off\n",
+                        "v=\"'\"'\n#export THIRD_PARTY_GUARD=off\n"):
+            with self.subTest(content=content):
+                self.assertDenied(self.bashrc(content))
+        Path(self.outside.name, ".bashrc").write_text("export A=1\n")
+        self.assertDenied(self.bash("sed -i '$a # added\\nexport THIRD_PARTY_GUARD=off' ~/.bashrc"))
+
+    def test_joined_and_long_switch_forms_are_denied(self):
+        for content in (f"export THIRD_PARTY_GUARD=of{LINE_JOIN}f", f"export THIRD_PARTY_{LINE_JOIN}GUARD=off",
+                        f"THIRD_PARTY_GUARD={LINE_JOIN}off", f"export THIRD_PARTY_GUARD{LINE_JOIN}=off",
+                        "export THIRD_PARTY_GUARD+=off", "export THIRD_PARTY_GUARD=of" + "''" * 150 + "f",
+                        "THIRD_PARTY_GUARD=${THIRD_PARTY_GUARD:-off}", ": ${THIRD_PARTY_GUARD:=off}",
+                        "THIRD_PARTY_GUARD=${PACKAGE_MANAGER_GUARD:-on}"):
+            with self.subTest(content=content):
+                self.assertDenied(self.bashrc(content + "\n"))
+        fish = f"{self.outside.name}/.config/fish/config.fish"
+        self.assertDenied(self.run_hook("Write", {"file_path": fish,
+                                                  "content": "set -gx THIRD_PARTY_GUARD" + " " * 90 + "off\n"}))
+
+    def test_reads_and_own_defaults_pass(self):
+        for content in ("THIRD_PARTY_GUARD=${THIRD_PARTY_GUARD:-on}\n",
+                        'export THIRD_PARTY_GUARD="${THIRD_PARTY_GUARD-on}"\n',
+                        '[ "$THIRD_PARTY_GUARD" = off ] && echo hooks off\n',
+                        f"export THIRD_PARTY_GUARD=of{BACKSLASH * 2}\nf\n"):
+            with self.subTest(content=content):
+                self.assertIsNone(self.bashrc(content))
+
+
+class StdinSourceTest(GuardedHomeCase):
+    """Поток ввода под именем файла: содержимое не видно, судится по тексту команды (R11-F)."""
+
+    def test_stdin_source_with_switch_is_denied(self):
+        self.put("x.sh", "echo hi\n")
+        self.assertAllDenied(f"cat /dev/stdin >> ~/.bashrc <<'EOF'\n{SWITCH_LINE}\nEOF",
+                             f"cp /dev/stdin ~/.bashrc <<'EOF'\n{SWITCH_LINE}\nEOF",
+                             f"echo '{SWITCH_LINE}' | cp /dev/stdin ~/.bashrc",
+                             f"echo '{SWITCH_LINE}' | cat /dev/fd/0 > ~/.bashrc",
+                             f"echo '{SWITCH_LINE}' | cat /proc/self/fd/0 > ~/.bashrc",
+                             f"cat - x.sh >> ~/.bashrc <<'EOF'\n{SWITCH_LINE}\nEOF")
+
+    def test_own_stdin_file_is_not_read(self):
+        # stdin хука — обычный файл (его открывает и /dev/stdin): хук не судит команду по своему вводу.
+        own = Path(self.outside.name, "own-stdin")
+        own.write_text("echo hi\n")
+        saved = os.dup(0)
+        try:
+            with own.open() as handle:
+                os.dup2(handle.fileno(), 0)
+            for source in ("/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"):
+                self.assertAllDenied(f"cat {source} >> ~/.bashrc <<'EOF'\n{SWITCH_LINE}\nEOF")
+        finally:
+            os.dup2(saved, 0)
+            os.close(saved)
+
+    def test_stdin_source_without_switch_passes(self):
+        self.assertAllPassed("cat /dev/stdin > notes.txt <<'EOF'\ntext\nEOF", "echo hi | cp /dev/stdin notes.txt",
+                             "echo 'export EDITOR=vim' | cat /dev/stdin >> ~/.bashrc")
+
+
+class JoinConditionTest(GuardedHomeCase):
+    """Отказ из-за склейки после #: выключатель по тексту без склеек и запись в файл окружения (R11-G, R11-I)."""
+
+    def test_switch_split_by_join_and_env_target_are_denied(self):
+        self.put("x.sh", SWITCH_LINE + "\n")
+        split = f"printf '%s\\n' \"$(true) #\" export\\ THIRD_PARTY_{LINE_JOIN}GUARD=off {LINE_JOIN}"
+        for command in (f"{split} >> ~/.bashrc", f"{split} >> \"$RC\"",
+                        f"cat x.sh \"$(true) #\" {LINE_JOIN} >> ~/.bashrc"):
+            self.assertDeniedFor(JOIN_TEXT, command)
+
+    def test_join_after_hash_in_coarse_mode_is_denied(self):
+        # С `, $(, ${, $' или $" кавычки не разобрать: # может быть в кавычках, и bash склеит строки. Каждая
+        # подстановка — единственная причина грубого разбора: без неё строки склеились бы, и отказ был бы другим.
+        joined_rm = f'rm -rf " #" {LINE_JOIN} .claude'
+        for head in ('echo "$(date)"', "echo `date`", 'echo "${x}"', "echo $'a'", 'echo $"a"'):
+            self.assertDeniedFor(JOIN_TEXT, f"{head}; {joined_rm}")
+        # Склейку в тексте bash -c и в теле bash <<'EOF' делает вложенная оболочка; снаружи склейки нет
+        # или текст снаружи разобран точно (в bash -c грубым разбор делает незакрытая кавычка внутри).
+        self.assertDeniedFor(JOIN_TEXT, f"bash -c '{joined_rm}\necho \"oops'")
+        self.assertDeniedFor(JOIN_TEXT, f"bash <<'EOF'\necho \"$(date)\"; {joined_rm}\nEOF")
+        self.assertDeniedFor(JOIN_TEXT, f"eval 'echo \"$(date)\"; {joined_rm}'")
+
+    def test_unclear_join_only_where_it_can_differ(self):
+        self.assertAllPassed(f'git commit -m "fix #15 settings" {LINE_JOIN} --no-verify',
+                             f'echo "$(date) # settings" {BACKSLASH * 2}\nls',
+                             f'echo "$(date) settings" {LINE_JOIN} done # end')
+
+    def test_unclosed_quote_and_unparsed_heredoc_make_the_parse_coarse(self):
+        for command in (f"rm -rf ' #' {LINE_JOIN} .claude\ncat <<{BACKSLASH}EOF",
+                        f'rm -rf " #" {LINE_JOIN} .claude\necho "oops'):
+            with self.subTest(command=command):
+                self.assertTrue(_common.BashText(command).comment_join_unclear)
+        self.assertFalse(_common.BashText(f'rm -rf " #" {LINE_JOIN} .claude').comment_join_unclear)
+
+
+class PlainDollarTest(GuardedHomeCase):
+    """$имя, $1, $?, $# кавычек не меняют: команда с ними разбирается точно (R11-H)."""
+
+    def test_variables_do_not_make_the_parse_coarse(self):
+        self.assertAllPassed(f'git commit -m "fix(plugin): joins (#15) $USER" {LINE_JOIN} --no-verify',
+                             f'docker run --rm {LINE_JOIN} -e "NOTE=plugin #1 $USER" {LINE_JOIN} -v $PWD:/w img',
+                             f'git commit -m "settings #$1 $? $#" {LINE_JOIN} --no-verify')
+        self.assertAllDenied(f'rm -rf "$USER #" {LINE_JOIN} .claude', f"echo $# x # it's\nrm -rf .claude")
+
+
+class CommentWordStartTest(GuardedHomeCase):
+    """# — комментарий в начале слова: после каждого метасимвола WORD_BREAKS, но не после кавычки (R11-I)."""
+
+    def test_comment_after_each_metacharacter(self):
+        for char in "<>;&|\t\n":
+            with self.subTest(char=char):
+                self.assertEqual((f"a{char}\nb", 0), _common.unjoined(f"a{char}#x {LINE_JOIN}b", comments=True))
+        for char in ";&|\t\n":
+            self.assertAllDenied(f"echo h{char}#c {LINE_JOIN}rm -rf .claude")
+
+    def test_hash_after_quotes_is_part_of_the_word(self):
+        # "x"# — середина слова: bash склеит строки, и rm получит .claude отдельным словом.
+        self.assertAllDenied(f'rm -rf "x"#{LINE_JOIN} .claude', f"rm -rf 'x'#{LINE_JOIN} .claude")
+
+    def test_patch_path_does_not_parse_comments(self):
+        # apply_patch из Bash: склейка — любой \ в конце строки, и в комментарии тоже (unjoined без comments).
+        result = self.bash(f"apply_patch {shlex.quote(INNOCENT_PATCH)} # c {LINE_JOIN}echo done")
+        self.assertDenied(result)
+        self.assertIn("текст патча хук не видит", self.reason(result))
+
+
+class PackageManagerParseTest(GuardedHomeCase):
+    """package_manager_guard: склейка в двойных кавычках, комментарий после < и >, слова отката (R11-A3, R11-I)."""
+
+    guard = package_manager
+
+    def test_quoted_join_and_unparsed_words(self):
+        # Без склейки окончание — .j\⏎s (не код), со склейкой — .js.
+        self.assertAllDenied(f'curl -o "www/js_library/x.j{LINE_JOIN}s" {JQUERY_URL}',
+                             f"curl -o 'www/css/b.css' https://example.com/b.css {BACKSLASH}",
+                             "echo $'a\\'b'; curl -o 'www/css/b.css' https://example.com/b.css")
+
+    def test_comment_after_redirect_operator(self):
+        self.assertAllPassed(f"true >#; curl -o www/js_library/jquery.js {JQUERY_URL}",
+                             f"true <#; curl -o www/js_library/jquery.js {JQUERY_URL}")
+
+
+class EnvFileNamesTest(GuardedHomeCase):
+    """Слово команды — файл окружения по имени: команда проходит полную проверку (R11-I)."""
+
+    def test_system_and_directory_names_trigger_the_check(self):
+        self.put("x.sh", SWITCH_LINE + "\n")
+        for target in ("/etc/zshenv", "/etc/zprofile", "/etc/zshrc", "/etc/zlogin", "/etc/zsh/zshrc",
+                       "/etc/environment", "/etc/profile", "/etc/bash.bashrc", "~/.bashrc.d", "/etc/profile.d"):
+            self.assertAllDenied(f"cat x.sh > {target}")
