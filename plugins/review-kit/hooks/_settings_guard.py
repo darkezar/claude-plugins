@@ -1041,13 +1041,16 @@ class ClaudeGuard:
         stdin = Content('text', '\n'.join(self.bash.bodies)) if simple.heredoc \
             else Content('text', '\n'.join(simple.herestrings)) if simple.herestrings \
             else files_content(simple.inputs, cwd) if simple.inputs else inherited
-        output = self.output(name, args, stdin, simple, cwd)
+        # 3< файл, 3<<EOF: на stdin команды не они, и что она выведет, не видно. Коду интерпретатора
+        # тело остаётся (python3 /dev/fd/3 3<<EOF).
+        passed = Content('producer', 'stdin') if simple.aside else stdin
+        output = self.output(name, args, passed, simple, cwd)
         for target in simple.outputs:
             content = Content('producer', 'stderr') if target in simple.streams else output
             self.write(target, cwd, in_claude, content, append=target in simple.appends)
         if name in ('tee', 'sponge'):
             for target in parse_options([name] + args)[1]:
-                self.write(target, cwd, in_claude, stdin or Content('producer', name), append='-a' in args)
+                self.write(target, cwd, in_claude, passed or Content('producer', name), append='-a' in args)
         elif name in INPLACE_EDITORS and inplace_flag(args):
             self.inplace(name, args, cwd, in_claude)
         elif name in COPIERS:
@@ -1477,7 +1480,7 @@ class ClaudeGuard:
         """find … -exec команда {} на охраняемом path: та же команда с path вместо {}."""
         words = [word.replace('{}', path) for word in command]
         name, args = command_name(words)
-        self.command(Simple(words, [], [], [], [], False, False, [], ''), name, args, cwd, in_claude, None)
+        self.command(Simple(words, [], [], [], [], False, False, [], '', False), name, args, cwd, in_claude, None)
 
     def guarded_under(self, start):
         """({путь: вид} охраняемого в start или самого start, переполнение ли перечня review-kit)."""

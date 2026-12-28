@@ -789,8 +789,16 @@ FILE_REDIRECTS = {'>', '>>', '>|', '&>', '&>>', '<>', '>&'}
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 # Простая команда: слова без перенаправлений; куда пишут > и т. п.; что читают через <; куда
 # идёт не stdout (2> файл); куда дописывают (>>); после | ли; есть ли heredoc; строки <<<;
-# скобки подоболочки перед ней.
-Simple = collections.namedtuple('Simple', 'words outputs inputs streams appends piped heredoc herestrings parens')
+# скобки подоболочки перед ней; есть ли ввод на дескриптор не 0 (3< файл, 3<<<, 3<<EOF): тогда
+# stdin команды — не то, что в inputs, heredoc и herestrings.
+Simple = collections.namedtuple('Simple', 'words outputs inputs streams appends piped heredoc herestrings parens '
+                                          'aside')
+# Номер дескриптора перед < или > (2>x, 3<&0): отдельное слово FD_MARK+номер (см. mark_descriptors).
+FD_MARK = '\x01'
+DESCRIPTOR_HINT = re.compile(r'\d[<>]')
+# Перенаправление после составной команды ( … ) > f пишет её вывод: слово вместо пустой команды,
+# содержимое такой записи не видно.
+COMPOUND_OUTPUT = ')'
 
 
 def hide_substitutions(command):
@@ -824,6 +832,54 @@ def hide_substitutions(command):
             out.append(char)
         i += 1
     return ''.join(out), inner
+
+
+def mark_descriptors(command):
+    """Текст, где номер дескриптора перед < или > (2>/dev/null, 3>&1, 7>x.log) — слово FD_MARK+номер.
+
+    Как в bash: только цифры вне кавычек вплотную перед < или >, в начале слова (в начале текста,
+    после пробела или ;&|()) и не цель другого перенаправления. a2>x, '2'>x, \\2>x, x=2>y и 2 >x —
+    слово команды. Свои FD_MARK из текста убираются: подделать номер ими нельзя.
+    """
+    command = command.replace(FD_MARK, '')
+    if not DESCRIPTOR_HINT.search(command):
+        return command
+    out, i, size, quote = [], 0, len(command), None
+    boundary, redirected = True, False  # начало слова; после < или > (и > &) без слова между
+    while i < size:
+        char = command[i]
+        if quote:
+            quote = None if char == quote else quote
+            if char == '\\' and quote == '"' and i + 1 < size:
+                out.append(char)
+                i += 1
+                char = command[i]
+        elif char == '\\' and i + 1 < size:
+            out.append(command[i:i + 2])
+            i, boundary, redirected = i + 2, False, False
+            continue
+        elif char in '\'"':
+            quote, boundary, redirected = char, False, False
+        elif char.isdigit() and boundary and not redirected:
+            end = i
+            while end < size and command[end].isdigit():
+                end += 1
+            if end < size and command[end] in '<>':
+                out.append(FD_MARK + command[i:end] + ' ')
+                i, boundary = end, False
+                continue
+            boundary = False
+        elif char in ' \t\r\n;|()':
+            boundary, redirected = True, redirected and char in ' \t\r'
+        elif char in '<>':
+            boundary, redirected = True, True
+        elif char == '&':
+            boundary, redirected = True, out[-1:] in (['<'], ['>'])
+        else:
+            boundary, redirected = False, False
+        out.append(char)
+        i += 1
+    return ''.join(out)
 
 
 def substitution_end(command, position):
@@ -1027,39 +1083,51 @@ def parse_commands(command):
     """Простые команды (Simple) по порядку; команды из подстановок $(…) — после внешних.
 
     > /dev/null, 2>&1 и >&2 — не запись в файл. 2> файл — тоже запись (для защиты .claude), но
-    не текст команды. Фигурные скобки ({a,b}, {1..3}) раскрываются до разбора слов.
+    не текст команды; номер дескриптора перед < или > — не слово команды (mark_descriptors).
+    Перенаправление после ( … ) — запись вывода подоболочки: её команда — слово COMPOUND_OUTPUT.
+    Фигурные скобки ({a,b}, {1..3}) раскрываются до разбора слов.
     """
     commands, text = [], command
     while text:  # уровень вложенности за проход: лексер запускается по разу на уровень
         text, inner = hide_substitutions(text)
-        commands += parse_simple(shell_words(expand_braces(text)))
+        commands += parse_simple(shell_words(expand_braces(mark_descriptors(text))))
         text = '\n'.join(inner)
     return commands
 
 
 def parse_simple(tokens):
-    commands, parens, piped = [], '', False
+    commands, parens, piped, closed = [], '', False, False
     words, outputs, inputs, streams, appends, herestrings, heredoc = [], [], [], [], [], [], False
+    descriptor, aside = None, False  # номер перед следующим < или > ('2' из 002>); ввод не на stdin
     i = 0
     while i <= len(tokens):
         token = tokens[i] if i < len(tokens) else ';'
         following = tokens[i + 1] if i + 1 < len(tokens) else ''
+        if token[:1] == FD_MARK and token[1:].isdigit():
+            descriptor = token[1:].lstrip('0') or '0'
+            i += 1
+            continue
         if token in COMMAND_SEPARATORS:
             if words or outputs or inputs:
-                commands.append(Simple(words, outputs, inputs, streams, appends, piped, heredoc, herestrings, parens))
+                commands.append(Simple(words, outputs, inputs, streams, appends, piped, heredoc, herestrings, parens,
+                                       aside))
                 parens = ''
             if words or outputs or inputs or token in '()':
                 piped = token in ('|', '|&')
             if token in '()':
                 parens += token
+            closed = token == ')'
             words, outputs, inputs, streams, appends, herestrings, heredoc = [], [], [], [], [], [], False
+            aside = False
         elif token in FILE_REDIRECTS:
             if not (token == '>&' and (following.isdigit() or following == '-')) and following != '/dev/null':
                 outputs.append(following)
                 if token in ('>>', '&>>'):
                     appends.append(following)
-                if words and len(words[-1]) == 1 and words[-1] in '023456789':
+                if descriptor not in (None, '1'):
                     streams.append(following)  # 2> файл: туда пишет не команда, а её ошибки
+                if closed and not words:
+                    words.append(COMPOUND_OUTPUT)
             i += 1
         elif token in ('<', '<<', '<<<', '<&'):
             if token == '<':
@@ -1067,9 +1135,11 @@ def parse_simple(tokens):
             heredoc = heredoc or token == '<<'
             if token == '<<<':
                 herestrings.append(following)
+            aside = aside or (token != '<&' and descriptor not in (None, '0'))
             i += 1
         else:
             words.append(token)
+        descriptor = None
         i += 1
     return commands
 
