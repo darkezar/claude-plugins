@@ -33,12 +33,13 @@ import subprocess
 import time
 
 from _common import (
-    CONFIG_NAME, COPIERS, FILE_TOOLS, FIND_EXEC, INTERPRETERS, MARK, MAX_READ, REMOTE_TARGET,
+    BLOCK_CLOSERS, CONFIG_NAME, COPIERS, FILE_TOOLS, FIND_EXEC, INTERPRETERS, MARK, MAX_READ, REMOTE_TARGET,
     SHELL_KEYWORDS, SHELLS, TAR_NAMES, VALUE_OPTIONS, WRITE_HINT, BashText, OverBudget, Simple, SlowRegex,
     TooLarge, applied_edit, command_name, command_options, copy_parts, curl_outputs, edit_pairs, exec_end,
-    expand_home, expand_known, file_path_of, find_actions, find_exec, git_subcommand, git_toplevel, nested_script,
-    option_values, parse_options, project_root, read_budgeted, read_text, resolve_in, script_logs, tar_extract,
-    text_of, time_budget, unwrap, unzip_extract, walk, within, wget_outputs, without_joins,
+    expand_home, expand_known, file_path_of, find_actions, git_subcommand, git_toplevel, group_members,
+    nested_script, option_values, parse_options, project_root, read_budgeted, read_text, redirect_group,
+    resolve_in, script_logs, tar_extract, text_of, time_budget, unwrap, unzip_extract, walk, within, wget_outputs,
+    without_joins,
 )
 from _sed import apply_sed, perl_inplace, sed_commands, sed_reads_only, sed_script_and_files, sed_script_writes
 
@@ -1314,6 +1315,8 @@ class ClaudeGuard:
         self.others = None  # имена других известных плагинов (для текстовой страховки)
         self.streams = None  # что может прийти из потока (stream_text)
         self.targets = {}  # путь -> охраняется ли (target_guarded)
+        self.blocks = {}  # id блока -> его вывод (block_output)
+        self.cwds = {}  # id простой команды -> каталог, где она выполняется (walk)
 
     def verdict(self):
         commands = self.bash.with_shell_bodies
@@ -1334,18 +1337,23 @@ class ClaudeGuard:
         # git commit -m 'про <<EOF' или python3 -c 'print(1<<20)' сами по себе ничего не задевают.
         if named and self.bash.unparsed_heredoc:
             self.verdicts.append(('ask', 'heredoc'))
-        # Склейка после #, лексер не разобрал слова, конец -exec у find не виден: разбор может разойтись с
-        # bash — отказ, если команда называет защищаемое, выключатель хуков или пишет в файл окружения.
+        # Склейка после #, конец -exec у find не виден: разбор может разойтись с bash — отказ, если команда
+        # называет защищаемое, выключатель хуков или пишет в файл окружения. Лексер не разобрал слова ни в одном
+        # прочтении — отказ, если файл окружения среди любых её слов: куда пишет грубо разобранная команда, не видно.
         unclear = [kind for kind, found in (
-            ('join', self.bash.comment_join_unclear), ('words', self.unparsed),
+            ('join', self.bash.comment_join_unclear),
             ('separator', any(not clear for c in commands if command_name(c.words)[0] == 'find'
+                              and not find_reads_only(command_name(c.words)[1])
                               for _, clear in find_actions(command_name(c.words)[1])))) if found]
         if unclear and (named or switch_text
                         or any(names_env_file(w) for c in commands for w in written_words(c))):
             self.verdicts += [('ask', kind) for kind in unclear]
+        if self.unparsed and (named or switch_named):
+            self.verdicts.append(('ask', 'words'))
         in_claude, previous, stack, inherited = False, False, [], None
         try:
             for simple, cwd in walk(commands, self.cwd):
+                self.cwds[id(simple)] = cwd
                 name, args = command_name(simple.words)
                 inherited = self.command(simple, name, args, cwd, in_claude, inherited if simple.piped else None)
                 if name in ('cd', 'pushd'):
@@ -1387,10 +1395,9 @@ class ClaudeGuard:
         phrase = None if disabled else self.phrase(simple, name, args)
         if disabled or phrase:
             self.verdicts.append(('deny', disabled) if disabled else phrase)
-        stdin = Content('text', '\n'.join(self.bash.bodies)) if simple.heredoc \
-            else Content('text', '\n'.join(simple.herestrings)) if simple.herestrings \
-            else files_content(simple.inputs, cwd) if simple.inputs else inherited
-        output = self.output(name, args, stdin, simple, cwd)
+        stdin = self.stdin(simple, cwd, inherited)
+        group = redirect_group(simple)
+        output = self.block_output(group, cwd) if group is not None else self.output(name, args, stdin, simple, cwd)
         for target in script_logs(simple.words):  # журнал script: что выведет код, не видно
             self.write(target, cwd, in_claude, Content('producer', 'script'))
         for target in simple.outputs:
@@ -1507,6 +1514,37 @@ class ClaudeGuard:
             if self.guarded_settings(path):
                 return True
         return is_claude_dir(path) and self.protected(path) and os.path.isfile(os.path.join(path, CONFIG_NAME))
+
+    def stdin(self, simple, cwd, inherited):
+        """Что команда читает со stdin: heredoc, <<<, < файл или вывод предыдущей команды конвейера."""
+        if simple.heredoc:
+            return Content('text', '\n'.join(self.bash.bodies))
+        if simple.herestrings:
+            return Content('text', '\n'.join(simple.herestrings))
+        return files_content(simple.inputs, cwd) if simple.inputs else inherited
+
+    def block_output(self, group, cwd):
+        """Вывод скобок или блока (redirect_group) — Content('group', …) из вывода его команд, который не ушёл в
+        файл или в следующую команду конвейера; пустой блок — None: вывод не виден."""
+        key = id(group)
+        if key not in self.blocks:
+            members, contents, inherited = list(group_members(group)), [], None
+            for index, member in enumerate(members):
+                inner = redirect_group(member)
+                if inner is None and member.words and member.words[0] in BLOCK_CLOSERS:
+                    continue  # } fi done esac сами ничего не выводят
+                if inner is not None:
+                    content = self.block_output(inner, self.cwds.get(id(member), cwd))
+                else:
+                    name, args, here = *command_name(member.words), self.cwds.get(id(member), cwd)
+                    stdin = self.stdin(member, here, inherited if member.piped else None)
+                    content = self.output(name, args, stdin, member, here)
+                piped_next = index + 1 < len(members) and members[index + 1].piped
+                inherited = content if piped_next else None
+                if not piped_next and all(target in member.streams for target in member.outputs):
+                    contents.append(content)
+            self.blocks[key] = Content('group', tuple(contents)) if group else None
+        return self.blocks[key]
 
     def output(self, name, args, stdin, simple, cwd):
         """Что команда пишет в stdout: Content или None (ничего важного)."""
@@ -1710,6 +1748,9 @@ class ClaudeGuard:
             return None
         if content.kind == 'text':
             return content.value
+        if content.kind == 'group':
+            texts = [self.text(part, seen) for part in content.value]
+            return None if None in texts else '\n'.join(texts)
         if content.kind == 'sed' and len(content.value) == 3:
             call, commands, base = content.value
             before = self.text(base, seen)
@@ -1745,6 +1786,10 @@ class ClaudeGuard:
             return ''
         if content.kind in ('producer', 'text'):
             return content.value
+        if content.kind == 'group':  # видимые части — своим текстом, невидимые — текстом команд
+            texts = [self.text(part, set()) if part is not None else self.stream_text() for part in content.value]
+            return '\n'.join(text if text is not None else self.producer_text(part, depth + 1)
+                             for text, part in zip(texts, content.value))
         if content.kind == 'sed':
             return ' '.join(content.value[0].scripts) if content.value[0] else ''
         if content.kind == 'files':
@@ -1904,7 +1949,7 @@ class ClaudeGuard:
         разобралось, или стартовый путь, который не виден, — как удаление стартового пути."""
         starts, expression = find_parts(args)
         actions = find_actions(expression)
-        if '-delete' not in expression and all(reads_only(inner) and clear for inner, clear in actions):
+        if find_reads_only(expression):
             return
         try:
             parsed = FindExpression(expression) if all(clear for _, clear in actions) else None
@@ -2335,10 +2380,31 @@ def mask_base(pattern):
     return '/'.join(parts[:index]) or '/'
 
 
+def find_reads_only(expression):
+    """Выражение find только читает: нет -delete, каждое -exec… только читает, а у -exec с невидимым концом
+    (exec_end: "$q" перед \\;) терминатор дальше всё же есть и среди слов нет -delete, -exec…, -ok…, -fprint…,
+    -fls: где бы конец ни оказался, пишущим действием find ни одно слово не станет. Терминатора нет вовсе — нет:
+    ; внутри ${…} хук принимает за конец команды, и хвост find ему не виден."""
+    if '-delete' in expression:
+        return False
+    index = 0
+    while index < len(expression):
+        if expression[index] in FIND_EXEC:
+            end, clear = exec_end(expression, index)
+            command = expression[index + 1:end]
+            if not reads_only(command) or not clear and (
+                    end == len(expression) or any(word.startswith(FIND_ACTIONS) for word in command)):
+                return False
+            index = end
+        index += 1
+    return True
+
+
 def written_words(simple):
     """Слова, куда пишет простая команда: перенаправления, tee и sponge, цель cp, mv, install, rsync и ln, файлы
-    sed -i и perl -i, of= у dd; у find с действием, которое не только читает, — все его слова (что запишет -exec,
-    видно не всегда)."""
+    sed -i и perl -i, of= у dd, файлы curl -o и wget -O, каталог распаковки tar и unzip, файлы touch и
+    truncate; у find с действием, которое не только читает, — все его слова (что запишет -exec, видно не
+    всегда)."""
     name, args = command_name(simple.words)
     targets = list(simple.outputs)
     if name in ('tee', 'sponge'):
@@ -2349,7 +2415,14 @@ def written_words(simple):
         targets += [arg for arg in args if not arg.startswith('-')]
     elif name == 'dd':
         targets += [arg[3:] for arg in args if arg.startswith('of=')]
-    elif name == 'find' and ('-delete' in args or not all(reads_only(inner) for inner in find_exec(args))):
+    elif name in ('curl', 'wget'):
+        targets += (curl_outputs if name == 'curl' else wget_outputs)([name] + args)[0]
+    elif name in TAR_NAMES or name == 'unzip':
+        parts = unzip_extract([name] + args) if name == 'unzip' else tar_extract([name] + args)
+        targets += [parts[1] or ''] if parts else []
+    elif name in ('touch', 'truncate'):
+        targets += command_options(name, [name] + args)[1]
+    elif name == 'find' and not find_reads_only(args):
         targets += args
     return targets
 

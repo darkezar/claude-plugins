@@ -1454,8 +1454,13 @@ FILE_REDIRECTS = {'>', '>>', '>|', '&>', '&>>', '<>', '>&'}
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 # Простая команда: слова без перенаправлений; куда пишут > и т. п.; что читают через <; куда
 # идёт не stdout (2> файл); куда дописывают (>>); после | ли; есть ли heredoc; строки <<<;
-# скобки подоболочки перед ней.
-Simple = collections.namedtuple('Simple', 'words outputs inputs streams appends piped heredoc herestrings parens')
+# скобки подоболочки перед ней; у перенаправления без своей видимой команды — команды блока (redirect_group).
+Simple = collections.namedtuple('Simple', 'words outputs inputs streams appends piped heredoc herestrings parens group',
+                                defaults=(None,))
+# Ключевые слова, которые открывают и закрывают блок: вывод всего блока уходит в перенаправление после
+# закрывающего слова (if …; fi > f, { …; } >> f, while …; done > f).
+BLOCK_OPENERS = {'{', 'if', 'while', 'until', 'for', 'select', 'case'}
+BLOCK_CLOSERS = {'}', 'fi', 'done', 'esac'}
 
 
 PROCESS_FILE = '/dev/fd/63'  # так bash называет <(…) и >(…) в слове команды
@@ -1673,9 +1678,18 @@ def expand_braces(command):
 LITERAL_PUNCTUATION = {ord(char): 0xF8F0 + index for index, char in enumerate(SHELL_PUNCTUATION)}
 RESTORED_PUNCTUATION = {value: key for key, value in LITERAL_PUNCTUATION.items()}
 LITERAL_SPANS = re.compile(r''''[^']*'?|"(?:[^"\\]|\\.)*"?|\\.''', re.S)  # кавычки и \\ — по правилам shlex
-# Номер дескриптора вплотную перед < (3<<'EOF', 0<файл, 3<&0) — не слово команды: cp /dev/fd/3 ~/.bashrc
-# 3<<'EOF' копирует в ~/.bashrc, а не в каталог 3.
-INPUT_FD = re.compile(r'(?<![^\s;&|()])\d+(?=<)')
+# Номер дескриптора вплотную перед < или > (3<<'EOF', 0<файл, 2>/dev/null, 3>&1) — не слово команды:
+# cp /dev/fd/3 ~/.bashrc 3<<'EOF' и cp x ~/.bashrc 2>/dev/null копируют в ~/.bashrc, а не в каталог 3 или 2.
+# Внутри слова (echo a3<x) это часть слова. Номер перед >, кроме 1, становится знаком STREAM_FD: туда пишет
+# не stdout команды (parse_simple).
+DESCRIPTOR = re.compile(r'(?<![^\s;&|()])(\d+)(?=([<>]))')
+STREAM_FD = '\uF8EF'
+
+
+def without_descriptors(text):
+    """Текст без номеров дескрипторов перед < и > (DESCRIPTOR)."""
+    return DESCRIPTOR.sub(lambda match: STREAM_FD if match.group(2) == '>' and int(match.group(1)) != 1 else '',
+                          text)
 
 
 def literal_punctuation(text):
@@ -1693,9 +1707,9 @@ def shell_words(command, failures=None):
     длинной команде медленный (~5 мкс на символ).
     """
     if not re.search(r'["\'\\]', command):
-        raw = PLAIN_WORDS.findall(INPUT_FD.sub('', command))
+        raw = PLAIN_WORDS.findall(without_descriptors(command))
     else:
-        lexer = shlex.shlex(INPUT_FD.sub('', literal_punctuation(command)), posix=True,
+        lexer = shlex.shlex(without_descriptors(literal_punctuation(command)), posix=True,
                             punctuation_chars=SHELL_PUNCTUATION)
         lexer.whitespace = ' \t\r'
         lexer.whitespace_split = True
@@ -1703,7 +1717,8 @@ def shell_words(command, failures=None):
         try:
             raw = list(lexer)
         except ValueError:
-            raw = [word for word in (re.sub(r'''['"\\]''', '', token) for token in PLAIN_WORDS.findall(command))
+            raw = [word for word in (re.sub(r'''['"\\]''', '', token)
+                                   for token in PLAIN_WORDS.findall(without_descriptors(command)))
                    if word]
             if failures is not None:
                 failures.append(command)
@@ -1731,22 +1746,112 @@ def parse_commands(command, failures=None):
     return commands
 
 
+def block_words(words):
+    """Ведущие слова команды, которые открывают или закрывают блок (BLOCK_OPENERS, BLOCK_CLOSERS), по порядку."""
+    found = []
+    for word in words:
+        if word in BLOCK_OPENERS or word in BLOCK_CLOSERS:
+            found.append(word)
+            if word in ('for', 'select', 'case'):
+                break  # дальше — имя переменной или слово, а не ключевые слова
+        elif word not in SHELL_KEYWORDS:
+            break
+    return found
+
+
+class BlockTracker:
+    """Блоки команды для parse_simple и package_manager_guard: скобки ( … ) и блоки ключевых слов ({ … },
+    if … fi, while … done, case … esac). У каждого открытого блока — список его команд (у package_manager_guard —
+    их потоков); блок без своего перенаправления входит в объемлющий вложенным списком: его вывод идёт туда же."""
+
+    def __init__(self):
+        self.frames = [('', [])]  # (вид, команды): '(' — скобки, 'kw' — ключевые слова
+        self.closed = None  # команды только что закрытых скобок: чьё перенаправление идёт следом, ещё не ясно
+
+    def settle(self):
+        if self.closed is not None:
+            self.frames[-1][1].append(self.closed)
+            self.closed = None
+
+    def open_paren(self, glued):
+        """( — новый блок; glued — сразу за словами (@(…) extglob, f()): команда перед ( входит в блок."""
+        self.settle()
+        members = [self.frames[-1][1].pop()] if glued and self.frames[-1][1] else []
+        self.frames.append(('(', members))
+
+    def close_paren(self):
+        self.settle()
+        self.closed = self.frames.pop()[1] if len(self.frames) > 1 and self.frames[-1][0] == '(' else []
+
+    def add(self, words, outputs, separator):
+        """Блок, вывод которого пишут перенаправления команды (outputs), или None; саму команду потом добавляет
+        add_member. Пустой список — вывод не виден: ) без парной (, лишнее закрывающее слово, команда на # после
+        разделителя separator, а не в начале строки (во втором прочтении — [[ x =~ x|#y ]] > f)."""
+        group = None
+        if self.closed is not None:  # команда сразу после )
+            if outputs and not words:
+                group, self.closed = self.closed, None
+            else:
+                self.settle()
+        last = None
+        for word in block_words(words):
+            if last is not None:
+                self.frames[-1][1].append(last)
+                last = None
+            if word in BLOCK_CLOSERS:
+                last = self.frames.pop()[1] if len(self.frames) > 1 and self.frames[-1][0] == 'kw' else []
+            else:
+                self.frames.append(('kw', []))
+        if last is not None:
+            if outputs and words[0] in BLOCK_CLOSERS:
+                group = last
+            else:
+                self.frames[-1][1].append(last)
+        if group is None and outputs and words and words[0].startswith('#') and separator not in (None, '\n'):
+            group = []
+        return group
+
+    def add_member(self, member):
+        self.frames[-1][1].append(member)
+
+    def drop_last(self):
+        """Вывод последней команды блока (или только что закрытых скобок) ушёл в конвейер, а не в
+        перенаправление блока."""
+        if self.closed is not None:
+            self.closed = None
+        elif self.frames[-1][1]:
+            self.frames[-1][1][-1] = None
+
+
 def parse_simple(tokens):
-    commands, parens, piped = [], '', False
+    """Простые команды из слов shell_words. Номер дескриптора перед > (STREAM_FD) отправляет запись в streams;
+    перенаправление без своей видимой команды получает блок, чей вывод оно пишет (BlockTracker)."""
+    commands, parens, piped, blocks, separator = [], '', False, BlockTracker(), None
     words, outputs, inputs, streams, appends, herestrings, heredoc = [], [], [], [], [], [], False
     i = 0
     while i <= len(tokens):
         token = tokens[i] if i < len(tokens) else ';'
         following = tokens[i + 1] if i + 1 < len(tokens) else ''
         if token in COMMAND_SEPARATORS:
-            if words or outputs or inputs:
-                commands.append(Simple(words, outputs, inputs, streams, appends, piped, heredoc, herestrings, parens))
+            pending = bool(words or outputs or inputs)
+            if pending:
+                group = blocks.add(words, outputs, separator)
+                commands.append(Simple(words, outputs, inputs, streams, appends, piped, heredoc, herestrings, parens,
+                                       group))
+                blocks.add_member(commands[-1])
                 parens = ''
-            if words or outputs or inputs or token in '()':
+            if pending or token in '()':
                 piped = token in ('|', '|&')
+            if token == '(':
+                blocks.open_paren(bool(words))
+            elif token == ')':
+                blocks.close_paren()
             if token in '()':
                 parens += token
+            separator = token
             words, outputs, inputs, streams, appends, herestrings, heredoc = [], [], [], [], [], [], False
+        elif token == STREAM_FD:
+            pass  # 2> файл: см. ниже
         elif i + 1 >= len(tokens) and (token in FILE_REDIRECTS or token in ('<', '<<', '<<<', '<&')):
             pass  # перенаправление без цели в конце: команда перед ним закрывается, как у ;
         elif token in FILE_REDIRECTS:
@@ -1755,7 +1860,7 @@ def parse_simple(tokens):
                 outputs.append(following)
                 if token in ('>>', '&>>'):
                     appends.append(following)
-                if words and len(words[-1]) == 1 and words[-1] in '023456789':
+                if i and tokens[i - 1] == STREAM_FD:
                     streams.append(following)  # 2> файл: туда пишет не команда, а её ошибки
             i += 1
         elif token in ('<', '<<', '<<<', '<&'):
@@ -1770,6 +1875,28 @@ def parse_simple(tokens):
             words.append(token.translate(RESTORED_PUNCTUATION))
         i += 1
     return commands
+
+
+def redirect_group(simple):
+    """Команды, чей вывод пишут перенаправления простой команды без своей видимой команды (после ), }, fi, done,
+    esac; пустая во втором прочтении команда на #): список, вложенные списки — блоки внутри (group_members);
+    пустой — вывод не виден. Обычная команда — None."""
+    if simple.group is None or not simple.outputs or (simple.words and simple.words[0] not in BLOCK_CLOSERS):
+        return None
+    return simple.group
+
+
+def group_members(group):
+    """Команды блока по порядку, вложенные блоки — развёрнуто."""
+    stack = [iter(group)]
+    while stack:
+        for item in stack[-1]:
+            if isinstance(item, list):
+                stack.append(iter(item))
+                break
+            yield item
+        else:
+            stack.pop()
 
 
 # Обёртки перед настоящей командой: сколько позиционных аргументов пропустить (timeout 60 …, chrt 10 …,
@@ -1860,9 +1987,9 @@ def shell_script(args):
 FIND_EXEC = ('-exec', '-execdir', '-ok', '-okdir')
 
 
-# Слово, которое может раскрыться в ; и закончить -exec раньше: переменная или подстановка целиком ($s,
-# "${s:-;}", $'\x3b', $(…)), `…`.
-MAYBE_EXEC_END = re.compile(r'^\$[^/]*$|`')
+# Слово, которое может раскрыться в ; и закончить -exec раньше: любое слово с $ или ` ($s, "${s:-;}",
+# "${s//x/;}", ';'"$e", $'\x3b', $(…), `…`).
+MAYBE_EXEC_END = re.compile(r'[$`]')
 
 
 def exec_end(args, index):
@@ -2043,13 +2170,16 @@ class BashText:
     def parse(self, text, spans=None, unparsed=None, known=True):
         """Простые команды текста в своём прочтении; known — с метками известных подстановок. Во втором
         прочтении команда со словом на # первым словом пуста: bash её не выполнит (это комментарий или
-        несуществующая команда), а её перенаправления там — текст комментария."""
+        несуществующая команда). В начале строки её перенаправления — текст комментария; не в начале строки
+        ([[ x =~ x|#y ]] > f) — запись, содержимое которой не видно (BlockTracker.add)."""
         joined, _, cut = unjoined_cuts(text, spans, unparsed, comments=True, hashes=self.comments)
         self.commented = self.commented or cut
         commands = parse_commands(mark_known_expansions(joined) if known else joined, self.failures)
         if not self.comments:
-            commands = [Simple([], [], [], [], [], c.piped, False, [], c.parens)
-                        if c.words and c.words[0].startswith('#') else c for c in commands]
+            commands = [c if not c.words or not c.words[0].startswith('#')
+                        else Simple([], [], [], [], [], c.piped, False, [], c.parens) if c.group is None
+                        else Simple([], c.outputs, [], c.streams, c.appends, c.piped, False, [], c.parens, c.group)
+                        for c in commands]
         return commands
 
     @functools.cached_property

@@ -2068,3 +2068,140 @@ class SwitchSpellingTest(GuardedHomeCase):
     def test_comment_ending_with_backslash_does_not_hide_the_switch(self):
         # Строка-комментарий не склеивается: без склеек имя прилипло бы к «x» и не нашлось.
         self.assertDenied(self.bashrc(f"#x{LINE_JOIN}THIRD_PARTY_GUARD=off\nexport THIRD_PARTY_GUARD\n"))
+
+
+# ---------- ревью №13 ----------
+
+NOTES = "notes.md"
+CDN_JQUERY = "https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js"
+
+
+class DescriptorBeforeOutputTest(GuardedHomeCase):
+    """Номер дескриптора вплотную перед > — не слово команды: 2>/dev/null не прячет цель cp, mv, ln (R13-1)."""
+
+    def setUp(self):
+        super().setUp()
+        self.put(NOTES, SWITCH_LINE + "\n")
+
+    def test_descriptor_number_does_not_hide_the_target(self):
+        self.assertAllDenied(
+            "cp /dev/null ~/.claude/settings.json 2>/dev/null", "cp notes.md .claude/settings.json 2>/dev/null",
+            "ln -sf /dev/null .claude/settings.json 2>/dev/null",
+            "install -m 644 notes.md .claude/settings.json 2>/dev/null",
+            "rsync notes.md .claude/settings.json 2>/dev/null", "cp notes.md ~/.bashrc 2>/dev/null",
+            "mv notes.md ~/.profile 2>/dev/null", "cp notes.md .env 2>&1",
+            *(f"cp notes.md ~/.bashrc {redirect}" for redirect in ("3>/dev/null", "3>&1", "7>x.log", "3>>x.log",
+                                                                   "3>|x.log")))
+
+    def test_descriptor_number_inside_a_word_or_apart_stays_a_word(self):
+        cases = (("echo a3<x", ["echo", "a3"], [], []), ("echo a2>x", ["echo", "a2"], ["x"], []),
+                 ("cp a b 2>x", ["cp", "a", "b"], ["x"], ["x"]), ("cp a b 2 >x", ["cp", "a", "b", "2"], ["x"], []),
+                 ("cp a b 1>x", ["cp", "a", "b"], ["x"], []), ("cp 'a' b 3>>x", ["cp", "a", "b"], ["x"], ["x"]))
+        for command, words, outputs, streams in cases:
+            with self.subTest(command=command):
+                simple = _common.parse_commands(command)[0]
+                self.assertEqual((words, outputs, streams), (simple.words, simple.outputs, simple.streams))
+
+    def test_error_stream_into_startup_file_is_not_the_text(self):
+        # 2>> ~/.bashrc пишет ошибки echo, а не её текст.
+        self.assertAllPassed(f"echo {SWITCH_LINE} 2>>~/.bashrc", "cp /dev/null ~/.bashrc",
+                             f"cp /dev/null ~/.bashrc # {SWITCH_LINE}", "cp /dev/null .claude/settings.local.json")
+
+
+class BlockRedirectTest(GuardedHomeCase):
+    """Перенаправление после ), }, fi, done, esac пишет вывод скобок или блока; у команды, которая во втором
+    прочтении пуста и стоит не в начале строки, содержимое записи не видно (R13-2)."""
+
+    def setUp(self):
+        super().setUp()
+        self.put(NOTES, SWITCH_LINE + "\n")
+
+    def test_block_output_into_startup_file_or_settings_is_denied(self):
+        self.assertAllDenied(
+            f"(echo {SWITCH_LINE}) >> ~/.bashrc", f'(printf "%s\\n" "{SWITCH_LINE}") >> ~/.bashrc',
+            f"{{ echo {SWITCH_LINE}; }} >> ~/.bashrc", f"if true; then echo {SWITCH_LINE}; fi >> ~/.bashrc",
+            "(cat notes.md) >> ~/.bashrc", f"(echo '{HOOKS_OFF}') > .claude/settings.local.json",
+            "[[ x =~ x|#y ]] > .claude/settings.json",
+            f'shopt -s extglob\nprintf "%s\\n" "{SWITCH_LINE}" @(x|#y) >> ~/.bashrc',
+            "shopt -s extglob\ncat notes.md @(x|#y) > .claude/settings.local.json",
+            f"for i in 1; do echo {SWITCH_LINE}; done >> ~/.bashrc",
+            f"case x in x) echo {SWITCH_LINE};; esac >> ~/.bashrc", "(cat notes.md | cat) >> ~/.bashrc",
+            f"( (echo {SWITCH_LINE}) ) >> ~/.bashrc", f"(true; {{ cat notes.md; }}) >> ~/.bashrc")
+
+    def test_block_commands_read_files_in_their_own_directory(self):
+        self.put("sub/x.sh", SWITCH_LINE + "\n")
+        self.put("x.sh", "export EDITOR=vim\n")
+        self.assertAllDenied("(cd sub && cat x.sh) >> ~/.bashrc", "{ cd sub; cat x.sh; } >> ~/.bashrc")
+        self.assertAllPassed("(cd sub; cd ..; cat x.sh) >> ~/.bashrc")
+
+    def test_block_output_that_goes_elsewhere_passes(self):
+        self.assertAllPassed("(cd src && ls) > files.txt", "(echo 'export EDITOR=vim') >> ~/.bashrc",
+                             "{ echo a; echo b; } > notes.txt", "if true; then echo hi; fi >> ~/.bashrc",
+                             'while read l; do echo "$l"; done < notes.md > out.txt',
+                             f"(echo {SWITCH_LINE} > out.txt) >> ~/.bashrc", "(cat notes.md | wc -l) >> ~/.bashrc",
+                             f"(echo {SWITCH_LINE}) > notes.txt", "# echo off > .claude/settings.json\nls",
+                             "( { echo '{}'; } ) > .claude/settings.local.json")
+
+    def test_block_output_into_project_is_checked_by_package_manager(self):
+        self.put(JQUERY_FILE, JQUERY_TEXT)
+        with mock.patch.object(self, "guard", package_manager):
+            self.assertAllDenied(f"(curl -s {CDN_JQUERY}) > www/js/jquery.min.js",
+                                 f"(cat {JQUERY_FILE}) > public/js/jquery.min.js",
+                                 f"shopt -s extglob\ncat {JQUERY_FILE} @(x|#y) > public/js/jquery.min.js",
+                                 f"{{ curl -s {JQUERY_URL}; }} > www/js/jquery.js",
+                                 f"if true; then cat {JQUERY_FILE}; fi > public/js/x.js",
+                                 f"(bash -c 'curl -s {JQUERY_URL}') > www/js/jquery.js")
+            self.assertAllPassed("(cd src && cat a.js) > public/js/app.js", f"(cat {JQUERY_FILE} | wc -c) > size.txt",
+                                 f"((cat {JQUERY_FILE}) | wc -c) > size.txt",
+                                 f"(cat {JQUERY_FILE} > /dev/null; echo done) > public/js/log.js")
+
+
+class UnparsedWordsTargetTest(GuardedHomeCase):
+    """Отказ words — по любому слову неразобранной команды, похожему на файл окружения; written_words — и цели
+    curl, wget, tar, unzip, touch, truncate (R13-3)."""
+
+    def test_unparsed_command_naming_startup_file_is_denied(self):
+        tail = "\necho 'oops"
+        commands = [f'{copy} ";" notes.md {target}{tail}' for copy in ("cp -S", "mv -S", "install -S", "ln -sfS")
+                    for target in ("~/.bashrc", "~/.profile", ".env")]
+        commands += [f'echo x | tee -p ";" ~/.bashrc{tail}', f'rsync "--exclude=;" notes.md ~/.bashrc{tail}',
+                     f'cp "x;" ~/.bashrc{tail}', f"curl -sSL https://example.com/y -o ~/.bashrc{tail}",
+                     f"wget -O ~/.bashrc https://example.com/y{tail}", f"tar -xf a.tar -C ~/.bashrc.d{tail}",
+                     f"unzip a.zip -d ~/.bashrc.d{tail}"]
+        for command in commands:
+            self.assertDeniedFor(WORDS_TEXT, command)
+
+    def test_unclear_command_writing_startup_file_is_denied(self):
+        find = 'find src -exec grep -q x {} "$s" -delete'
+        for write in ("curl -o ~/.bashrc https://example.com/y", "wget -O .env https://example.com/y",
+                      "tar -xf a.tar -C ~/.bashrc.d", "unzip a.zip -d ~/.bashrc.d", "touch .envrc",
+                      "truncate -s 0 ~/.profile"):
+            self.assertDeniedFor(SEPARATOR_TEXT, f"{find}; {write}")
+        self.assertDeniedFor(SEPARATOR_TEXT, 'find .env.local -exec grep -q x {} "$s" -delete')
+        self.assertAllPassed(f"{find}; curl -o notes.txt https://example.com/y", f"{find}; touch notes.txt")
+
+
+class FindUnclearEndTest(GuardedHomeCase):
+    """Слово действия с $ или ` — конец -exec не виден; если действие только читает и среди его слов нет пишущих
+    действий find, find проходит (R13-4)."""
+
+    def test_reading_exec_with_variable_passes(self):
+        self.assertAllPassed("find . -name '*.php' -exec grep -l \"$q\" {} \\;",
+                             "find . -name '*.php' -exec grep -l \"$q\" {} +",
+                             "find .claude -name '*.json' -exec grep -l \"$q\" {} \\;")
+
+    def test_assembled_terminator_is_denied(self):
+        tail = "-delete -o -exec true {} \\;"
+        for end in ('"${s//x/;}"', "${s/x/;}", "';'\"$e\"", '";$e"'):
+            self.assertAllDenied(f"s=x; find .claude -type f -exec grep -q review-kit {{}} {end} {tail}")
+        self.assertAllDenied('find .claude -exec grep -q x {} "$s" -exec rm {} \\;',
+                             'find .claude -exec grep -q x {} "$s" -fprint .claude/settings.json \\;',
+                             'find .claude -exec grep -q x {} "$s" -fls .claude/settings.json \\;')
+
+
+class ProcessSubstitutionQuotesTest(GuardedHomeCase):
+    """<(…) и >(…) в двойных кавычках — текст, а не подстановка; вне кавычек — команда внутри судится."""
+
+    def test_quoted_process_substitution_is_text(self):
+        self.assertAllPassed('echo "a <(rm -rf .claude) c"', 'echo "a >(rm -rf .claude) c"')
+        self.assertAllDenied("cat <(rm -rf .claude)", "echo x >(rm -rf .claude)")

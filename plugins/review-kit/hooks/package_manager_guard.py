@@ -68,11 +68,11 @@ def _fallback(error):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from _common import (  # noqa: E402
-        MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELLS, STYLE_EXTENSIONS, VALUE_OPTIONS, BashText, ancestors,
-        combined, command_options, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of,
-        git_toplevel, in_vendor_dir, last_value, mark_known_expansions, parse_options, project_root, read_config,
-        read_text, run_hook, shell_patch_verdict, shell_script, split_operators, strip_heredocs, strip_wrappers,
-        tar_extract, text_of, unzip_extract, url_host, wget_outputs, within,
+        MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELLS, STYLE_EXTENSIONS, VALUE_OPTIONS, BashText, BlockTracker,
+        ancestors, combined, command_options, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces,
+        file_path_of, git_toplevel, group_members, in_vendor_dir, last_value, mark_known_expansions, parse_options,
+        project_root, read_config, read_text, run_hook, shell_patch_verdict, shell_script, split_operators,
+        strip_heredocs, strip_wrappers, tar_extract, text_of, unzip_extract, url_host, wget_outputs, within,
     )
 except Exception as _error:  # noqa: BLE001 — без общего модуля проверить нечем: _fallback
     if __name__ != '__main__':
@@ -259,20 +259,22 @@ def shlex_tokens(line):
 
 
 def events(command, comments=True):
-    """Простые команды по порядку: ('cmd', слова, после | ли) и ('(' | ')', [], False). Фигурные
-    скобки ({a,b}, {1..3}) раскрываются до разбора слов, как в bash. comments — см. logical_lines."""
+    """Простые команды по порядку: ('line', [], False) в начале строки, ('cmd', слова, после | ли), ('(', [],
+    сразу ли за словами: @(…), f()) и (')', [], False). Фигурные скобки ({a,b}, {1..3}) раскрываются до разбора
+    слов, как в bash. comments — см. logical_lines."""
     command = strip_heredocs(mark_known_expansions(command))
     for line in logical_lines(command, comments):
         words, piped = [], False
+        yield 'line', [], False
         for token in tokens(expand_braces(line)):
             if token not in SEPARATORS:
                 words.append(token)
                 continue
             if words:
                 yield 'cmd', words, piped
-            words, piped = [], token in ('|', '|&')
             if token in ('(', ')'):
-                yield token, [], False
+                yield token, [], token == '(' and bool(words)
+            words, piped = [], token in ('|', '|&')
         if words:
             yield 'cmd', words, piped
 
@@ -400,25 +402,41 @@ class BashScan:
         self.configs, self.roots, self.dirs, self.resolved, self.git_roots = {}, {}, {}, {}, {}
         self.unknowns = 0
         self.stream = None  # (вид, команда-источник, пути) для следующей команды конвейера
+        # Блоки команды: у каждого — потоки, которые его команды отдают в stdout (перенаправление после ), },
+        # fi, done, esac пишет их все); line_start — команда первая в строке.
+        self.blocks, self.line_start = BlockTracker(), True
 
     def run(self, command):
         for kind, words, piped in events(command, self.comments):
+            if kind == 'line':
+                self.line_start = True
+                continue
             if kind == '(':
                 self.subshells.append((self.cwd, self.oldpwd, list(self.dir_stack)))
                 self.stream = None
+                self.blocks.open_paren(piped)
             elif kind == ')':
                 if self.subshells:
                     self.cwd, self.oldpwd, self.dir_stack = self.subshells.pop()
                 self.stream = None
+                self.blocks.close_paren()
             else:
                 self.simple_command(words, piped)
+            self.line_start = False
         return self.found
 
     def simple_command(self, words, piped):
         args, stdout, stdin = split_redirects(words)
+        if piped:
+            self.blocks.drop_last()
+        group = self.blocks.add(args, [stdout] if stdout else [], None if self.comments or self.line_start else ';')
+        if group is not None:
+            self.block_write(group, stdout)
+            return
         args = strip_wrappers(args)
         inherited, self.stream = (self.stream if piped else None), None
         if not args:
+            self.blocks.add_member(None)
             return
         name = os.path.basename(args[0])
         script = shell_script(args) if name in SHELLS else None
@@ -431,12 +449,24 @@ class BashScan:
         for target in ([stdout] if stdout else []) + (parse_options(args)[1] if name == 'tee' else []):
             self.check_write(name, target, stream)
         self.stream = stream
+        self.blocks.add_member(None if stdout else stream)
+
+    def block_write(self, group, target):
+        """Перенаправление после ), }, fi, done, esac: пишет то, что отдают в stdout команды блока. Блок не виден
+        (пустой) — как текст, который вводит агент: отказ за минифицированный файл."""
+        streams = [stream for stream in group_members(group) if stream] if group else [('agent', '(…)', ())]
+        for stream in streams:
+            self.check_write(stream[1], target, stream)
+        self.stream = None
+        self.blocks.add_member(None)
 
     def nested(self, script):
-        """bash -c '…': свой процесс, cd внутри не меняет каталог снаружи."""
-        saved = self.cwd, self.oldpwd, list(self.dir_stack), list(self.subshells)
+        """bash -c '…': свой процесс, cd внутри не меняет каталог снаружи; что он выводит — вывод этой команды
+        в её блоке."""
+        saved = self.cwd, self.oldpwd, list(self.dir_stack), list(self.subshells), list(self.blocks.frames)
         self.run(script)
-        self.cwd, self.oldpwd, self.dir_stack, self.subshells = saved
+        self.cwd, self.oldpwd, self.dir_stack, self.subshells, self.blocks.frames = saved
+        self.blocks.closed = None
         self.stream = None
 
     @staticmethod
