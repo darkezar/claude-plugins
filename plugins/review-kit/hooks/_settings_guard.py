@@ -2381,19 +2381,16 @@ def mask_base(pattern):
 
 
 def find_reads_only(expression):
-    """Выражение find только читает: нет -delete, каждое -exec… только читает, а у -exec с невидимым концом
-    (exec_end: "$q" перед \\;) терминатор дальше всё же есть и среди слов нет -delete, -exec…, -ok…, -fprint…,
-    -fls: где бы конец ни оказался, пишущим действием find ни одно слово не станет. Терминатора нет вовсе — нет:
-    ; внутри ${…} хук принимает за конец команды, и хвост find ему не виден."""
+    """Выражение find только читает: нет -delete, у каждого -exec… конец виден и команда только читает. Конец не
+    виден (exec_end: слово с $ или ` перед \\;) — нет: подстановка может стать концом, а следующие за ней —
+    пишущими действиями find ("$s" "$d" при s=';' d=-delete)."""
     if '-delete' in expression:
         return False
     index = 0
     while index < len(expression):
         if expression[index] in FIND_EXEC:
             end, clear = exec_end(expression, index)
-            command = expression[index + 1:end]
-            if not reads_only(command) or not clear and (
-                    end == len(expression) or any(word.startswith(FIND_ACTIONS) for word in command)):
+            if not clear or not reads_only(expression[index + 1:end]):
                 return False
             index = end
         index += 1

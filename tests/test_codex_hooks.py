@@ -2182,13 +2182,25 @@ class UnparsedWordsTargetTest(GuardedHomeCase):
 
 
 class FindUnclearEndTest(GuardedHomeCase):
-    """Слово действия с $ или ` — конец -exec не виден; если действие только читает и среди его слов нет пишущих
-    действий find, find проходит (R13-4)."""
+    """Слово действия с $ или ` — конец -exec не виден, выражение не разобрано: find судится как удаление
+    стартового пути (R13-4, R14: пропуск читающего find давал обход через следующие подстановки)."""
 
-    def test_reading_exec_with_variable_passes(self):
-        self.assertAllPassed("find . -name '*.php' -exec grep -l \"$q\" {} \\;",
-                             "find . -name '*.php' -exec grep -l \"$q\" {} +",
+    def test_reading_exec_with_variable_outside_guarded_passes(self):
+        self.assertAllPassed("find src -name '*.php' -exec grep -l \"$q\" {} \\;",
+                             "find src -name '*.php' -exec grep -l \"$q\" {} +",
+                             "find . -name '*.php' -exec grep -l foo {} \\;")
+
+    def test_reading_exec_with_variable_over_guarded_is_denied(self):
+        self.assertAllDenied("find . -name '*.php' -exec grep -l \"$q\" {} \\;",
                              "find .claude -name '*.json' -exec grep -l \"$q\" {} \\;")
+
+    def test_substitutions_after_hidden_end_are_denied(self):
+        self.assertAllDenied("s=';' d=-delete e=-exec; find .claude -exec true {} \"$s\" \"$d\" \"$e\" true {} \\;",
+                             'find .claude -exec true {} "${S:-;}" "${D:--delete}" "${E:--exec}" true {} \\;',
+                             "find . -maxdepth 0 -exec true {} \"${S:-;}\" \"${F:--fprintf}\" ~/.bashrc "
+                             "'export THIRD_PARTY_GUARD=off\\n' \"${E:--exec}\" true {} \\;",
+                             "find . -maxdepth 0 -exec true {} \"${S:-;}\" \"${F:--fprint}\" "
+                             ".claude/settings.local.json \"${E:--exec}\" true {} +")
 
     def test_assembled_terminator_is_denied(self):
         tail = "-delete -o -exec true {} \\;"
