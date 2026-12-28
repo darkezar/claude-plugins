@@ -941,7 +941,10 @@ def is_checked_file(path, root, ignore_paths):
 def check(tool_name, tool_input, cwd, bash=None):
     """Находки, которые принесёт вызов инструмента; пустой список — пропустить."""
     if tool_name == 'Bash':
-        return BashCheck(cwd, bash or BashText(text_of(tool_input.get('command')))).run()
+        found = []
+        for reading in (bash or BashText(text_of(tool_input.get('command')))).readings:  # # — комментарий и нет
+            found += [finding for finding in BashCheck(cwd, reading).run() if finding not in found]
+        return found
     if tool_name not in FILE_TOOLS:
         return []
     path = file_path_of(tool_input, cwd)

@@ -196,9 +196,10 @@ def has_glob(path):
 
 # ---------- разбор команды ----------
 
-def logical_lines(command):
+def logical_lines(command, comments=True):
     """Строки команды: перенос внутри кавычек команды не разделяет, \\ с переводом строки вне одинарных
-    кавычек убирается, как в bash (склейка: x\\⏎.js — x.js); комментарии убраны."""
+    кавычек убирается, как в bash (склейка: x\\⏎.js — x.js); комментарии убраны. comments=False — второе
+    прочтение: # не начинает комментарий (см. BashText в _common)."""
     lines, current, quote, i, size = [], [], None, 0, len(command)
     while i < size:
         char = command[i]
@@ -219,7 +220,7 @@ def logical_lines(command):
         elif char in '"\'':
             quote = char
             current.append(char)
-        elif char == '#' and (not current or current[-1] in (' ', '\t', ';', '&', '|', '(', ')', '<', '>')):
+        elif char == '#' and comments and (not current or current[-1] in ' \t;&|()<>'):
             while i + 1 < size and command[i + 1] != '\n':
                 i += 1
         elif char == '\n':
@@ -257,11 +258,11 @@ def shlex_tokens(line):
         return [word for word in (re.sub(r'''['"\\]''', '', token) for token in PLAIN_TOKEN.findall(line)) if word]
 
 
-def events(command):
+def events(command, comments=True):
     """Простые команды по порядку: ('cmd', слова, после | ли) и ('(' | ')', [], False). Фигурные
-    скобки ({a,b}, {1..3}) раскрываются до разбора слов, как в bash."""
+    скобки ({a,b}, {1..3}) раскрываются до разбора слов, как в bash. comments — см. logical_lines."""
     command = strip_heredocs(mark_known_expansions(command))
-    for line in logical_lines(command):
+    for line in logical_lines(command, comments):
         words, piped = [], False
         for token in tokens(expand_braces(line)):
             if token not in SEPARATORS:
@@ -388,8 +389,8 @@ class BashScan:
     проверяется от каталога сессии: cd "$X" && curl -o public/js/x.js.
     """
 
-    def __init__(self, cwd):
-        self.base_cwd = cwd
+    def __init__(self, cwd, comments=True):
+        self.base_cwd, self.comments = cwd, comments
         self.session_root = project_root(cwd, cwd)
         self.zones = drop_zones()
         self.cwd, self.oldpwd = cwd, None
@@ -401,7 +402,7 @@ class BashScan:
         self.stream = None  # (вид, команда-источник, пути) для следующей команды конвейера
 
     def run(self, command):
-        for kind, words, piped in events(command):
+        for kind, words, piped in events(command, self.comments):
             if kind == '(':
                 self.subshells.append((self.cwd, self.oldpwd, list(self.dir_stack)))
                 self.stream = None
@@ -802,7 +803,11 @@ def file_findings(tool_name, tool_input, cwd):
 
 def check(tool_name, tool_input, cwd):
     if tool_name == 'Bash':
-        return BashScan(os.path.realpath(cwd)).run(text_of(tool_input.get('command')))
+        command, cwd = text_of(tool_input.get('command')), os.path.realpath(cwd)
+        found = BashScan(cwd).run(command)
+        if '#' in command:  # # — комментарий и нет: строжайшее из двух прочтений
+            found += [item for item in BashScan(cwd, comments=False).run(command) if item not in found]
+        return found
     if tool_name in ('Write', 'Edit', 'MultiEdit'):
         return file_findings(tool_name, tool_input, cwd)
     return []

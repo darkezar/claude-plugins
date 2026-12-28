@@ -289,9 +289,9 @@ def heredoc_bodies(command):
 LINE_JOIN = '\\\n'
 ANSI_C_STRING = re.compile(r"\$'(?:[^'\\]|\\.)*'", re.S)
 JOIN_UNCLEAR = re.compile(r'[$`#]')  # с ними кавычки команды простым правилом однозначно не разобрать
-# То же для разбора команды (# там разбирается сам, comment_joins): подстановки и кавычки $'…', $"…" меняют
-# правила кавычек; $имя, $1, $?, $# — нет.
-PARSE_UNCLEAR = re.compile(r'`|\$[({\'"]')
+# То же для разбора команды (# там разбирается сам, comment_joins): подстановки, $[…] и кавычки $'…', $"…"
+# меняют правила кавычек; $имя, $1, $?, $# — нет. Ищется в тексте без склеек: $\⏎' — тоже $'.
+PARSE_UNCLEAR = re.compile(r'`|\$[({\[\'"]')
 WORD_BREAKS = frozenset(' \t\n;&|()<>')  # неэкранированный метасимвол bash: дальше начинается слово
 JOINED_LINE = re.compile(r'(?<!\\)((?:\\\\)*)\\\n')  # нечётное число \ перед переводом строки — склейка
 
@@ -329,14 +329,13 @@ def loose_joins(part):
     return [match.end() - 2 for match in re.finditer(r'\\+\n', part) if (match.end() - match.start() - 1) % 2]
 
 
-def comment_joins(part, quotes):
-    """Склейки для разбора команды: (позиции \\ склеек, вырезы [(начало, конец)], закрыты ли кавычки). # в
-    начале слова вне кавычек — комментарий до конца строки, кавычки в нём не в счёт; \\ в его конце — не
-    склейка. Начало слова — начало текста или место после неэкранированного метасимвола (WORD_BREAKS);
-    склейка признак не меняет (a \\⏎#b — комментарий, a\\⏎#b — нет), \\x — середина слова. quotes=True —
-    точный режим: вырезается весь текст комментария (перевод строки остаётся), его апострофы до лексера не
-    доходят. quotes=False — кавычки не различаются (грубый режим, coarse_parse): комментарий остаётся,
-    вырезаются только \\ в его конце перед переводом строки."""
+def comment_joins(part, hashes=True):
+    """Склейки для разбора команды: (позиции \\ склеек, вырезы комментариев [(начало, конец)], закрыты ли
+    кавычки). # в начале слова вне кавычек — комментарий до конца строки, кавычки в нём не в счёт; \\ в его
+    конце — не склейка. Начало слова — начало текста или место после неэкранированного метасимвола
+    (WORD_BREAKS); склейка признак не меняет (a \\⏎#b — комментарий, a\\⏎#b — нет), \\x — середина слова.
+    Вырезается весь текст комментария (перевод строки остаётся): его апострофы до лексера не доходят.
+    hashes=False — второе прочтение: # не начинает комментарий, это обычный символ слова."""
     positions, cuts, quote, start, index, size = [], [], None, True, 0, len(part)
     while index < size:
         char = part[index]
@@ -351,21 +350,14 @@ def comment_joins(part, quotes):
             continue
         elif quote == '"':
             quote = None if char == '"' else quote
-        elif char == '#' and start:
+        elif char == '#' and start and hashes:
             end = part.find('\n', index)
-            if quotes:
-                cuts.append((index, size if end < 0 else end))
-            elif end >= 0:
-                tail = end
-                while tail > index and part[tail - 1] == '\\':
-                    tail -= 1
-                if tail < end:
-                    cuts.append((tail, end))
+            cuts.append((index, size if end < 0 else end))
             if end < 0:
                 break
             index = end
             continue
-        elif quotes and char in '\'"':
+        elif char in '\'"':
             quote, start = char, False
         else:
             start = char in WORD_BREAKS
@@ -383,50 +375,75 @@ def join_parts(command, spans):
     return bounds
 
 
+def exact_joins(parts, unparsed):
+    """comment_joins частей, если команду можно разобрать точно; None — разбор грубый, без кавычек: в тексте
+    без склеек `, $(, ${, $[, $' или $" (PARSE_UNCLEAR), нераспознанный heredoc или незакрытая кавычка."""
+    if unparsed or any(PARSE_UNCLEAR.search(without_joins(part)) for part in parts):
+        return None
+    found = [comment_joins(part) for part in parts]
+    return found if all(closed for *_, closed in found) else None
+
+
 def coarse_parse(parts, unparsed):
-    """Разбор команды (comments) идёт грубо, без кавычек: в тексте `, $(, ${, $' или $" (PARSE_UNCLEAR),
-    нераспознанный heredoc или незакрытая кавычка."""
-    return unparsed or any(PARSE_UNCLEAR.search(part) for part in parts) \
-        or not all(comment_joins(part, True)[2] for part in parts)
+    """Разбор команды идёт грубо (см. exact_joins)."""
+    return exact_joins(parts, unparsed) is None
 
 
-def parse_joins(parts, unparsed):
-    """comment_joins частей в том режиме, которым идёт разбор команды (coarse_parse)."""
-    if not unparsed and not any(PARSE_UNCLEAR.search(part) for part in parts):
-        exact = [comment_joins(part, True) for part in parts]
-        if all(closed for *_, closed in exact):
-            return exact
-    return [comment_joins(part, False) for part in parts]
+def parse_joins(parts, unparsed, hashes=True):
+    """(позиции склеек, вырезы комментариев) частей для разбора команды в прочтении hashes (см. comment_joins).
+    Точный разбор — склейки вне одинарных кавычек; грубый — любой \\ перед переводом строки (loose_joins),
+    кроме \\ в вырезанных комментариях: их ищет то же правило, что в точном разборе."""
+    exact = exact_joins(parts, unparsed)
+    if exact is not None:
+        return [found[:2] for found in (exact if hashes else (comment_joins(part, False) for part in parts))]
+    result = []
+    for part in parts:
+        cuts = comment_joins(part)[1] if hashes else []
+        starts = [start for start, _ in cuts]
+        result.append(([p for p in loose_joins(part) if not in_cut(p, cuts, starts)], cuts))
+    return result
 
 
-def unjoined(command, spans=None, unparsed=None, comments=False):
+def in_cut(position, cuts, starts):
+    """position внутри одного из вырезов cuts (по порядку, не пересекаются; starts — их начала)."""
+    index = bisect.bisect_right(starts, position) - 1
+    return index >= 0 and position < cuts[index][1]
+
+
+def unjoined(command, spans=None, unparsed=None, comments=False, hashes=True):
     """(команда без \\ и перевода строки, которые склеивает bash, сколько их было). Тела найденных heredoc
     (spans) не трогаются. Одинарные кавычки исключаются, только если команду можно разобрать однозначно:
     без $, `, #, нераспознанного heredoc (unparsed — если известно заранее) и незакрытых кавычек; иначе
     склейкой считается любой \\ в конце строки (лишний отказ, а не пропуск). comments — для разбора команды:
-    комментарии разбираются (comment_joins), # и $имя грубого режима не требуют (coarse_parse); в точном
-    режиме текст комментариев вырезается."""
-    if LINE_JOIN not in command and not (comments and '#' in command):
-        return command, 0
+    комментарии разбираются (parse_joins), # и $имя грубого режима не требуют (coarse_parse), текст
+    комментариев вырезается; hashes=False — второе прочтение, где # комментария не начинает."""
+    return unjoined_cuts(command, spans, unparsed, comments, hashes)[:2]
+
+
+def unjoined_cuts(command, spans=None, unparsed=None, comments=False, hashes=True):
+    """unjoined и третьим — вырезан ли текст комментария."""
+    if LINE_JOIN not in command and not (comments and hashes and '#' in command):
+        return command, 0, False
     spans = heredoc_spans(command) if spans is None else spans
     bounds = join_parts(command, spans)
     parts = [command[start:stop] for start, stop, _ in bounds]
     unparsed = unparsed_heredoc(command, spans) if unparsed is None else unparsed
     if comments:
-        found = parse_joins(parts, unparsed)
+        found = parse_joins(parts, unparsed, hashes)
     else:
         found = [(positions, [], closed) for positions, closed in map(join_positions, parts)]
         if any(JOIN_UNCLEAR.search(part) for part in parts) or not all(closed for *_, closed in found) or unparsed:
             found = [(loose_joins(part), [], True) for part in parts]
+        found = [(positions, cuts) for positions, cuts, _ in found]
     out, count = [], 0
-    for (start, stop, end), (positions, cuts, _) in zip(bounds, found):
+    for (start, stop, end), (positions, cuts) in zip(bounds, found):
         previous = start
         for at, after in sorted([(p, p + 2) for p in positions] + cuts):
             out.append(command[previous:start + at])
             previous = start + after
         out.append(command[previous:end])
         count += len(positions)
-    return ''.join(out), count
+    return ''.join(out), count, any(cuts for _, cuts in found)
 
 
 def comment_join_unclear(command, spans=None, unparsed=None):
@@ -1441,8 +1458,12 @@ SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 Simple = collections.namedtuple('Simple', 'words outputs inputs streams appends piped heredoc herestrings parens')
 
 
+PROCESS_FILE = '/dev/fd/63'  # так bash называет <(…) и >(…) в слове команды
+
+
 def hide_substitutions(command):
-    """Текст, где каждая $(…) — одно слово $__SUB, и тексты подстановок по порядку.
+    """Текст, где каждая $(…) — одно слово $__SUB, <(…) и >(…) вне кавычек — PROCESS_FILE, и тексты
+    подстановок по порядку.
 
     Без этого лексер режет $(ls) на «$ ( ls )», и cp $(ls) public/x.html теряет цель. Команды
     внутри подстановки не пропадают: parse_commands разбирает их отдельно. Незакрытая $( (в том
@@ -1458,9 +1479,11 @@ def hide_substitutions(command):
         elif char == '\\' and i + 1 < size:
             out.append(command[i:i + 2])
             i += 1
-        elif char == '$' and command.startswith('$(', i):
+        elif command.startswith(('$(', '<(', '>('), i) and (char == '$' or quote is None):
             end = substitution_end(command, i + 2)
-            out.append('$__SUB')  # значение неизвестно; одно имя на все — одинаковые копии схлопываются
+            # $(…): значение неизвестно; одно имя на все — одинаковые копии схлопываются. <(…) и >(…) bash
+            # заменяет путём к каналу: содержимое такого файла не видно (см. stream_source).
+            out.append('$__SUB' if char == '$' else PROCESS_FILE)
             inner.append(command[i + 2:end - 1] if end is not None else command[i + 2:])
             i = size if end is None else end
             continue
@@ -1645,8 +1668,24 @@ def expand_braces(command):
     return ''.join(out)
 
 
+# Метасимвол в кавычках или после \\ (find … \\;, ';', echo '>') — часть слова, а не оператор: до лексера он
+# заменяется своим знаком из частной области Unicode, parse_simple возвращает его в слова.
+LITERAL_PUNCTUATION = {ord(char): 0xF8F0 + index for index, char in enumerate(SHELL_PUNCTUATION)}
+RESTORED_PUNCTUATION = {value: key for key, value in LITERAL_PUNCTUATION.items()}
+LITERAL_SPANS = re.compile(r''''[^']*'?|"(?:[^"\\]|\\.)*"?|\\.''', re.S)  # кавычки и \\ — по правилам shlex
+# Номер дескриптора вплотную перед < (3<<'EOF', 0<файл, 3<&0) — не слово команды: cp /dev/fd/3 ~/.bashrc
+# 3<<'EOF' копирует в ~/.bashrc, а не в каталог 3.
+INPUT_FD = re.compile(r'(?<![^\s;&|()])\d+(?=<)')
+
+
+def literal_punctuation(text):
+    """Текст, где метасимволы в кавычках и после \\ заменены знаками LITERAL_PUNCTUATION."""
+    return LITERAL_SPANS.sub(lambda match: match.group(0).translate(LITERAL_PUNCTUATION), text)
+
+
 def shell_words(command, failures=None):
-    """Слова и операторы оболочки; кавычки сняты. Лексер не разобрал текст (незакрытая кавычка, \\ в самом
+    """Слова и операторы оболочки; кавычки сняты, метасимволы из кавычек и после \\ в словах — знаками
+    LITERAL_PUNCTUATION (их возвращает parse_simple). Лексер не разобрал текст (незакрытая кавычка, \\ в самом
     конце, $'…' с \\') — грубое деление, из слов сняты кавычки и \\ ('.claude' — .claude), а текст
     добавляется в failures (неразобранный текст: защита настроек судит по нему, см. BashText.unparsed_words).
 
@@ -1654,9 +1693,10 @@ def shell_words(command, failures=None):
     длинной команде медленный (~5 мкс на символ).
     """
     if not re.search(r'["\'\\]', command):
-        raw = PLAIN_WORDS.findall(command)
+        raw = PLAIN_WORDS.findall(INPUT_FD.sub('', command))
     else:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=SHELL_PUNCTUATION)
+        lexer = shlex.shlex(INPUT_FD.sub('', literal_punctuation(command)), posix=True,
+                            punctuation_chars=SHELL_PUNCTUATION)
         lexer.whitespace = ' \t\r'
         lexer.whitespace_split = True
         lexer.commenters = ''
@@ -1710,6 +1750,7 @@ def parse_simple(tokens):
         elif i + 1 >= len(tokens) and (token in FILE_REDIRECTS or token in ('<', '<<', '<<<', '<&')):
             pass  # перенаправление без цели в конце: команда перед ним закрывается, как у ;
         elif token in FILE_REDIRECTS:
+            following = following.translate(RESTORED_PUNCTUATION)
             if not (token == '>&' and (following.isdigit() or following == '-')) and following != '/dev/null':
                 outputs.append(following)
                 if token in ('>>', '&>>'):
@@ -1718,6 +1759,7 @@ def parse_simple(tokens):
                     streams.append(following)  # 2> файл: туда пишет не команда, а её ошибки
             i += 1
         elif token in ('<', '<<', '<<<', '<&'):
+            following = following.translate(RESTORED_PUNCTUATION)
             if token == '<':
                 inputs.append(following)
             heredoc = heredoc or token == '<<'
@@ -1725,7 +1767,7 @@ def parse_simple(tokens):
                 herestrings.append(following)
             i += 1
         else:
-            words.append(token)
+            words.append(token.translate(RESTORED_PUNCTUATION))
         i += 1
     return commands
 
@@ -1818,18 +1860,40 @@ def shell_script(args):
 FIND_EXEC = ('-exec', '-execdir', '-ok', '-okdir')
 
 
-def find_exec(args):
-    """Команды, которые запускает find: … -exec|-execdir|-ok|-okdir команда … ; | +."""
+# Слово, которое может раскрыться в ; и закончить -exec раньше: переменная или подстановка целиком ($s,
+# "${s:-;}", $'\x3b', $(…)), `…`.
+MAYBE_EXEC_END = re.compile(r'^\$[^/]*$|`')
+
+
+def exec_end(args, index):
+    """Конец аргументов действия find в args[index] (-exec…): (позиция терминатора или len(args), виден ли он).
+    Терминатор — слово ; (из \\;, ';' или ";") или + сразу после {}. Не виден — его нет или раньше стоит
+    слово, которое может раскрыться в ; (MAYBE_EXEC_END)."""
+    clear, end = True, index + 1
+    while end < len(args):
+        word = args[end]
+        if word == ';' or (word == '+' and end > index + 1 and args[end - 1] == '{}'):
+            return end, clear
+        clear = clear and not MAYBE_EXEC_END.search(word)
+        end += 1
+    return end, False
+
+
+def find_actions(args):
+    """[(команда, виден ли конец её аргументов)] действий find: … -exec|-execdir|-ok|-okdir команда … ; | {} +."""
     result, index = [], 0
     while index < len(args):
         if args[index] in FIND_EXEC:
-            end = index + 1
-            while end < len(args) and args[end] not in (';', '+'):
-                end += 1
-            result.append(args[index + 1:end])
+            end, clear = exec_end(args, index)
+            result.append((args[index + 1:end], clear))
             index = end
         index += 1
     return result
+
+
+def find_exec(args):
+    """Команды, которые запускает find (find_actions)."""
+    return [command for command, _ in find_actions(args)]
 
 
 def nested_script(words):
@@ -1943,17 +2007,17 @@ def walk(commands, cwd):
 MAX_NESTING = 4  # bash -c 'bash -c "…"': глубже не разворачиваем
 
 
-def with_nested(commands, depth=0, failures=None):
-    """Команды и сразу после каждой bash -c '…', sh -c, eval … — команды, которые она запускает.
-    Вложенные идут в своей подоболочке: cd внутри не меняет каталог снаружи. failures — см. shell_words."""
+def with_nested(commands, parse, depth=0):
+    """Команды и сразу после каждой bash -c '…', sh -c, eval … — команды, которые она запускает (parse —
+    разбор текста в простые команды). Вложенные идут в своей подоболочке: cd внутри не меняет каталог
+    снаружи."""
     result, closing = [], ''
     for simple in commands:
         if closing:
             simple, closing = simple._replace(parens=closing + simple.parens), ''
         result.append(simple)
         script = nested_script(simple.words) if depth < MAX_NESTING else None
-        inner = with_nested(parse_commands(unjoined(script, comments=True)[0], failures), depth + 1, failures) \
-            if script else []
+        inner = with_nested(parse(script, known=False), parse, depth + 1) if script else []
         if inner:
             inner[0] = inner[0]._replace(parens='(' + inner[0].parens)
             result += inner
@@ -1963,11 +2027,30 @@ def with_nested(commands, depth=0, failures=None):
 
 class BashText:
     """Текст Bash-команды одного вызова: тела heredoc убираются и команда разбирается один раз
-    для всех проверок."""
+    для всех проверок.
 
-    def __init__(self, command):
+    Два прочтения: comments=True — # в начале слова начинает комментарий, его текст вырезается
+    (comment_joins); comments=False (plain) — # обычный символ слова. Где # для bash не комментарий
+    ([[ x =~ (#) ]], (( 1 #)), $[ 1 #], @(#)), хук без разбора всей грамматики bash не знает, поэтому проверки
+    судят команду в обоих прочтениях и берут строжайший вердикт (readings)."""
+
+    def __init__(self, command, comments=True):
         self.command = command
+        self.comments = comments
         self.failures = []  # тексты, которые лексер не разобрал (shell_words)
+        self.commented = False  # прочтение с комментариями вырезало текст комментария
+
+    def parse(self, text, spans=None, unparsed=None, known=True):
+        """Простые команды текста в своём прочтении; known — с метками известных подстановок. Во втором
+        прочтении команда со словом на # первым словом пуста: bash её не выполнит (это комментарий или
+        несуществующая команда), а её перенаправления там — текст комментария."""
+        joined, _, cut = unjoined_cuts(text, spans, unparsed, comments=True, hashes=self.comments)
+        self.commented = self.commented or cut
+        commands = parse_commands(mark_known_expansions(joined) if known else joined, self.failures)
+        if not self.comments:
+            commands = [Simple([], [], [], [], [], c.piped, False, [], c.parens)
+                        if c.words and c.words[0].startswith('#') else c for c in commands]
+        return commands
 
     @functools.cached_property
     def spans(self):
@@ -1981,8 +2064,7 @@ class BashText:
     def commands(self):
         """Простые команды текста без тел heredoc: известные подстановки ($(pwd), $HOME…) — метками
         (см. expand_known), после bash -c '…' и eval — команды, которые они запускают."""
-        joined = unjoined(self.stripped, [], self.unparsed_heredoc, comments=True)[0]
-        return with_nested(parse_commands(mark_known_expansions(joined), self.failures), failures=self.failures)
+        return with_nested(self.parse(self.stripped, [], self.unparsed_heredoc), self.parse)
 
     @functools.cached_property
     def bodies(self):
@@ -2013,15 +2095,30 @@ class BashText:
         """Команды и, если в команде есть оболочка (bash <<EOF), — команды из тел heredoc."""
         if not any(command_name(c.words)[0] in SHELLS for c in self.commands):
             return self.commands
-        return self.commands + [c for body in self.bodies for c in with_nested(
-            parse_commands(mark_known_expansions(unjoined(body, comments=True)[0]), self.failures),
-            failures=self.failures)]
+        return self.commands + [c for body in self.bodies for c in with_nested(self.parse(body), self.parse)]
+
+    @functools.cached_property
+    def plain(self):
+        """Второе прочтение (# — не комментарий) или None, если прочтение с комментариями ничего не вырезало:
+        тогда оба прочтения одинаковы."""
+        self.with_shell_bodies  # noqa: B018 — разбор всех текстов узнаёт, были ли комментарии
+        if not self.comments or not self.commented:
+            return None
+        other = BashText(self.command, comments=False)
+        for name in ('spans', 'stripped', 'bodies', 'heredocs', 'unparsed_heredoc', 'comment_join_unclear'):
+            if name in self.__dict__:  # уже вычислено: от прочтения не зависит
+                other.__dict__[name] = self.__dict__[name]
+        return other
+
+    @functools.cached_property
+    def readings(self):
+        """Прочтения команды, которые судят проверки: с комментариями и, если они есть, без них."""
+        return [self] + ([self.plain] if self.plain else [])
 
     @functools.cached_property
     def unparsed_words(self):
         """Лексер не разобрал часть команды, текста bash -c, eval или тела, которое читает оболочка
-        (незакрытая кавычка, \\ в самом конце, $'…' с \\', апостроф в комментарии в грубом режиме): слова
-        там — грубым делением (shell_words)."""
+        (незакрытая кавычка, \\ в самом конце, $'…' с \\'): слова там — грубым делением (shell_words)."""
         self.with_shell_bodies  # noqa: B018 — разбор всех текстов заполняет failures
         return bool(self.failures)
 

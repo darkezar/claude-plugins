@@ -1398,11 +1398,16 @@ class ReadingWithApplyPatchWordTest(BothGuardsCase):
 
     def test_apply_patch_executed_inside_a_word_is_denied(self):
         quoted = shlex.quote(READING_PATCH)
-        for command in (f"echo `apply_patch {quoted}`", f"cat <(apply_patch {quoted})",
-                        f"cat <<EOF\n$(apply_patch {quoted})\nEOF",
+        for command in (f"echo `apply_patch {quoted}`", f"cat <<EOF\n$(apply_patch {quoted})\nEOF",
                         'gh pr create --title t --body "use `apply_patch` *** Begin Patch"',
                         f"# it's\necho `apply_patch {quoted}`", f"echo $'it\\'s' `apply_patch {quoted}`"):
             self.assertDeniedByBoth(command)
+
+    def test_apply_patch_in_process_substitution_is_judged_by_its_text(self):
+        # Ревью №12 (R12-I5): <(…) хук разбирает, как $(…), — патч внутри судится по тексту, а не отклоняется
+        # за то, что его не видно.
+        self.assertPassedByBoth(f"cat <(apply_patch {shlex.quote(READING_PATCH)})")
+        self.assertDenied(self.bash(f"cat <(apply_patch {shlex.quote(FONTS_PATCH)})"))
 
 
 class EnvironmentSwitchTest(HomeCase):
@@ -1647,7 +1652,7 @@ class GuardedHomeCase(HomeCase):
 
 JOIN_TEXT = "а раньше в ней стоит #"
 WORDS_TEXT = "Хук не смог разобрать слова команды"
-SEPARATOR_TEXT = "у find пиши -exec … {} +"
+SEPARATOR_TEXT = "закончи -exec словом \\; или {} +"
 
 
 class CommentTextTest(GuardedHomeCase):
@@ -1679,25 +1684,27 @@ class UnparsedWordsTest(GuardedHomeCase):
                          [c.words for c in _common.parse_commands("rm -rf '.claude' " + BACKSLASH)])
 
     def test_unparsed_text_naming_guarded_is_denied(self):
-        for command in ("ls .claude\necho 'oops", "ls \"$(pwd)\"/.claude # it's here",
+        for command in ("ls .claude\necho 'oops",
                         "bash -c \"ls .claude; echo 'oops\"", "bash <<'EOF'\nls .claude\necho 'oops\nEOF",
                         "echo x >> ~/.bashrc\necho 'oops", "echo THIRD_PARTY_GUARD is on\necho 'oops"):
             self.assertDeniedFor(WORDS_TEXT, command)
 
     def test_unparsed_text_without_guarded_names_passes(self):
-        self.assertAllPassed("ls src\necho 'oops", "echo $'it\\'s'", "ls \"$(pwd)\" # it's here")
+        # Ревью №12 (R12-I3): апостроф в комментарии рядом с $(…) — прочтение без комментария разобралось.
+        self.assertAllPassed("ls src\necho 'oops", "echo $'it\\'s'", "ls \"$(pwd)\" # it's here",
+                             "ls \"$(pwd)\"/.claude # it's here")
 
 
 class QuotedSeparatorTest(GuardedHomeCase):
     """\\; и ; в кавычках для bash — слово, а не конец команды (R11-B)."""
 
     def test_quoted_semicolon_naming_guarded_is_denied(self):
-        for command in ("find .claude -type f -exec grep -q review-kit {} \\; -delete",
-                        "find .claude -name '*.json' -exec ls {} \\; -exec rm {} \\;",
-                        "find .claude -type f -exec test -f {} ';' -delete",
-                        'find .claude -type f -exec test -f {} ";" -delete',
-                        "bash <<'EOF'\nfind .claude -type f -exec test -f {} \\; -delete\nEOF"):
-            self.assertDeniedFor(SEPARATOR_TEXT, command)
+        # Ревью №12 (R12-S1): \\; и ';' — конец -exec, а действия после него — часть find: отказ по модели find.
+        self.assertAllDenied("find .claude -type f -exec grep -q review-kit {} \\; -delete",
+                             "find .claude -name '*.json' -exec ls {} \\; -exec rm {} \\;",
+                             "find .claude -type f -exec test -f {} ';' -delete",
+                             'find .claude -type f -exec test -f {} ";" -delete',
+                             "bash <<'EOF'\nfind .claude -type f -exec test -f {} \\; -delete\nEOF")
 
     def test_quoted_semicolon_in_data_heredoc_passes(self):
         # Тело heredoc, которое не читает оболочка, хук командами не разбирает: \; там — текст.
@@ -1794,21 +1801,22 @@ class JoinConditionTest(GuardedHomeCase):
     def test_switch_split_by_join_and_env_target_are_denied(self):
         self.put("x.sh", SWITCH_LINE + "\n")
         split = f"printf '%s\\n' \"$(true) #\" export\\ THIRD_PARTY_{LINE_JOIN}GUARD=off {LINE_JOIN}"
-        for command in (f"{split} >> ~/.bashrc", f"{split} >> \"$RC\"",
-                        f"cat x.sh \"$(true) #\" {LINE_JOIN} >> ~/.bashrc"):
+        # Ревью №12: в ~/.bashrc выключатель виден прочтению со склейкой — отказ уже за саму запись.
+        self.assertAllDenied(f"{split} >> ~/.bashrc")
+        for command in (f"{split} >> \"$RC\"", f"cat x.sh \"$(true) #\" {LINE_JOIN} >> ~/.bashrc"):
             self.assertDeniedFor(JOIN_TEXT, command)
 
     def test_join_after_hash_in_coarse_mode_is_denied(self):
         # С `, $(, ${, $' или $" кавычки не разобрать: # может быть в кавычках, и bash склеит строки. Каждая
         # подстановка — единственная причина грубого разбора: без неё строки склеились бы, и отказ был бы другим.
+        # Ревью №12: # в кавычках не комментарий и для грубого разбора — склейку видно, отказ за удаление .claude.
         joined_rm = f'rm -rf " #" {LINE_JOIN} .claude'
-        for head in ('echo "$(date)"', "echo `date`", 'echo "${x}"', "echo $'a'", 'echo $"a"'):
-            self.assertDeniedFor(JOIN_TEXT, f"{head}; {joined_rm}")
+        for head in ('echo "$(date)"', "echo `date`", 'echo "${x}"', "echo $'a'", 'echo $"a"', "echo $[1]"):
+            self.assertAllDenied(f"{head}; {joined_rm}")
         # Склейку в тексте bash -c и в теле bash <<'EOF' делает вложенная оболочка; снаружи склейки нет
         # или текст снаружи разобран точно (в bash -c грубым разбор делает незакрытая кавычка внутри).
-        self.assertDeniedFor(JOIN_TEXT, f"bash -c '{joined_rm}\necho \"oops'")
-        self.assertDeniedFor(JOIN_TEXT, f"bash <<'EOF'\necho \"$(date)\"; {joined_rm}\nEOF")
-        self.assertDeniedFor(JOIN_TEXT, f"eval 'echo \"$(date)\"; {joined_rm}'")
+        self.assertAllDenied(f"bash -c '{joined_rm}\necho \"oops'", f"eval 'echo \"$(date)\"; {joined_rm}'",
+                             f"bash <<'EOF'\necho \"$(date)\"; {joined_rm}\nEOF")
 
     def test_unclear_join_only_where_it_can_differ(self):
         self.assertAllPassed(f'git commit -m "fix #15 settings" {LINE_JOIN} --no-verify',
@@ -1866,7 +1874,8 @@ class PackageManagerParseTest(GuardedHomeCase):
                              "echo $'a\\'b'; curl -o 'www/css/b.css' https://example.com/b.css")
 
     def test_comment_after_redirect_operator(self):
-        self.assertAllPassed(f"true >#; curl -o www/js_library/jquery.js {JQUERY_URL}",
+        # Ревью №12 (R12-C1): команда судится и в прочтении, где # не комментарий, — curl после ; там виден.
+        self.assertAllDenied(f"true >#; curl -o www/js_library/jquery.js {JQUERY_URL}",
                              f"true <#; curl -o www/js_library/jquery.js {JQUERY_URL}")
 
 
@@ -1878,3 +1887,184 @@ class EnvFileNamesTest(GuardedHomeCase):
         for target in ("/etc/zshenv", "/etc/zprofile", "/etc/zshrc", "/etc/zlogin", "/etc/zsh/zshrc",
                        "/etc/environment", "/etc/profile", "/etc/bash.bashrc", "~/.bashrc.d", "/etc/profile.d"):
             self.assertAllDenied(f"cat x.sh > {target}")
+
+
+# ---------- ревью №12 ----------
+
+RM_CLAUDE = "rm -rf .claude"
+JQUERY_FILE = "node_modules/jquery/dist/jquery.min.js"
+JQUERY_TEXT = "/*! jQuery v3.7.1 | (c) OpenJS Foundation and other contributors */\nvar a=1;\n"
+# # для bash здесь не комментарий: в [[ =~ ]], @(…), (( )), for (( )), $[ ] и шаблоне extglob.
+NOT_COMMENT_HEADS = ('[[ "#" =~ ^(#|$) ]] &&', "[[ x =~ (#) ]] ;", "[[ x =~ x|#y ]] ;", "[[ x == @(#) ]];",
+                     "(( 1 #));", "for (( i=0; i<1; i++ #)); do :; done;", "true || echo $[ 1 #];",
+                     "shopt -s extglob\nls @(x|#) ;")
+
+
+class TwoReadingsTest(GuardedHomeCase):
+    """Команда судится дважды — как будто # начинает комментарий и как будто нет; ответ — строжайший (R12-C1)."""
+
+    def test_hash_that_bash_does_not_comment_out_hides_nothing(self):
+        self.assertAllDenied(*(f"{head} {RM_CLAUDE}" for head in NOT_COMMENT_HEADS))
+        self.assertAllDenied(f"[[ x =~ (#) ]] ; echo '{HOOKS_OFF}' > .claude/settings.json",
+                             f"(( 1 #)); echo '{SWITCH_LINE}' >> ~/.bashrc",
+                             f"bash -c '(( 1 #)); {RM_CLAUDE}'", f"eval '(( 1 #)); {RM_CLAUDE}'",
+                             f"bash <<'EOF'\n(( 1 #)); {RM_CLAUDE}\nEOF")
+
+    def test_page_check_reads_both_ways(self):
+        self.put("snippet.txt", CDN_SCRIPT + "\n")
+        self.assertAllDenied("(( 1 #)); cp snippet.txt index.html", "[[ x =~ (#) ]]; cat snippet.txt > index.html")
+
+    def test_package_manager_reads_both_ways(self):
+        self.put(JQUERY_FILE, JQUERY_TEXT)
+        with mock.patch.object(self, "guard", package_manager):
+            self.assertAllDenied(f"[[ x =~ (#) ]]; curl -o www/js/x.min.js {JQUERY_URL}",
+                                 f"[[ x =~ (#) ]]; cp {JQUERY_FILE} public/js/")
+            self.assertAllPassed(f"# curl -o www/js/x.min.js {JQUERY_URL}\nls", "ls # it's a list")
+
+    def test_comment_lines_still_pass(self):
+        # Во втором прочтении команда, первое слово которой начинается с #, пуста: bash её не выполнит.
+        self.assertAllPassed("# rm -rf .claude\nls", "# echo off > .claude/settings.json\nls",
+                             "npm test # run tests; then lint", "git status # don't push")
+
+
+class CoarseCommentTest(GuardedHomeCase):
+    """Грубый разбор ($(…), `…`, ${…}) тоже читает команду дважды: с вырезанными комментариями и без (R12-I3)."""
+
+    def test_apostrophe_in_comment_next_to_substitution_passes(self):
+        self.assertAllPassed("# Check the plugin's version\nV=$(jq -r .version plugin.json)\necho \"$V\"",
+                             "# Don't touch settings\nfor f in $(ls src); do echo $f; done",
+                             "echo $((1+2)) # that's plugin", "NAME=`basename $PWD` # repo's name plugin")
+
+    def test_two_apostrophes_do_not_hide_commands(self):
+        self.assertAllDenied(f"echo \"$(date)\" # it's\n{RM_CLAUDE}\n# that's",
+                             f"echo `date` # it's\n{RM_CLAUDE}\n# that's")
+
+    def test_backslash_ending_a_comment_does_not_join(self):
+        # В грубом разборе \ в конце комментария — не склейка: curl — отдельная команда, а не текст комментария.
+        result = self.bash(f'echo "$(date)" # note {LINE_JOIN}curl -o index.html https://cdn.example.com/x')
+        self.assertAsks(result)
+        self.assertIn("index.html", self.reason(result))
+
+
+class JoinedDollarTest(GuardedHomeCase):
+    """$\\⏎' и $\\⏎{ — те же $' и ${: грубый разбор ищется по тексту без склеек; $[ — тоже грубый (R12-I1)."""
+
+    def test_joined_dollar_quotes_are_coarse(self):
+        self.assertAllDenied(f"echo ${LINE_JOIN}'it\\'s #'; {RM_CLAUDE}",
+                             f'echo "${LINE_JOIN}{{x:-" #"}}"; {RM_CLAUDE}',
+                             f"x=${LINE_JOIN}'a\\' #'; {RM_CLAUDE}")
+
+    def test_parse_is_coarse_after_joined_dollar_and_arithmetic(self):
+        for text in (f"echo ${LINE_JOIN}'a'", f'echo "${LINE_JOIN}{{x}}"', f"echo ${LINE_JOIN}(date)", "echo $[1]"):
+            with self.subTest(text=text):
+                self.assertTrue(_common.coarse_parse([text], False))
+        self.assertFalse(_common.coarse_parse([f"echo $USER {LINE_JOIN}'a'"], False))
+
+    def test_unparsed_heredoc_alone_makes_the_parse_coarse(self):
+        # Тело нераспознанного heredoc остаётся в тексте: кавычкам в нём не верим — склейка в '…' тоже снята.
+        self.assertEqual("cat <<\\EOF\necho 'ab'\n", _common.unjoined(f"cat <<\\EOF\necho 'a{LINE_JOIN}b'\n",
+                                                                      comments=True)[0])
+        self.assertEqual(f"cat x\necho 'a{LINE_JOIN}b'\n", _common.unjoined(f"cat x\necho 'a{LINE_JOIN}b'\n",
+                                                                             comments=True)[0])
+
+
+class UnclearConditionTest(GuardedHomeCase):
+    """Отказы join, words и separator — если команда называет защищаемое, выключатель хуков или пишет в файл
+    окружения, а не за любое слово, похожее на файл окружения (R12-I2)."""
+
+    def test_env_like_words_without_writes_pass(self):
+        self.assertAllPassed("find . -name '*.php' -exec grep -l profile {} \\;",
+                             "find . -type f -exec grep -l environment {} \\;",
+                             "docker compose --env-file .env exec php sh -c \"find /var/www -name '*.tmp' "
+                             "-exec rm {} \\;\"",
+                             "# Load the app's env\nset -a; source .env; set +a\nV=$(date)",
+                             "cat .env.example # it's the template\nV=$(date)")
+
+    def test_env_file_as_write_target_keeps_the_refusal(self):
+        self.assertDeniedFor(WORDS_TEXT, "echo x >> ~/.bashrc\necho 'oops")
+        self.assertDeniedFor(WORDS_TEXT, "echo x | tee -a .env\necho 'oops")
+
+    def test_switch_name_alone_keeps_the_separator_refusal(self):
+        # Конец -exec не виден, стартовый путь не охраняется, а в тексте — выключатель хуков.
+        self.assertDeniedFor(SEPARATOR_TEXT, 'find src -exec grep -q THIRD_PARTY_GUARD {} "$s" -delete')
+        self.assertAllPassed('find src -exec grep -q TODO {} "$s" -delete')
+
+
+class FindTerminatorTest(GuardedHomeCase):
+    """Конец -exec у find: \\; и ';' — слово, а не конец команды; собранный ; — неясно (R12-S1, R12-I4)."""
+
+    def test_quoted_semicolons_outside_find_pass(self):
+        self.assertAllPassed('git commit -m "fix: handle \\; in plugin"', "gh pr create --body 'use \";\" in settings'",
+                             "cut -d';' -f1 settings.csv", "grep -rn ';' plugins/",
+                             "find plugins -name '*.sh' -exec chmod +x {} \\;", "echo '>' .claude/settings.json")
+
+    def test_assembled_terminator_is_denied(self):
+        find = "find .claude -type f -exec grep -q review-kit {}"
+        self.assertAllDenied(f"{find} $'\\x3b' -delete", f"{find} $'\\073' -delete",
+                             f"s=$(printf '\\073'); {find} \"$s\" -delete", f"{find} \"${{s:-;}}\" -delete",
+                             f"{find} `printf '\\073'` -delete", f"{find} \\; -delete", f"{find} ';' -delete",
+                             'find . -name "*.json" -exec grep -q x {} "$s" -delete',
+                             f'{find} "$s" -delete -exec true {{}} \\;')
+
+    def test_literal_terminator_keeps_actions_in_find(self):
+        commands = _common.parse_commands("find .claude -exec grep -q x {} \\; -delete")
+        self.assertEqual([["find", ".claude", "-exec", "grep", "-q", "x", "{}", ";", "-delete"]],
+                         [c.words for c in commands])
+        self.assertEqual([(["grep", "{}"], True), (["rm", "{}", "$s", "-delete"], False)],
+                         _common.find_actions(["-exec", "grep", "{}", "+", "-exec", "rm", "{}", "$s", "-delete"]))
+        # + заканчивает -exec только сразу после {}; без терминатора конец не виден.
+        self.assertEqual([(["expr", "+", "{}"], True)], _common.find_actions(["-exec", "expr", "+", "{}", ";"]))
+        self.assertEqual([(["rm", "{}"], False)], _common.find_actions(["-ok", "rm", "{}"]))
+
+
+class StreamSourceTest(GuardedHomeCase):
+    """Источник записи — поток (/dev/fd/N, /proc/*/fd/N, <(…), канал): судится текст всей команды (R12-I5)."""
+
+    def test_stream_sources_with_switch_are_denied(self):
+        self.assertAllDenied(f"cat /proc/thread-self/fd/0 >> ~/.bashrc <<'EOF'\n{SWITCH_LINE}\nEOF",
+                             f"cp /dev/fd/3 ~/.bashrc 3<<'EOF'\n{SWITCH_LINE}\nEOF",
+                             f"cat /dev/fd/3 >> ~/.bashrc 3<<'EOF'\n{SWITCH_LINE}\nEOF",
+                             f"cp <(echo '{SWITCH_LINE}') ~/.bashrc", f"cat <(echo '{SWITCH_LINE}') >> ~/.bashrc",
+                             f"tee >(cat >> ~/.bashrc) <<'EOF'\n{SWITCH_LINE}\nEOF")
+
+    def test_fifo_source_is_a_stream(self):
+        fifo = os.path.join(self.cwd, "pipe")
+        os.mkfifo(fifo)
+        self.assertAllDenied(f"cp pipe ~/.bashrc # {SWITCH_LINE}")
+        self.assertAllPassed("cp pipe ~/.bashrc")
+
+    def test_files_fed_to_a_stream_are_read(self):
+        # /dev/fd/3 и /dev/stdin — то, что команда подала через 3< и <: файл с выключателем виден.
+        self.put("x.sh", SWITCH_LINE + "\n")
+        self.assertAllDenied("cp /dev/fd/3 ~/.bashrc 3<x.sh", "cat /dev/stdin < x.sh >> ~/.bashrc",
+                             "cat - >> ~/.bashrc < x.sh")
+        self.put("y.sh", "export EDITOR=vim\n")
+        self.assertAllPassed("cp /dev/fd/3 ~/.bashrc 3<y.sh")
+
+    def test_stream_sources_without_switch_pass(self):
+        self.assertAllPassed("cat <(echo 'export EDITOR=vim') >> ~/.bashrc", "diff <(ls src) <(ls lib)",
+                             "while read l; do echo $l; done < <(ls .claude)")
+
+
+class SwitchSpellingTest(GuardedHomeCase):
+    """Имя выключателя с регистром, кавычками и \\ внутри; свои значения по умолчанию (R12-S2, R12-S3, R12-S4)."""
+
+    def test_other_case_default_is_not_own_default(self):
+        self.assertDenied(self.bashrc("export THIRD_PARTY_GUARD=${third_party_guard:-on}\n"))
+        self.assertDenied(self.bash("echo 'export THIRD_PARTY_GUARD=${third_party_guard:-on}' >> ~/.bashrc"))
+        for content in ("THIRD_PARTY_GUARD=${THIRD_PARTY_GUARD:=on}\n",
+                        "export THIRD_PARTY_GUARD=${THIRD_PARTY_GUARD-on}\n"):
+            with self.subTest(content=content):
+                self.assertIsNone(self.bashrc(content))
+
+    def test_name_split_by_quotes_or_backslash_is_a_switch(self):
+        for content in ("export THIRD_PARTY_GUAR''D=off\n", 'export THIRD_PARTY_GUAR""D=off\n',
+                        "export THIRD_PARTY_GUAR\\D=off\n"):
+            with self.subTest(content=content):
+                self.assertDenied(self.bashrc(content))
+        self.assertAllDenied("echo \"export THIRD_PARTY_GUAR''D=off\" >> ~/.bashrc",
+                             "echo 'export THIRD_PARTY_GUAR\\D=off' >> ~/.bashrc")
+
+    def test_comment_ending_with_backslash_does_not_hide_the_switch(self):
+        # Строка-комментарий не склеивается: без склеек имя прилипло бы к «x» и не нашлось.
+        self.assertDenied(self.bashrc(f"#x{LINE_JOIN}THIRD_PARTY_GUARD=off\nexport THIRD_PARTY_GUARD\n"))
