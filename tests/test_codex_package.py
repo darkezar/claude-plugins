@@ -10,6 +10,7 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "plugins/review-kit"
 CONTEXT_PLUGIN = ROOT / "plugins/context-kit"
+CLAUDE_ONLY_SKILLS = {"codex-task"}
 
 
 class CodexPackageTest(unittest.TestCase):
@@ -18,6 +19,8 @@ class CodexPackageTest(unittest.TestCase):
         # потребует адаптации. Регрессия, из-за которой установленный пакет не имел ship.
         expected = {p.parent.name for p in (PLUGIN / "skills").glob("*/SKILL.md")}
         expected.update(p.stem for p in (PLUGIN / "commands").glob("*.md"))
+        # Только для Claude Code: Claude отдаёт задачу Codex, самому Codex отдавать её некому.
+        expected -= CLAUDE_ONLY_SKILLS
         manifest = json.loads((PLUGIN / ".codex-plugin/plugin.json").read_text())
         entrypoints = list((PLUGIN / manifest["skills"]).glob("*/SKILL.md"))
         actual = set()
