@@ -51,6 +51,9 @@ HEREDOC_END = re.compile(r'^[ \t]*(\w+)[ \t]*$', re.M)
 ASSIGNMENT = re.compile(r'^[A-Za-z_]\w*=')
 # Слова оболочки и обёртки перед настоящей командой (sudo -u x curl …, if curl …).
 SHELL_KEYWORDS = {'do', 'then', 'else', 'elif', '!', '{', 'if', 'while', 'until'}
+# Составные команды: начало (первым словом, после SHELL_KEYWORDS), конец — первым словом.
+BLOCK_OPENERS = frozenset({'{', 'if', 'for', 'while', 'until', 'case', 'select'})
+BLOCK_CLOSERS = frozenset({'}', 'fi', 'done', 'esac'})
 COMMAND_WRAPPERS = {'sudo', 'doas', 'command', 'builtin', 'nohup', 'exec', 'time', 'env', 'nice', 'stdbuf'}
 COPIERS = {'mv', 'cp', 'rsync', 'ln', 'install'}
 TAR_NAMES = {'tar', 'bsdtar', 'gtar'}
@@ -787,15 +790,17 @@ FILE_REDIRECTS = {'>', '>>', '>|', '&>', '&>>', '<>', '>&'}
 
 
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
-# Простая команда: слова без перенаправлений; куда пишут > и т. п.; что читают через <; куда
-# идёт не stdout (2> файл); куда дописывают (>>); после | ли; есть ли heredoc; строки <<<;
-# скобки подоболочки перед ней; есть ли ввод на дескриптор не 0 (3< файл, 3<<<, 3<<EOF): тогда
-# stdin команды — не то, что в inputs, heredoc и herestrings.
+# Простая команда: слова без перенаправлений; куда пишут > и т. п.; что читают через < (на любой
+# дескриптор); куда идёт не stdout (2> файл); куда дописывают (>>); после | ли; есть ли heredoc; строки
+# <<<; скобки подоболочки перед ней; stdin — последнее перенаправление дескриптора 0 (как у bash):
+# None — его нет (stdin из конвейера или снаружи), ('file', слово), ('heredoc', None), ('text', строка
+# <<<) или ('unknown', None) — <&3, <&-, 0>x.
 Simple = collections.namedtuple('Simple', 'words outputs inputs streams appends piped heredoc herestrings parens '
-                                          'aside')
+                                          'stdin')
 # Номер дескриптора перед < или > (2>x, 3<&0): отдельное слово FD_MARK+номер (см. mark_descriptors).
 FD_MARK = '\x01'
 DESCRIPTOR_HINT = re.compile(r'\d[<>]')
+CONTINUATION = '\\\n'
 # Перенаправление после составной команды ( … ) > f пишет её вывод: слово вместо пустой команды,
 # содержимое такой записи не видно.
 COMPOUND_OUTPUT = ')'
@@ -839,15 +844,26 @@ def mark_descriptors(command):
 
     Как в bash: только цифры вне кавычек вплотную перед < или >, в начале слова (в начале текста,
     после пробела или ;&|()) и не цель другого перенаправления. a2>x, '2'>x, \\2>x, x=2>y и 2 >x —
-    слово команды. Свои FD_MARK из текста убираются: подделать номер ими нельзя.
+    слово команды. Склейку строк (\\ и перевод строки) вне одинарных кавычек bash убирает до разбора
+    слов: убирается и здесь. В строке, где может начаться комментарий (# в начале слова), \\ остаётся
+    без склейки: перевод строки сохраняется, и следующая строка — отдельная команда. Свои FD_MARK из
+    текста убираются: подделать номер ими нельзя.
     """
     command = command.replace(FD_MARK, '')
-    if not DESCRIPTOR_HINT.search(command):
+    if not DESCRIPTOR_HINT.search(command) and CONTINUATION not in command:
         return command
-    out, i, size, quote = [], 0, len(command), None
+    out, i, size, quote, comment = [], 0, len(command), None, False
     boundary, redirected = True, False  # начало слова; после < или > (и > &) без слова между
     while i < size:
         char = command[i]
+        if quote != "'" and command.startswith(CONTINUATION, i):
+            if comment and not quote:
+                out.append('\n')
+                comment, boundary, redirected = False, True, False
+            i += 2
+            continue
+        if not quote:
+            comment = (comment or (char == '#' and boundary)) and char != '\n'
         if quote:
             quote = None if char == quote else quote
             if char == '\\' and quote == '"' and i + 1 < size:
@@ -1095,22 +1111,57 @@ def parse_commands(command):
     return commands
 
 
+class CasePatterns:
+    """Где в потоке слов и операторов идёт шаблон case (case x in a|b) …;; (c) …;; esac): его «(» и «)» —
+    не подоболочка, а слова — не команда."""
+
+    def __init__(self):
+        self.depth, self.pattern, self.previous = 0, False, ''
+
+    def skips(self, token, words):
+        """Пропустить ли token: он из шаблона, до его «)» включительно. words — слова текущей команды."""
+        previous, self.previous = self.previous, token
+        if token == 'esac' and self.depth and (self.pattern or not words):
+            self.depth, self.pattern = self.depth - 1, False
+            return False
+        if self.pattern:
+            self.pattern = token != ')'
+            return True
+        if self.depth and (token == ';;' or (token == '&' and previous in (';', ';;'))):
+            self.pattern = True  # ;; ;& ;;& — разделитель, после него следующий шаблон
+        return False
+
+    def opens(self, words):
+        """Слова — начало case СЛОВО in (и после do, then, {…): дальше шаблон, команду надо закончить."""
+        if len(words) >= 3 and words[-1] == 'in' and words[-3] == 'case' \
+                and all(word in SHELL_KEYWORDS for word in words[:-3]):
+            self.depth, self.pattern = self.depth + 1, True
+            return True
+        return False
+
+
 def parse_simple(tokens):
     commands, parens, piped, closed = [], '', False, False
     words, outputs, inputs, streams, appends, herestrings, heredoc = [], [], [], [], [], [], False
-    descriptor, aside = None, False  # номер перед следующим < или > ('2' из 002>); ввод не на stdin
+    descriptor, stdin = None, None  # номер перед следующим < или > ('2' из 002>); источник дескриптора 0
+    cases = CasePatterns()
     i = 0
     while i <= len(tokens):
         token = tokens[i] if i < len(tokens) else ';'
         following = tokens[i + 1] if i + 1 < len(tokens) else ''
+        if cases.skips(token, words):
+            closed = False
+            i += 1
+            continue
         if token[:1] == FD_MARK and token[1:].isdigit():
             descriptor = token[1:].lstrip('0') or '0'
             i += 1
             continue
+        on_stdin = descriptor in (None, '0')
         if token in COMMAND_SEPARATORS:
             if words or outputs or inputs:
                 commands.append(Simple(words, outputs, inputs, streams, appends, piped, heredoc, herestrings, parens,
-                                       aside))
+                                       stdin))
                 parens = ''
             if words or outputs or inputs or token in '()':
                 piped = token in ('|', '|&')
@@ -1118,7 +1169,7 @@ def parse_simple(tokens):
                 parens += token
             closed = token == ')'
             words, outputs, inputs, streams, appends, herestrings, heredoc = [], [], [], [], [], [], False
-            aside = False
+            stdin = None
         elif token in FILE_REDIRECTS:
             if not (token == '>&' and (following.isdigit() or following == '-')) and following != '/dev/null':
                 outputs.append(following)
@@ -1128,6 +1179,10 @@ def parse_simple(tokens):
                     streams.append(following)  # 2> файл: туда пишет не команда, а её ошибки
                 if closed and not words:
                     words.append(COMPOUND_OUTPUT)
+            if token == '<>' and on_stdin:
+                stdin = ('file', following)
+            elif descriptor == '0':
+                stdin = ('unknown', None)  # 0>x, 0>&1: stdin открыт на запись
             i += 1
         elif token in ('<', '<<', '<<<', '<&'):
             if token == '<':
@@ -1135,10 +1190,15 @@ def parse_simple(tokens):
             heredoc = heredoc or token == '<<'
             if token == '<<<':
                 herestrings.append(following)
-            aside = aside or (token != '<&' and descriptor not in (None, '0'))
+            if on_stdin and not (token == '<&' and following == '0'):
+                stdin = {'<': ('file', following), '<<': ('heredoc', None), '<<<': ('text', following)}.get(
+                    token, ('unknown', None))
             i += 1
         else:
             words.append(token)
+            if cases.opens(words):
+                commands.append(Simple(words, [], [], [], [], piped, False, [], parens, None))
+                words, parens, piped = [], '', False
         descriptor = None
         i += 1
     return commands
@@ -1295,15 +1355,26 @@ def walk(commands, cwd):
     """(простая команда, каталог, в котором она выполняется) по порядку.
 
     cd, pushd/popd и подоболочка ( … ) меняют каталог. Каталог None — неизвестен: cd "$X",
-    cd - без известного прежнего.
+    cd - без известного прежнего. Конец составной команды ({ …; } > f, fi > f, done > f, esac > f)
+    выполняется в каталоге её начала: файл перенаправления bash открывает до тела, а cd внутри
+    { … } действует дальше.
     """
-    oldpwd, stack, saved = None, [], []
+    oldpwd, stack, saved, blocks = None, [], [], []
     for simple in commands:
         for paren in simple.parens:
             if paren == '(':
-                saved.append((cwd, oldpwd, list(stack)))
+                saved.append((cwd, oldpwd, list(stack), len(blocks)))
             elif saved:
-                cwd, oldpwd, stack = saved.pop()
+                cwd, oldpwd, stack, opened = saved.pop()
+                del blocks[opened:]
+        if simple.words[:1] and simple.words[0] in BLOCK_CLOSERS:
+            yield simple, blocks.pop() if blocks else cwd
+            continue
+        for word in simple.words:
+            if word in BLOCK_OPENERS:
+                blocks.append(cwd)
+            elif word not in SHELL_KEYWORDS:
+                break
         yield simple, cwd
         name, args = command_name(simple.words)
         operands = [a for a in args if a == '-' or not a.startswith(('-', '+'))]
@@ -1388,6 +1459,12 @@ TEST_ARITHMETIC = frozenset({'-eq', '-ne', '-lt', '-le', '-gt', '-ge', '-v'})  #
 # (${x:-y}, ${x:=y}, ${x:+y}, ${x:?y} — не арифметика).
 PARAMETER_ARITHMETIC = re.compile(r'!|[^:]*\[|#?\w+:(?![-=+?])|.*@P$', re.S)
 UNESCAPED_BRACKET = re.compile(r'(?<!\\)\[')
+# Опции со значением у команд, которые берут имя переменной: (буквы со значением, буквы, чьё значение — имя).
+NAME_OPTIONS = {'read': ('adinNptu', 'a'), 'mapfile': ('dnOsuCc', ''), 'readarray': ('dnOsuCc', ''),
+                'printf': ('v', 'v'), 'wait': ('p', 'p')}
+# Присваивание массиву целиком: a=(…), a+=(…), declare -a a=(…) — слово перед «(».
+ARRAY_ASSIGNMENT = re.compile(r'^[A-Za-z_]\w*\+?=$')
+ELEMENT_INDEX = re.compile(r'\[.*?\](?=\+?=)', re.S)
 LITERAL_SUBSTITUTION = re.compile(r'\$\(|`')
 EXPANSION = re.compile(r'[$`]')
 ANSI_ESCAPE = re.compile(r'\\(?:x([0-9a-fA-F]{1,2})|([0-7]{1,3})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8}))')
@@ -1450,20 +1527,43 @@ def subscript_expansion(word):
     return in_subscript(word, EXPANSION)
 
 
-def arithmetic_text(text):
-    """Есть ли вне одинарных кавычек (( … )), $(( … )) или ${…} с арифметикой (PARAMETER_ARITHMETIC).
-    Каждое ${ ищет свою «}» один раз и разбор продолжается после неё: проход линейный."""
-    text = unquoted_text(text)
-    if '((' in text:
-        return True
-    start = text.find('${')
-    while start >= 0:
-        end = text.find('}', start)
-        if PARAMETER_ARITHMETIC.match(text, start + 2, end if end >= 0 else len(text)):
+def arithmetic_command(text):
+    """Есть ли (( вне двойных кавычек: в "…" это текст, а в $(…) и `…` внутри них — снова команда."""
+    if '((' not in text:
+        return False
+    stack = []  # '"', '`' и '(' — $( в "…" или скобка вне кавычек
+    for position, char in enumerate(text):
+        top = stack[-1] if stack else ''
+        if top != '"' and text.startswith('((', position):
             return True
-        if end < 0:
-            return False
-        start = text.find('${', end)
+        if char in '"`':
+            if top == char:
+                stack.pop()
+            else:
+                stack.append(char)
+        elif char == '(' and (top != '"' or text.endswith('$', 0, position)):
+            stack.append(char)
+        elif char == ')' and top == '(':
+            stack.pop()
+    return False
+
+
+def arithmetic_text(text):
+    """Есть ли вне одинарных кавычек $(( … )), (( … )) (arithmetic_command) или ${…} с арифметикой
+    (PARAMETER_ARITHMETIC), в том числе вложенное: ${x:-${!y}}. Тело каждого ${ кончается на ближайшей «}»
+    или следующем ${, и каждая «}» ищется один раз: проход линейный."""
+    text = unquoted_text(text)
+    if '$((' in text or arithmetic_command(text):
+        return True
+    starts = [match.start() for match in re.finditer(r'\$\{', text)]
+    close = -1
+    for index, start in enumerate(starts):
+        if close < start:
+            close = text.find('}', start)
+            close = len(text) if close < 0 else close
+        end = min(close, starts[index + 1]) if index + 1 < len(starts) else close
+        if PARAMETER_ARITHMETIC.match(text, start + 2, end):
+            return True
     return False
 
 
@@ -1474,14 +1574,38 @@ def evaluates(name, args):
     return name in INDEX_COMMANDS
 
 
+def variable_names(name, args):
+    """Слова, которые команда берёт как имя переменной (в нём bash вычисляет индекс): операнды read,
+    unset, declare…, значение printf -v, read -a, wait -p, слово после -v у test и [, имя getopts.
+    У присваивания (declare x=1) — часть до «=»."""
+    if name in ('test', '['):
+        return [word for option, word in zip(args, args[1:]) if option == '-v']
+    if name == 'getopts':
+        return args[1:2]
+    short, named = NAME_OPTIONS.get(name, ('', ''))
+    options, positional, _ = parse_options([name] + args, short)
+    names = [value for option, value in options if value is not None and option[1:] in named]
+    if name in ('printf', 'wait'):
+        return names
+    return names + [word.split('=', 1)[0] for word in positional]
+
+
+def element_index(word):
+    """Индекс элемента составного присваивания ([k]=v, [k]+=v) или ''."""
+    match = ELEMENT_INDEX.match(word)
+    return match.group(0) if match else ''
+
+
 def hidden_substitution(bash):
     """Выполнит ли bash подстановку, которую хук не видит: $( или ` из текста в кавычках там, где bash
     вычисляет индекс массива или арифметику.
 
     Да, если слово с индексом, где $( или ` (после снятия кавычек и раскрытия $'…'), — присваивание или
-    обёртка перед командой, имя команды, слово команды из INDEX_COMMANDS или внутри [[ … ]]. Если bash в
-    команде вычисляет и значения переменных — arithmetic_text, let, declare/typeset/local с -i или -n,
-    [[ … ]] с TEST_ARITHMETIC, индекс с $ в слове команды из INDEX_COMMANDS ("a[$p") — то и любое другое
+    обёртка перед командой, имя команды, слово команды из INDEX_COMMANDS или внутри [[ … ]], индекс любого
+    элемента a=(… [k]=v …). Если bash в команде вычисляет и значения переменных — arithmetic_text, let,
+    declare/typeset/local с -i или -n, [[ … ]] с TEST_ARITHMETIC, индекс с $ в слове команды из
+    INDEX_COMMANDS ("a[$p") или элемента массива, имя переменной из подстановки (printf -v "$1", unset
+    "$1", см. variable_names) — то и любое другое
     слово, строка <<< или тело heredoc read/mapfile с $( или `: текст может попасть в индекс через
     переменную или вывод подстановки. Текст из файлов и окружения хук не видит.
     """
@@ -1494,7 +1618,7 @@ def hidden_substitution(bash):
     shell_bodies = bash.bodies if commands is not bash.commands else []
     texts = [bash.stripped] + shell_bodies + [s for s in (nested_script(c.words) for c in commands) if s]
     arithmetic = any(arithmetic_text(text) for text in texts)
-    others, inside_test, heredoc = [], False, False
+    others, inside_test, heredoc, previous, array = [], False, False, [], False
     for simple in commands:
         wrappers_and_name = len(simple.words) - len(strip_wrappers(simple.words)) + 1
         name, args = command_name(simple.words)
@@ -1502,11 +1626,18 @@ def hidden_substitution(bash):
         inside_test = test and ']]' not in simple.words
         words = simple.words + simple.outputs + simple.inputs + simple.herestrings
         indexed = test or evaluates(name, args)
-        if has(subscript_substitution, words if indexed else simple.words[:wrappers_and_name]):
+        if simple.parens:  # элементы a=(… [k]=v …) идут до «)», и по нескольким строкам
+            array = simple.parens.endswith('(') and bool(previous) and bool(ARRAY_ASSIGNMENT.match(previous[-1]))
+        previous = simple.words
+        elements = [element_index(word) for word in simple.words] if array else []
+        if has(subscript_substitution, (words if indexed else simple.words[:wrappers_and_name]) + elements):
             return True
+        # Имя из подстановки (printf -v "$1", unset "$1"): индекс в нём хук не видит.
+        names = variable_names(name, args) if indexed and not test else []
         arithmetic = arithmetic or name == 'let' or (test and not TEST_ARITHMETIC.isdisjoint(simple.words)) \
             or (name in DECLARERS and any(a.startswith('-') and ('i' in a or 'n' in a) for a in args)) \
-            or (indexed and has(subscript_expansion, words))
+            or (indexed and has(subscript_expansion, words)) or has(subscript_expansion, elements) \
+            or has(EXPANSION.search, names)
         heredoc = heredoc or (simple.heredoc and name in STDIN_READERS)
         if not (test or name in TEST_COMMANDS):
             others += words

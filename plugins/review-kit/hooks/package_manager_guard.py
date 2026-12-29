@@ -70,9 +70,10 @@ def _fallback(error):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from _common import (  # noqa: E402
-        MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELLS, STYLE_EXTENSIONS, SUBSTITUTION_REASON, VALUE_OPTIONS, BashText,
-        ancestors, command_options, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of,
-        git_toplevel, hidden_substitution, in_vendor_dir, last_value, mark_known_expansions, parse_options,
+        BLOCK_CLOSERS, BLOCK_OPENERS, FD_MARK, MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELL_KEYWORDS, SHELLS,
+        STYLE_EXTENSIONS, SUBSTITUTION_REASON, VALUE_OPTIONS, BashText, CasePatterns, ancestors, command_options,
+        config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of, git_toplevel,
+        hidden_substitution, in_vendor_dir, last_value, mark_descriptors, mark_known_expansions, parse_options,
         project_root, read_config, read_text,
         run_hook, shell_script, split_operators, strip_heredocs, strip_wrappers, tar_extract, text_of,
         unzip_extract, url_host, wget_outputs, within,
@@ -105,10 +106,6 @@ PUNCTUATION = set('();<>|&')
 QUOTING = re.compile(r'["\'\\\\]')
 PLAIN_TOKEN = re.compile(r'[();<>|&]+|[^ \t\r\n();<>|&]+')  # слова как у shlex: пробел, таб, перевод строки
 PASS_THROUGH = {'cat', 'tee', 'head', 'tail'}  # отдают дальше то, что пришло на вход
-# Составные команды: начало (первым словом, после do/then/else/elif/!), конец — первым словом.
-COMPOUND_OPENERS = {'{', 'if', 'for', 'while', 'until', 'case', 'select'}
-COMPOUND_KEYWORDS = {'do', 'then', 'else', 'elif', '!'}
-COMPOUND_CLOSERS = {'}', 'fi', 'done', 'esac'}
 
 # Опции со значением (VALUE_OPTIONS) и их разбор, адреса (url_host), REMOTE_TARGET, выходы
 # curl/wget/cp, обёртки (strip_wrappers), bash -c (shell_script) и известные подстановки ($(pwd),
@@ -258,39 +255,54 @@ def shlex_tokens(line):
 
 
 def events(command):
-    """Простые команды по порядку: ('cmd', слова, после | ли), ('(', [], False) и (')', слова сразу
-    после скобки, False) — перенаправление подоболочки ( … ) > f или команда после шаблона case.
-    Фигурные скобки ({a,b}, {1..3}) раскрываются до разбора слов, как в bash."""
+    """Простые команды по порядку: ('cmd', слова, после | ли), ('(', [], после | ли) и (')', слова сразу
+    после скобки, False) — перенаправление подоболочки ( … ) > f. Признак конвейера переходит через «(»
+    и перевод строки после |; шаблон case (x) …;;) — не скобка и не команда (CasePatterns). Номер
+    дескриптора перед < или > — слово FD_MARK+номер (mark_descriptors). Фигурные скобки ({a,b}, {1..3})
+    раскрываются до разбора слов, как в bash."""
     command = strip_heredocs(mark_known_expansions(command))
+    words, piped, closing, cases = [], False, False, CasePatterns()
     for line in logical_lines(command):
-        words, piped, closing = [], False, False
-        for token in tokens(expand_braces(line)):
+        for token in tokens(expand_braces(mark_descriptors(line))):
+            if cases.skips(token, words):
+                continue
             if token not in SEPARATORS:
                 words.append(token)
+                if cases.opens(words):
+                    yield 'cmd', words, piped
+                    words, piped, closing = [], False, False
                 continue
             if words or closing:
                 yield (')', words, False) if closing else ('cmd', words, piped)
-            words, piped, closing = [], token in ('|', '|&'), token == ')'
+                piped = False
             if token == '(':
-                yield token, [], False
+                yield token, [], piped  # после | конвейер идёт в первую команду внутри
+                words, closing = [], False
+            else:
+                words, piped, closing = [], token in ('|', '|&'), token == ')'
         if words or closing:
             yield (')', words, False) if closing else ('cmd', words, piped)
+            piped = False
+        words, closing = [], False
 
 
 def split_redirects(words):
-    """Слова без перенаправлений, куда уходит stdout и откуда stdin ('file' | 'text' | None)."""
-    args, stdout, stdin, i = [], None, None, 0
+    """Слова без перенаправлений, куда уходит stdout и откуда stdin ('file' | 'text' | None).
+    Номер дескриптора — слово FD_MARK+номер (см. events): 2> файл — stderr, 3< файл — не stdin."""
+    args, stdout, stdin, descriptor, i = [], None, None, None, 0
     while i < len(words):
         word = words[i]
         following = words[i + 1] if i + 1 < len(words) else None
+        if word[:1] == FD_MARK and word[1:].isdigit():
+            descriptor = word[1:].lstrip('0') or '0'
+            i += 1
+            continue
         if word in REDIRECTS:
-            if args and args[-1].isdigit() and args[-1] != '1':
-                args.pop()  # 2> файл — это stderr
-            else:
+            if descriptor in (None, '1'):
                 stdout = following
         elif word in INPUTS:
-            if word == '>&' and args and args[-1].isdigit():
-                args.pop()  # 2>&1
+            if descriptor not in (None, '0') or word == '>&':
+                pass  # 2>&1, >&2, 3< файл
             elif word == '<':
                 stdin = 'file'
             elif word in ('<<', '<<<'):
@@ -299,6 +311,7 @@ def split_redirects(words):
             args.append(word)
             i += 1
             continue
+        descriptor = None
         i += 2
     return args, stdout, stdin
 
@@ -400,17 +413,18 @@ class BashScan:
         self.configs, self.roots, self.dirs, self.resolved, self.git_roots = {}, {}, {}, {}, {}
         self.unknowns = 0
         self.stream = None  # (вид, команда-источник, пути) для следующей команды конвейера
-        # Вывод составных команд ( … ), { …; }, if, for, while, case: [(вид, [(команда, поток)])], внешняя
-        # первой; tail — поток последней команды, если он не ушёл в файл (уйдёт в вывод составной).
-        self.groups, self.tail = [('', [])], None
+        # Вывод составных команд ( … ), { …; }, if, for, while, case: [(вид, [(команда, поток)], (каталог,
+        # прежний) на её начале)], внешняя первой; tail — поток последней команды, если он не ушёл в файл
+        # (уйдёт в вывод составной).
+        self.groups, self.tail = [('', [], None)], None
 
     def run(self, command):
         for kind, words, piped in events(command):
             if kind == '(':
-                self.settle()
+                self.settle(piped)
                 self.subshells.append((self.cwd, self.oldpwd, list(self.dir_stack)))
-                self.groups.append(('(', []))
-                self.stream = None
+                self.groups.append(('(', [], (self.cwd, self.oldpwd)))
+                self.stream = self.stream if piped else None  # cat x | (cat > y): вход первой команды
             elif kind == ')':
                 self.settle()
                 if self.subshells:
@@ -428,14 +442,14 @@ class BashScan:
     def simple_command(self, words, piped):
         args, stdout, stdin = split_redirects(words)
         self.settle(piped)
-        if args and args[0] in COMPOUND_CLOSERS:
+        if args and args[0] in BLOCK_CLOSERS:
             self.close_group(stdout)
             self.stream = None
             return
         for word in args:
-            if word in COMPOUND_OPENERS:
-                self.groups.append(('keyword', []))
-            elif word not in COMPOUND_KEYWORDS:
+            if word in BLOCK_OPENERS:
+                self.groups.append(('keyword', [], (self.cwd, self.oldpwd)))
+            elif word not in SHELL_KEYWORDS:
                 break
         args = strip_wrappers(args)
         inherited, self.stream = (self.stream if piped else None), None
@@ -462,19 +476,25 @@ class BashScan:
 
     def close_group(self, stdout):
         """Конец составной команды: её перенаправление (( … ) > f, done > f) пишет вывод команд внутри,
-        без него вывод уходит во внешнюю. Лишняя закрывающая — как вывод всего, что было до неё."""
+        без него вывод уходит во внешнюю. Лишняя закрывающая — как вывод всего, что было до неё. Файл
+        перенаправления bash открывает до тела: путь — от каталога на начале составной, а cd внутри { … }
+        действует и дальше."""
         inner = len(self.groups) > 1
-        outputs = self.groups.pop()[1] if inner else self.groups[0][1]
+        _, outputs, opened = self.groups.pop() if inner else self.groups[0]
         if stdout:
-            for name, stream in outputs:
-                self.check_write(name, stdout, stream)
+            current, (self.cwd, self.oldpwd) = (self.cwd, self.oldpwd), opened or (self.cwd, self.oldpwd)
+            try:
+                for name, stream in outputs:
+                    self.check_write(name, stdout, stream)
+            finally:
+                self.cwd, self.oldpwd = current
         elif inner:
             self.groups[-1][1].extend(outputs)
 
     def nested(self, script):
         """bash -c '…': свой процесс, cd внутри не меняет каталог снаружи."""
         saved = self.cwd, self.oldpwd, list(self.dir_stack), list(self.subshells), self.groups
-        self.groups = [('', [])]
+        self.groups = [('', [], None)]
         self.run(script)
         self.cwd, self.oldpwd, self.dir_stack, self.subshells, self.groups = saved
         self.stream = self.tail = None

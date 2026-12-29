@@ -1041,9 +1041,9 @@ class ClaudeGuard:
         stdin = Content('text', '\n'.join(self.bash.bodies)) if simple.heredoc \
             else Content('text', '\n'.join(simple.herestrings)) if simple.herestrings \
             else files_content(simple.inputs, cwd) if simple.inputs else inherited
-        # 3< файл, 3<<EOF: на stdin команды не они, и что она выведет, не видно. Коду интерпретатора
-        # тело остаётся (python3 /dev/fd/3 3<<EOF).
-        passed = Content('producer', 'stdin') if simple.aside else stdin
+        # На stdin команды — последнее перенаправление дескриптора 0 (cat 0<<<'{}' < f читает f), без него —
+        # конвейер: 3< файл и 3<<EOF его не заменяют. Коду интерпретатора тело остаётся (python3 /dev/fd/3 3<<EOF).
+        passed = self.stdin(simple, cwd, inherited)
         output = self.output(name, args, passed, simple, cwd)
         for target in simple.outputs:
             content = Content('producer', 'stderr') if target in simple.streams else output
@@ -1082,6 +1082,17 @@ class ClaudeGuard:
             self.interpreter(name, args, stdin, cwd, in_claude)
         self.unmodeled(simple, name, args, cwd)
         return output
+
+    def stdin(self, simple, cwd, inherited):
+        """Content на stdin команды: из её перенаправления дескриптора 0 (Simple.stdin) или inherited."""
+        kind, value = simple.stdin or (None, None)
+        if kind is None:
+            return inherited
+        if kind == 'heredoc':
+            return Content('text', '\n'.join(self.bash.bodies))
+        if kind == 'text':
+            return Content('text', value)
+        return files_content([value], cwd) if kind == 'file' else Content('producer', 'stdin')
 
     def phrase(self, simple, name, args):
         """Текстовая страховка (см. plugin_phrase) для простой команды, которую хук не узнал как Claude
@@ -1480,7 +1491,7 @@ class ClaudeGuard:
         """find … -exec команда {} на охраняемом path: та же команда с path вместо {}."""
         words = [word.replace('{}', path) for word in command]
         name, args = command_name(words)
-        self.command(Simple(words, [], [], [], [], False, False, [], '', False), name, args, cwd, in_claude, None)
+        self.command(Simple(words, [], [], [], [], False, False, [], '', None), name, args, cwd, in_claude, None)
 
     def guarded_under(self, start):
         """({путь: вид} охраняемого в start или самого start, переполнение ли перечня review-kit)."""
