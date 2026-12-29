@@ -1,0 +1,3 @@
+interface:
+  display_name: "Состояние репозитория"
+  short_description: "Где HEAD и что пропадёт, если диск умрёт сейчас"

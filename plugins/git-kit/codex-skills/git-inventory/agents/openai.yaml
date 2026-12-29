@@ -1,0 +1,3 @@
+interface:
+  display_name: "Инвентаризация git"
+  short_description: "HEAD, незакоммиченное, ветки, стеши и worktree одним проходом"

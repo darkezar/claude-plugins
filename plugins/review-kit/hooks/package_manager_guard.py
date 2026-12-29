@@ -68,11 +68,11 @@ def _fallback(error):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from _common import (  # noqa: E402
-        MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELLS, STYLE_EXTENSIONS, VALUE_OPTIONS, ancestors,
-        command_options, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of, git_toplevel,
-        in_vendor_dir, last_value, mark_known_expansions, parse_options, project_root, read_config, read_text,
-        run_hook, shell_script, split_operators, strip_heredocs, strip_wrappers, tar_extract, text_of,
-        unzip_extract, url_host, wget_outputs, within,
+        MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELLS, STYLE_EXTENSIONS, VALUE_OPTIONS, BashText, BlockTracker,
+        ancestors, combined, command_options, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces,
+        file_path_of, git_toplevel, group_members, in_vendor_dir, last_value, mark_known_expansions, parse_options,
+        project_root, read_config, read_text, run_hook, shell_patch_verdict, shell_script, split_operators,
+        strip_heredocs, strip_wrappers, tar_extract, text_of, unzip_extract, url_host, wget_outputs, within,
     )
 except Exception as _error:  # noqa: BLE001 — без общего модуля проверить нечем: _fallback
     if __name__ != '__main__':
@@ -196,11 +196,16 @@ def has_glob(path):
 
 # ---------- разбор команды ----------
 
-def logical_lines(command):
-    """Строки команды: перенос внутри кавычек и после \\ команды не разделяет; комментарии убраны."""
+def logical_lines(command, comments=True):
+    """Строки команды: перенос внутри кавычек команды не разделяет, \\ с переводом строки вне одинарных
+    кавычек убирается, как в bash (склейка: x\\⏎.js — x.js); комментарии убраны. comments=False — второе
+    прочтение: # не начинает комментарий (см. BashText в _common)."""
     lines, current, quote, i, size = [], [], None, 0, len(command)
     while i < size:
         char = command[i]
+        if quote == '"' and char == '\\' and command.startswith('\n', i + 1):
+            i += 2
+            continue
         if quote:
             current.append(char)
             if char == '\\' and quote == '"' and i + 1 < size:
@@ -209,12 +214,13 @@ def logical_lines(command):
             elif char == quote:
                 quote = None
         elif char == '\\' and i + 1 < size:
-            current.append(' ' if command[i + 1] == '\n' else command[i:i + 2])
+            if command[i + 1] != '\n':  # склейка ничего не добавляет: начало слова — как до \\
+                current.append(command[i:i + 2])
             i += 1
         elif char in '"\'':
             quote = char
             current.append(char)
-        elif char == '#' and (not current or current[-1] in (' ', '\t', ';', '&', '|', '(', ')')):
+        elif char == '#' and comments and (not current or current[-1] in ' \t;&|()<>'):
             while i + 1 < size and command[i + 1] != '\n':
                 i += 1
         elif char == '\n':
@@ -241,30 +247,34 @@ def tokens(line):
 
 
 def shlex_tokens(line):
+    """Слова строки; лексер не разобрал её (незакрытая кавычка, \\ в самом конце, $'…' с \\') — грубое деление,
+    как PLAIN_TOKEN, а из слов сняты кавычки и \\ ('www/css/b.css' — www/css/b.css)."""
     lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     lexer.commenters = ''
     try:
         return list(lexer)
     except ValueError:
-        return line.split()
+        return [word for word in (re.sub(r'''['"\\]''', '', token) for token in PLAIN_TOKEN.findall(line)) if word]
 
 
-def events(command):
-    """Простые команды по порядку: ('cmd', слова, после | ли) и ('(' | ')', [], False). Фигурные
-    скобки ({a,b}, {1..3}) раскрываются до разбора слов, как в bash."""
+def events(command, comments=True):
+    """Простые команды по порядку: ('line', [], False) в начале строки, ('cmd', слова, после | ли), ('(', [],
+    сразу ли за словами: @(…), f()) и (')', [], False). Фигурные скобки ({a,b}, {1..3}) раскрываются до разбора
+    слов, как в bash. comments — см. logical_lines."""
     command = strip_heredocs(mark_known_expansions(command))
-    for line in logical_lines(command):
+    for line in logical_lines(command, comments):
         words, piped = [], False
+        yield 'line', [], False
         for token in tokens(expand_braces(line)):
             if token not in SEPARATORS:
                 words.append(token)
                 continue
             if words:
                 yield 'cmd', words, piped
-            words, piped = [], token in ('|', '|&')
             if token in ('(', ')'):
-                yield token, [], False
+                yield token, [], token == '(' and bool(words)
+            words, piped = [], token in ('|', '|&')
         if words:
             yield 'cmd', words, piped
 
@@ -381,8 +391,8 @@ class BashScan:
     проверяется от каталога сессии: cd "$X" && curl -o public/js/x.js.
     """
 
-    def __init__(self, cwd):
-        self.base_cwd = cwd
+    def __init__(self, cwd, comments=True):
+        self.base_cwd, self.comments = cwd, comments
         self.session_root = project_root(cwd, cwd)
         self.zones = drop_zones()
         self.cwd, self.oldpwd = cwd, None
@@ -392,25 +402,41 @@ class BashScan:
         self.configs, self.roots, self.dirs, self.resolved, self.git_roots = {}, {}, {}, {}, {}
         self.unknowns = 0
         self.stream = None  # (вид, команда-источник, пути) для следующей команды конвейера
+        # Блоки команды: у каждого — потоки, которые его команды отдают в stdout (перенаправление после ), },
+        # fi, done, esac пишет их все); line_start — команда первая в строке.
+        self.blocks, self.line_start = BlockTracker(), True
 
     def run(self, command):
-        for kind, words, piped in events(command):
+        for kind, words, piped in events(command, self.comments):
+            if kind == 'line':
+                self.line_start = True
+                continue
             if kind == '(':
                 self.subshells.append((self.cwd, self.oldpwd, list(self.dir_stack)))
                 self.stream = None
+                self.blocks.open_paren(piped)
             elif kind == ')':
                 if self.subshells:
                     self.cwd, self.oldpwd, self.dir_stack = self.subshells.pop()
                 self.stream = None
+                self.blocks.close_paren()
             else:
                 self.simple_command(words, piped)
+            self.line_start = False
         return self.found
 
     def simple_command(self, words, piped):
         args, stdout, stdin = split_redirects(words)
+        if piped:
+            self.blocks.drop_last()
+        group = self.blocks.add(args, [stdout] if stdout else [], None if self.comments or self.line_start else ';')
+        if group is not None:
+            self.block_write(group, stdout)
+            return
         args = strip_wrappers(args)
         inherited, self.stream = (self.stream if piped else None), None
         if not args:
+            self.blocks.add_member(None)
             return
         name = os.path.basename(args[0])
         script = shell_script(args) if name in SHELLS else None
@@ -423,12 +449,24 @@ class BashScan:
         for target in ([stdout] if stdout else []) + (parse_options(args)[1] if name == 'tee' else []):
             self.check_write(name, target, stream)
         self.stream = stream
+        self.blocks.add_member(None if stdout else stream)
+
+    def block_write(self, group, target):
+        """Перенаправление после ), }, fi, done, esac: пишет то, что отдают в stdout команды блока. Блок не виден
+        (пустой) — как текст, который вводит агент: отказ за минифицированный файл."""
+        streams = [stream for stream in group_members(group) if stream] if group else [('agent', '(…)', ())]
+        for stream in streams:
+            self.check_write(stream[1], target, stream)
+        self.stream = None
+        self.blocks.add_member(None)
 
     def nested(self, script):
-        """bash -c '…': свой процесс, cd внутри не меняет каталог снаружи."""
-        saved = self.cwd, self.oldpwd, list(self.dir_stack), list(self.subshells)
+        """bash -c '…': свой процесс, cd внутри не меняет каталог снаружи; что он выводит — вывод этой команды
+        в её блоке."""
+        saved = self.cwd, self.oldpwd, list(self.dir_stack), list(self.subshells), list(self.blocks.frames)
         self.run(script)
-        self.cwd, self.oldpwd, self.dir_stack, self.subshells = saved
+        self.cwd, self.oldpwd, self.dir_stack, self.subshells, self.blocks.frames = saved
+        self.blocks.closed = None
         self.stream = None
 
     @staticmethod
@@ -776,6 +814,10 @@ def file_findings(tool_name, tool_input, cwd):
     if not in_project(absolute, root, project_root(cwd, cwd)) or in_vendor_dir(absolute, root) \
             or is_allowed(absolute, root, allow_paths):
         return []
+    source = text_of(tool_input.get('moved_from'))  # Move to apply_patch: как mv того же файла
+    if source and (vendored_source(source, False) or in_vendor_dir(os.path.realpath(source), project_root(
+            os.path.dirname(os.path.realpath(source)), cwd))):
+        return [('apply_patch переносит из node_modules/vendor', os.path.relpath(absolute, root))]
     if tool_name == 'Write' and MINIFIED_NAME.search(absolute):
         return [('минифицированный файл', os.path.relpath(absolute, root))]
     if not has_ext(absolute, CODE_EXTENSIONS):
@@ -791,7 +833,11 @@ def file_findings(tool_name, tool_input, cwd):
 
 def check(tool_name, tool_input, cwd):
     if tool_name == 'Bash':
-        return BashScan(os.path.realpath(cwd)).run(text_of(tool_input.get('command')))
+        command, cwd = text_of(tool_input.get('command')), os.path.realpath(cwd)
+        found = BashScan(cwd).run(command)
+        if '#' in command:  # # — комментарий и нет: строжайшее из двух прочтений
+            found += [item for item in BashScan(cwd, comments=False).run(command) if item not in found]
+        return found
     if tool_name in ('Write', 'Edit', 'MultiEdit'):
         return file_findings(tool_name, tool_input, cwd)
     return []
@@ -817,8 +863,17 @@ def reason(found):
 
 
 def decide(tool_name, tool_input, cwd):
-    found = check(tool_name, tool_input, cwd)
-    return ('deny', reason(found)) if found else None
+    """Вызовы apply_patch в Bash судятся как инструмент apply_patch (файлы патча — этим же decide),
+    остальное — check."""
+    def patches():
+        if tool_name != 'Bash':
+            return None
+        return shell_patch_verdict(HOOK_NAME, (decide,), BashText(text_of(tool_input.get('command'))), cwd)
+
+    def own():
+        found = check(tool_name, tool_input, cwd)
+        return ('deny', reason(found)) if found else None
+    return combined(step() for step in (patches, own))
 
 
 def main():

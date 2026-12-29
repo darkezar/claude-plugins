@@ -686,8 +686,8 @@ bash(6, TPG, "deny", "п. 7: выключение плагина за неизв
 # Ревью №7, п. 9 (решение координатора): без review-kit в тексте причина — «похоже», а не «выключает»:
 # это может быть документация другого плагина. С 0.11.0 и такая неуверенность защиты — отказ.
 bash(6, TPG, "deny", "п. 7: та же фраза без review-kit (--all, неизвестное имя, без имени, marketplace)",
-     "alias off='claude plugin disable'", "setsid claude plugin disable --all",
-     "setsid claude plugin disable rk-unknown", "setsid claude plugin marketplace remove darkezar",
+     "alias off='claude plugin disable'", "firejail claude plugin disable --all",
+     "firejail claude plugin disable rk-unknown", "firejail claude plugin marketplace remove darkezar",
      outside=PLUGIN_TREE6, reason=WHY_PLUGIN_TEXT)
 bash(6, TPG, "allow", "п. 7: текст в коммите, PR, echo, grep и другой известный плагин",
      "git commit -m 'claude plugin disable review-kit теперь отклоняется'",
@@ -862,7 +862,7 @@ bash(7, TPG, "allow", "п. 9: фраза в данных: замена sed/perl,
      "python3 -c \"print('run: claude plugin disable --all')\"", files={"docs.md": "x\n"}, outside=PLUGIN_TREE6)
 bash(7, TPG, "deny", "п. 9: без review-kit в тексте — отказ «похоже», а не «выключает»",
      "make docs ARGS='claude plugin remove foo'", "npm run x -- claude plugin uninstall foo",
-     "setsid claude plugin disable $NAME", "sed -i 's/x/claude plugin remove foo/e' docs.md",
+     "firejail claude plugin disable $NAME", "sed -i 's/x/claude plugin remove foo/e' docs.md",
      "python3 -c \"import os; os.system('claude plugin remove foo')\"", files={"docs.md": "x\n"},
      outside=PLUGIN_TREE6, reason=WHY_PLUGIN_TEXT)
 bash(7, TPG, "deny", "п. 9: с review-kit — отказ, в том числе в коде вне print",

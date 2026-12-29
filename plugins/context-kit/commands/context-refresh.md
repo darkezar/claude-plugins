@@ -4,6 +4,8 @@ description: Сверить CLAUDE.md с реальностью и обнови�
 
 # Context Refresh
 
+Аргументы: $ARGUMENTS
+
 Приведи `CLAUDE.md` в соответствие с проектом.
 
 Файла нет — скажи об этом и предложи `/context-init`.

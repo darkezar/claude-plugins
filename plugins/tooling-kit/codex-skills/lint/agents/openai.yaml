@@ -1,0 +1,3 @@
+interface:
+  display_name: "Линтер"
+  short_description: "Проверка стиля через точку входа проекта, без правки"

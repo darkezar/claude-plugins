@@ -1,9 +1,10 @@
 """Общая основа хуков review-kit third_party_guard и package_manager_guard.
 
 Каркас PreToolUse (вход, решение, вывод, бюджет времени), корень проекта и файл исключений,
-чтение файлов, применение Edit/MultiEdit, разбор адресов, таблица опций команд и их разбор (curl,
-wget, cp, tar, unzip, git), обёртки (sudo, timeout, xargs…), bash -c и eval, известные подстановки
-($(pwd), $PWD, $HOME…), лексер Bash для third_party_guard и защиты настроек.
+чтение файлов, применение Edit/MultiEdit, разбор и наложение apply_patch Codex (инструментом и из
+Bash), разбор адресов, таблица опций команд и их разбор (curl, wget, cp, tar, unzip, git), обёртки
+(sudo, timeout, xargs…), bash -c и eval, известные подстановки ($(pwd), $PWD, $HOME…), лексер Bash
+для third_party_guard и защиты настроек.
 
 Модуль лежит рядом с хуками: hooks.json запускает python3 <каталог>/<хук>.py, и каталог скрипта
 уже в sys.path. Если модуль не загрузился, хук пропускает действие с причиной для агента и
@@ -44,13 +45,20 @@ SCRIPT_EXTENSIONS = ('.js', '.mjs', '.cjs')
 STYLE_EXTENSIONS = ('.css', '.scss', '.sass', '.less')
 
 HOSTNAME = re.compile(r'^(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*|[0-9a-f:.]+)$')
-# Начало heredoc; конец ищется отдельно, по строкам (см. strip_heredocs).
-HEREDOC_START = re.compile(r'''<<-?[ \t]*(['"]?)(\w+)\1''')
-HEREDOC_END = re.compile(r'^[ \t]*(\w+)[ \t]*$', re.M)
+# Начало heredoc (<<< — строка, не heredoc; слитно с цифрой, ) или ] — сдвиг: 1<<20, $((x)<<2), a[i]<<1);
+# конец ищется отдельно, по строкам (см. strip_heredocs). Метка без кавычек — \w+, в кавычках — слово без
+# пробелов ('MSG-END', "PY.1"). Метка, после которой слово продолжается (<<E'O'P, <<E-P, ${x:-<<EOF}),
+# не разбирается.
+HEREDOC_OPERATOR = re.compile(r'(?<![<\d)\]])<<(?![<\d])')
+HEREDOC_START = re.compile(HEREDOC_OPERATOR.pattern + r'''(-?)[ \t]*(?:'([^'\s]+)'|"([^"\s\\$`]+)"|(\w+))''')
+HEREDOC_LABEL_END = re.compile(r'[ \t\n;&|<>]|\Z')
+HEREDOC_END = re.compile(r'^(\t*)(\S+)$', re.M)  # строка-метка: ровно метка, у <<- — с табами впереди
+BODY_SUBSTITUTION = re.compile(r'\$\(|`')  # подстановка в теле heredoc под меткой без кавычек
 ASSIGNMENT = re.compile(r'^[A-Za-z_]\w*=')
 # Слова оболочки и обёртки перед настоящей командой (sudo -u x curl …, if curl …).
 SHELL_KEYWORDS = {'do', 'then', 'else', 'elif', '!', '{', 'if', 'while', 'until'}
-COMMAND_WRAPPERS = {'sudo', 'doas', 'command', 'builtin', 'nohup', 'exec', 'time', 'env', 'nice', 'stdbuf'}
+COMMAND_WRAPPERS = {'sudo', 'doas', 'command', 'builtin', 'nohup', 'exec', 'time', 'env', 'nice', 'stdbuf',
+                    'setsid', 'ionice', 'unshare'}
 COPIERS = {'mv', 'cp', 'rsync', 'ln', 'install'}
 TAR_NAMES = {'tar', 'bsdtar', 'gtar'}
 INTERPRETERS = {'python', 'python3', 'node', 'php', 'ruby', 'perl', 'deno', 'bun'}
@@ -229,30 +237,44 @@ def url_host(url):
 
 
 def heredoc_spans(command):
-    """Тела heredoc: [(начало тела, конец строки-метки)]. Концы ищутся по заранее собранным
+    """Тела heredoc: [(начало <<, перевод строки перед телом, конец тела, конец строки-метки, метка в
+    кавычках ли)]. Правило простое, не bash: метка — слово из букв, цифр и _ (в кавычках — любое слово
+    без пробелов), тело — до первой строки, равной метке (у <<- — с табами впереди). Тело не находится
+    (см. unparsed_heredoc), если метка не кончилась, строка с << кончается на \\ или в теле под меткой
+    без кавычек есть \\ в
+    конце строки: там bash склеивает строки, и тело у него другое. Концы ищутся по заранее собранным
     строкам-меткам: без регулярки с [\\s\\S]*? на каждое <<, которая на тысячах незакрытых heredoc
     перебирает команду квадратично."""
-    ends = {}
+    exact, tabbed = {}, {}
     for match in HEREDOC_END.finditer(command):
-        ends.setdefault(match.group(1), []).append(match.start())
+        tabbed.setdefault(match.group(2), []).append(match.start())
+        if not match.group(1):
+            exact.setdefault(match.group(2), []).append(match.start())
+    joins = [match.start() for match in re.finditer(r'\\\n', command)]
     spans, position = [], 0
     for start in HEREDOC_START.finditer(command):
         if start.start() < position:
             continue  # << внутри уже убранного тела
         newline = command.find('\n', start.end())
-        candidates = ends.get(start.group(2), [])
-        index = bisect.bisect_left(candidates, newline + 1) if newline >= 0 else len(candidates)
+        if not HEREDOC_LABEL_END.match(command, start.end()) or newline < 0 or command[newline - 1] == '\\':
+            continue
+        quoted = start.group(4) is None
+        label = start.group(4) if not quoted else start.group(2) or start.group(3)
+        candidates = (tabbed if start.group(1) else exact).get(label, [])
+        index = bisect.bisect_left(candidates, newline + 1)
         if index == len(candidates):
             continue
+        if not quoted and bisect.bisect_left(joins, candidates[index]) > bisect.bisect_left(joins, newline + 1):
+            continue
         position = HEREDOC_END.match(command, candidates[index]).end()
-        spans.append((newline, candidates[index], position))
+        spans.append((start.start(), newline, candidates[index], position, quoted))
     return spans
 
 
 def strip_heredocs(command):
     """Команда без тел heredoc: остаётся строка с <<МЕТКА, тело и строка с меткой убираются."""
     parts, position = [], 0
-    for newline, _, end in heredoc_spans(command):
+    for _, newline, _, end, _ in heredoc_spans(command):
         parts.append(command[position:newline])
         position = end
     parts.append(command[position:])
@@ -261,7 +283,245 @@ def strip_heredocs(command):
 
 def heredoc_bodies(command):
     """Тексты тел heredoc по порядку."""
-    return [command[newline + 1:body_end] for newline, body_end, _ in heredoc_spans(command)]
+    return [command[newline + 1:body_end] for _, newline, body_end, _, _ in heredoc_spans(command)]
+
+
+LINE_JOIN = '\\\n'
+ANSI_C_STRING = re.compile(r"\$'(?:[^'\\]|\\.)*'", re.S)
+JOIN_UNCLEAR = re.compile(r'[$`#]')  # с ними кавычки команды простым правилом однозначно не разобрать
+# То же для разбора команды (# там разбирается сам, comment_joins): подстановки, $[…] и кавычки $'…', $"…"
+# меняют правила кавычек; $имя, $1, $?, $# — нет. Ищется в тексте без склеек: $\⏎' — тоже $'.
+PARSE_UNCLEAR = re.compile(r'`|\$[({\[\'"]')
+WORD_BREAKS = frozenset(' \t\n;&|()<>')  # неэкранированный метасимвол bash: дальше начинается слово
+JOINED_LINE = re.compile(r'(?<!\\)((?:\\\\)*)\\\n')  # нечётное число \ перед переводом строки — склейка
+
+
+def without_joins(text):
+    """Текст без склеек строк (нечётное число \\ перед переводом строки) без учёта кавычек: так строки склеит
+    bash, если \\ не в одинарных кавычках."""
+    return JOINED_LINE.sub(r'\1', text) if LINE_JOIN in text else text
+
+
+def join_positions(part):
+    """Позиции \\ перед переводом строки, которые склеит bash, в тексте без тел heredoc: вне кавычек и в
+    двойных, но не в одинарных; и закрыты ли кавычки к концу текста."""
+    positions, quote, index = [], None, 0
+    while index < len(part):
+        char = part[index]
+        if quote == "'":
+            quote = None if char == "'" else quote
+        elif char == '\\':
+            if part.startswith('\n', index + 1):
+                positions.append(index)
+            index += 2
+            continue
+        elif char == '"':
+            quote = None if quote == '"' else '"'
+        elif char == "'" and quote is None:
+            quote = "'"
+        index += 1
+    return positions, quote is None
+
+
+def loose_joins(part):
+    """Позиции \\ перед переводом строки без учёта кавычек: нечётное число \\ подряд (\\\\ — буквальная
+    косая черта)."""
+    return [match.end() - 2 for match in re.finditer(r'\\+\n', part) if (match.end() - match.start() - 1) % 2]
+
+
+def comment_joins(part, hashes=True):
+    """Склейки для разбора команды: (позиции \\ склеек, вырезы комментариев [(начало, конец)], закрыты ли
+    кавычки). # в начале слова вне кавычек — комментарий до конца строки, кавычки в нём не в счёт; \\ в его
+    конце — не склейка. Начало слова — начало текста или место после неэкранированного метасимвола
+    (WORD_BREAKS); склейка признак не меняет (a \\⏎#b — комментарий, a\\⏎#b — нет), \\x — середина слова.
+    Вырезается весь текст комментария (перевод строки остаётся): его апострофы до лексера не доходят.
+    hashes=False — второе прочтение: # не начинает комментарий, это обычный символ слова."""
+    positions, cuts, quote, start, index, size = [], [], None, True, 0, len(part)
+    while index < size:
+        char = part[index]
+        if quote == "'":
+            quote = None if char == "'" else quote
+        elif char == '\\':
+            if part.startswith('\n', index + 1):
+                positions.append(index)
+            else:
+                start = False
+            index += 2
+            continue
+        elif quote == '"':
+            quote = None if char == '"' else quote
+        elif char == '#' and start and hashes:
+            end = part.find('\n', index)
+            cuts.append((index, size if end < 0 else end))
+            if end < 0:
+                break
+            index = end
+            continue
+        elif char in '\'"':
+            quote, start = char, False
+        else:
+            start = char in WORD_BREAKS
+        index += 1
+    return positions, cuts, quote is None
+
+
+def join_parts(command, spans):
+    """Границы частей команды вне тел найденных heredoc: [(начало, конец части, конец тела после неё)]."""
+    bounds, position = [], 0
+    for _, newline, _, end, _ in spans:
+        bounds.append((position, newline + 1, end))
+        position = end
+    bounds.append((position, len(command), len(command)))
+    return bounds
+
+
+def exact_joins(parts, unparsed):
+    """comment_joins частей, если команду можно разобрать точно; None — разбор грубый, без кавычек: в тексте
+    без склеек `, $(, ${, $[, $' или $" (PARSE_UNCLEAR), нераспознанный heredoc или незакрытая кавычка."""
+    if unparsed or any(PARSE_UNCLEAR.search(without_joins(part)) for part in parts):
+        return None
+    found = [comment_joins(part) for part in parts]
+    return found if all(closed for *_, closed in found) else None
+
+
+def coarse_parse(parts, unparsed):
+    """Разбор команды идёт грубо (см. exact_joins)."""
+    return exact_joins(parts, unparsed) is None
+
+
+def parse_joins(parts, unparsed, hashes=True):
+    """(позиции склеек, вырезы комментариев) частей для разбора команды в прочтении hashes (см. comment_joins).
+    Точный разбор — склейки вне одинарных кавычек; грубый — любой \\ перед переводом строки (loose_joins),
+    кроме \\ в вырезанных комментариях: их ищет то же правило, что в точном разборе."""
+    exact = exact_joins(parts, unparsed)
+    if exact is not None:
+        return [found[:2] for found in (exact if hashes else (comment_joins(part, False) for part in parts))]
+    result = []
+    for part in parts:
+        cuts = comment_joins(part)[1] if hashes else []
+        starts = [start for start, _ in cuts]
+        result.append(([p for p in loose_joins(part) if not in_cut(p, cuts, starts)], cuts))
+    return result
+
+
+def in_cut(position, cuts, starts):
+    """position внутри одного из вырезов cuts (по порядку, не пересекаются; starts — их начала)."""
+    index = bisect.bisect_right(starts, position) - 1
+    return index >= 0 and position < cuts[index][1]
+
+
+def unjoined(command, spans=None, unparsed=None, comments=False, hashes=True):
+    """(команда без \\ и перевода строки, которые склеивает bash, сколько их было). Тела найденных heredoc
+    (spans) не трогаются. Одинарные кавычки исключаются, только если команду можно разобрать однозначно:
+    без $, `, #, нераспознанного heredoc (unparsed — если известно заранее) и незакрытых кавычек; иначе
+    склейкой считается любой \\ в конце строки (лишний отказ, а не пропуск). comments — для разбора команды:
+    комментарии разбираются (parse_joins), # и $имя грубого режима не требуют (coarse_parse), текст
+    комментариев вырезается; hashes=False — второе прочтение, где # комментария не начинает."""
+    return unjoined_cuts(command, spans, unparsed, comments, hashes)[:2]
+
+
+def unjoined_cuts(command, spans=None, unparsed=None, comments=False, hashes=True):
+    """unjoined и третьим — вырезан ли текст комментария."""
+    if LINE_JOIN not in command and not (comments and hashes and '#' in command):
+        return command, 0, False
+    spans = heredoc_spans(command) if spans is None else spans
+    bounds = join_parts(command, spans)
+    parts = [command[start:stop] for start, stop, _ in bounds]
+    unparsed = unparsed_heredoc(command, spans) if unparsed is None else unparsed
+    if comments:
+        found = parse_joins(parts, unparsed, hashes)
+    else:
+        found = [(positions, [], closed) for positions, closed in map(join_positions, parts)]
+        if any(JOIN_UNCLEAR.search(part) for part in parts) or not all(closed for *_, closed in found) or unparsed:
+            found = [(loose_joins(part), [], True) for part in parts]
+        found = [(positions, cuts) for positions, cuts, _ in found]
+    out, count = [], 0
+    for (start, stop, end), (positions, cuts) in zip(bounds, found):
+        previous = start
+        for at, after in sorted([(p, p + 2) for p in positions] + cuts):
+            out.append(command[previous:start + at])
+            previous = start + after
+        out.append(command[previous:end])
+        count += len(positions)
+    return ''.join(out), count, any(cuts for _, cuts in found)
+
+
+def comment_join_unclear(command, spans=None, unparsed=None):
+    """Разбор команды идёт грубо (coarse_parse), а на строке, которая кончается склейкой, раньше стоит #:
+    хук не знает, комментарий ли это или # в кавычках, и склеит ли bash строки (rm -rf "$(pwd) #" \\⏎ .claude)."""
+    if LINE_JOIN not in command or '#' not in command:
+        return False
+    spans = heredoc_spans(command) if spans is None else spans
+    parts = [command[start:stop] for start, stop, _ in join_parts(command, spans)]
+    unparsed = unparsed_heredoc(command, spans) if unparsed is None else unparsed
+    if not coarse_parse(parts, unparsed):
+        return False
+    for part in parts:
+        for line in part.split('\n')[:-1]:
+            text = line.rstrip('\\')
+            if (len(line) - len(text)) % 2 and '#' in text:
+                return True
+    return False
+
+
+def hidden_exec(command, spans=None):
+    """В команде есть код, который bash выполнит внутри слова, а parse_commands отдельной командой не
+    разбирает: `…` вне одинарных кавычек, <(…) и >(…) вне кавычек, $(…) или `…` в теле heredoc под меткой
+    без кавычек (unparsed_heredoc). Тела найденных heredoc и комментарии (# в начале слова) не в счёт."""
+    spans = heredoc_spans(command) if spans is None else spans
+    if unparsed_heredoc(command, spans):
+        return True
+    parts, position = [], 0
+    for _, newline, _, end, _ in spans:
+        parts.append(command[position:newline + 1])
+        position = end
+    parts.append(command[position:])
+    for part in parts:
+        quote, index = None, 0
+        while index < len(part):
+            char = part[index]
+            if quote == "'":
+                quote = None if char == "'" else quote
+            elif char == '\\':
+                index += 1
+            elif char == '`':
+                return True
+            elif char == '"':
+                quote = None if quote == '"' else '"'
+            elif quote is None and part.startswith("$'", index):
+                ansi = ANSI_C_STRING.match(part, index)
+                index = ansi.end() if ansi else len(part)  # $'…': \' кавычку не закрывает
+                continue
+            elif quote is None and char == "'":
+                quote = "'"
+            elif quote is None and char in '<>' and part.startswith('(', index + 1):
+                return True
+            elif quote is None and char == '#' and (index == 0 or part[index - 1] in ' \t\n;&|('):
+                newline = part.find('\n', index)
+                index = len(part) if newline < 0 else newline
+                continue
+            index += 1
+    return False
+
+
+def unparsed_heredoc(command, spans=None):
+    """Есть << (не <<<), для которого heredoc_spans не нашёл тела: метку не разобрать (<<\\EOF, <<E'O'P,
+    <<"E P", ${x:-<<EOF}) или строки-метки нет до конца команды; или тело под меткой без кавычек с $(…)
+    или `…`: их bash выполнит, а хук не разбирает. << внутри найденных тел не в счёт."""
+    spans = heredoc_spans(command) if spans is None else spans
+    if any(not quoted and BODY_SUBSTITUTION.search(command, newline + 1, body_end)
+           for _, newline, body_end, _, quoted in spans):
+        return True
+    starts = {span[0] for span in spans}
+    newlines = [span[1] for span in spans]
+    for operator in HEREDOC_OPERATOR.finditer(command):
+        position = operator.start()
+        if position in starts:
+            continue
+        index = bisect.bisect_left(newlines, position) - 1
+        if index < 0 or position >= spans[index][3]:
+            return True
+    return False
 
 
 # ---------- вход инструментов ----------
@@ -327,6 +587,377 @@ def changed_texts(tool_name, tool_input, path):
     return [whole] if whole else list(edit_pairs(tool_name, tool_input, path))
 
 
+# ---------- apply_patch Codex ----------
+# Разбор и наложение патча повторяют crate apply-patch Codex 0.180 (parser.rs, streaming_parser.rs,
+# file_update.rs, seek_sequence.rs): хук судит те файлы и тот текст, которые получит Codex.
+
+PATCH_BEGIN, PATCH_END = '*** Begin Patch', '*** End Patch'
+PATCH_HEADERS = (('add', '*** Add File: '), ('delete', '*** Delete File: '), ('update', '*** Update File: '))
+PATCH_MOVE = '*** Move to: '
+PATCH_END_OF_FILE = '*** End of File'
+PATCH_ENVIRONMENT = '*** Environment ID:'
+PATCH_HEREDOCS = ('<<EOF', "<<'EOF'", '<<"EOF"')  # обёртку heredoc Codex снимает с патча сам
+# Больше не разбираем: каждый файл патча накладывается и проверяется целиком, а всё должно уложиться
+# в таймаут хука. Больше — отказ с советом разбить патч.
+MAX_PATCH = MAX_SCAN
+MAX_PATCH_FILES = 256
+# Последняя попытка поиска строк в Codex: типографские тире, кавычки и пробелы считаются ASCII.
+PATCH_PUNCTUATION = str.maketrans({
+    **dict.fromkeys('‐‑‒–—―−', '-'),
+    **dict.fromkeys('‘’‚‛', "'"),
+    **dict.fromkeys('“”„‟', '"'),
+    **dict.fromkeys('            　', ' '),
+})
+# Как Codex сравнивает строки куска со строками файла: точно, без пробелов в конце, без пробелов по
+# краям, с типографскими знаками как ASCII — по очереди, пока не найдётся.
+LINE_VIEWS = (None, str.rstrip, str.strip, lambda line: line.strip().translate(PATCH_PUNCTUATION))
+
+
+class PatchError(ValueError):
+    """Патч apply_patch не разобран, не накладывается на файл или больше пределов (args[0] — что): хук не
+    знает, что с ним сделает Codex, поэтому такой патч не проходит."""
+
+
+class PatchChunk:
+    """Кусок Update File: якорь (строка после @@), строки «было» и «стало», пары индексов строк
+    контекста в них, привязан ли кусок к концу файла (*** End of File)."""
+
+    def __init__(self, anchor=None):
+        self.anchor, self.old, self.new, self.context, self.end = anchor, [], [], [], False
+
+    def empty(self):
+        return not self.old and not self.new
+
+
+class PatchHunk:
+    """Файл патча: вид (add, delete, update), путь, новый путь (Move to), текст Add File, куски Update File."""
+
+    def __init__(self, kind, path):
+        self.kind, self.path, self.move, self.contents, self.chunks = kind, path, None, '', []
+
+
+class PatchParser:
+    """Построчный разбор патча, как StreamingPatchParser Codex: заголовки и маркеры — без пробелов
+    вокруг (в Update File — без пробелов в конце), чего Codex не примет — PatchError."""
+
+    def __init__(self):
+        self.mode, self.hunks, self.environment = 'begin', [], None
+
+    def line(self, line):
+        trimmed = line.strip()
+        if self.mode == 'begin':
+            if trimmed != PATCH_BEGIN:
+                raise PatchError('первая строка — не *** Begin Patch')
+            self.mode = 'files'
+        elif self.mode == 'ended':
+            if trimmed:
+                raise PatchError('текст после *** End Patch')
+        elif self.mode == 'update':
+            self.update_line(line)
+        elif not self.header(trimmed):
+            if self.mode != 'add' or not line.startswith('+'):
+                raise PatchError(f'строка {trimmed[:80]!r} — не заголовок *** Add/Update/Delete File')
+            self.hunks[-1].contents += line[1:] + '\n'
+
+    def finish(self):
+        """Последняя строка — *** End Patch (её проверил parse_patch)."""
+        self.check_update()
+        self.mode = 'ended'
+
+    def header(self, text):
+        """*** Environment ID, *** End Patch или заголовок файла: True — строка разобрана."""
+        if self.mode == 'files' and text.startswith(PATCH_ENVIRONMENT):
+            value = text[len(PATCH_ENVIRONMENT):].strip()
+            if self.environment is not None or not value:
+                raise PatchError('неверный *** Environment ID')
+            self.environment = value
+            return True
+        if text == PATCH_END:
+            self.check_update()
+            self.mode = 'ended'
+            return True
+        for kind, marker in PATCH_HEADERS:
+            if text.startswith(marker):
+                self.check_update()
+                self.hunks.append(PatchHunk(kind, text[len(marker):]))
+                self.mode = kind
+                return True
+        return False
+
+    def check_update(self):
+        """Update File перед новым заголовком не пуст и его последний кусок не пуст."""
+        hunk = self.hunks[-1] if self.hunks else None
+        if hunk is None or hunk.kind != 'update':
+            return
+        if not hunk.chunks and self.mode == 'update':
+            raise PatchError(f'пустой *** Update File: {hunk.path}')
+        if hunk.chunks and hunk.chunks[-1].empty():
+            raise PatchError(f'кусок без строк в *** Update File: {hunk.path}')
+
+    def update_line(self, line):
+        text = line.rstrip()
+        if self.header(text):
+            return
+        hunk = self.hunks[-1]
+        chunks = hunk.chunks
+        marker = text == '@@' or text.startswith('@@ ')
+        if chunks and chunks[-1].end:
+            if not text:
+                return
+            if not marker:
+                raise PatchError(f'после *** End of File нет @@ в *** Update File: {hunk.path}')
+        if not chunks and hunk.move is None and text.startswith(PATCH_MOVE):
+            hunk.move = text[len(PATCH_MOVE):]
+        elif marker:
+            if chunks and chunks[-1].empty():
+                raise PatchError(f'кусок без строк в *** Update File: {hunk.path}')
+            chunks.append(PatchChunk(None if text == '@@' else text[3:]))
+        elif text == PATCH_END_OF_FILE:
+            if chunks and chunks[-1].empty():
+                raise PatchError(f'кусок без строк в *** Update File: {hunk.path}')
+            if chunks:
+                chunks[-1].end = True
+        elif line[:1] in ('', ' ', '+', '-'):
+            if not chunks:
+                chunks.append(PatchChunk())
+            chunk, sign, rest = chunks[-1], line[:1], line[1:]
+            if sign in ('', ' '):
+                chunk.context.append((len(chunk.old), len(chunk.new)))
+            if sign != '+':
+                chunk.old.append(rest)
+            if sign != '-':
+                chunk.new.append(rest)
+        else:
+            raise PatchError(f'строка без пробела, - или + в *** Update File: {hunk.path}')
+
+
+def parse_patch(patch):
+    """Файлы патча (PatchHunk) так, как их разбирает Codex: с обёрткой heredoc (<<'EOF' … EOF) и
+    пробелами вокруг маркеров; чего Codex не примет — PatchError."""
+    lines = [line[:-1] if line.endswith('\r') else line for line in patch.strip().split('\n')]
+    if lines[0].strip() != PATCH_BEGIN or lines[-1].strip() != PATCH_END:
+        inner = lines[1:-1]
+        if len(lines) < 4 or lines[0] not in PATCH_HEREDOCS or not lines[-1].endswith('EOF') \
+                or inner[0].strip() != PATCH_BEGIN or inner[-1].strip() != PATCH_END:
+            raise PatchError('нет строк *** Begin Patch и *** End Patch')
+        lines = inner
+    parser = PatchParser()
+    for line in lines[:-1]:
+        parser.line(line)
+    parser.finish()
+    return parser.hunks
+
+
+class PatchLines:
+    """Строки файла и их виды для сравнения (LINE_VIEWS), каждый считается один раз."""
+
+    def __init__(self, lines):
+        self.lines, self.views = lines, {}
+
+    def view(self, index):
+        if index not in self.views:
+            convert = LINE_VIEWS[index]
+            self.views[index] = self.lines if convert is None else [convert(line) for line in self.lines]
+        return self.views[index]
+
+    def seek(self, pattern, start, end_of_file):
+        """Индекс, с которого в файле идут строки pattern (не раньше start; у конца файла, если
+        end_of_file), как seek_sequence Codex; None — не нашлись."""
+        if not pattern:
+            return start
+        size, last = len(pattern), len(self.lines) - len(pattern)
+        if last < 0:
+            return None
+        first = max(last, start) if end_of_file else start
+        for index, convert in enumerate(LINE_VIEWS):
+            lines = self.view(index)
+            wanted = pattern if convert is None else [convert(line) for line in pattern]
+            position = first
+            while position <= last:
+                try:
+                    position = lines.index(wanted[0], position, last + 1)
+                except ValueError:
+                    break
+                if lines[position:position + size] == wanted:
+                    return position
+                position += 1
+        return None
+
+
+def patched_text(text, chunks, path):
+    """Текст файла после кусков Update File, как его наложит Codex: якорь @@ двигает курсор, строки «было»
+    ищутся от курсора целыми строками, кусок без «было» дописывается в конец, контекст остаётся как в
+    файле. Кусок не нашёлся — PatchError."""
+    lines = text.split('\n')
+    if lines[-1] == '':
+        lines.pop()
+    source, replacements, cursor = PatchLines(lines), [], 0
+    for chunk in chunks:
+        if chunk.anchor is not None:
+            found = source.seek([chunk.anchor], cursor, False)
+            if found is None:
+                raise PatchError(f'в {path} нет строки @@ {chunk.anchor[:80]}')
+            cursor = found + 1
+        if not chunk.old:
+            replacements.append((len(lines), 0, chunk.new))
+            continue
+        pattern, new = chunk.old, chunk.new
+        found = source.seek(pattern, cursor, chunk.end)
+        if found is None and pattern[-1] == '':  # пустая последняя строка — перевод строки в конце файла
+            pattern, new = pattern[:-1], new[:-1] if new and new[-1] == '' else new
+            found = source.seek(pattern, cursor, chunk.end)
+        if found is None:
+            raise PatchError(f'строки куска не нашлись в {path}')
+        old_start = new_start = 0
+        for old_context, new_context in chunk.context:
+            if old_context >= len(pattern) or new_context >= len(new):
+                break
+            if (old_start, new_start) != (old_context, new_context):
+                replacements.append((found + old_start, old_context - old_start, new[new_start:new_context]))
+            old_start, new_start = old_context + 1, new_context + 1
+        if (old_start, new_start) != (len(pattern), len(new)):
+            replacements.append((found + old_start, len(pattern) - old_start, new[new_start:]))
+        cursor = found + len(pattern)
+    result, position = [], 0
+    for start, length, new in sorted(replacements, key=lambda item: item[0]):
+        if start < position:
+            raise PatchError(f'куски патча перекрываются в {path}')
+        result += lines[position:start] + new
+        position = start + length
+    result += lines[position:]
+    return ''.join(line + '\n' for line in result)
+
+
+def patch_path(name, cwd):
+    """Путь файла патча, как его берёт Codex: от cwd, лексически, без раскрытия ~ (~/x — это ./~/x)."""
+    return os.path.abspath(os.path.join(cwd, name))
+
+
+def patch_source(path):
+    """Текст файла под Update File; нет файла, он больше MAX_READ или не читается — PatchError."""
+    try:
+        real = os.path.realpath(path)
+        size = os.path.getsize(real) if os.path.isfile(real) and os.access(real, os.R_OK) else None
+    except (OSError, ValueError):
+        size = None
+    if size is None:
+        raise PatchError(f'нет файла, который правит *** Update File: {path}')
+    if size > MAX_READ:
+        raise PatchError(f'файл больше {MAX_READ // (1024 * 1024)} МБ: {path}')
+    try:
+        return read_budgeted(path)
+    except TooLarge:
+        raise PatchError(f'файлы патча вместе больше {READ_BUDGET // (1024 * 1024)} МБ') from None
+
+
+def codex_patch_calls(patch, cwd):
+    """Вызовы, равные патчу apply_patch Codex: [(инструмент, вход)] по каждому состоянию каждого файла.
+
+    Файлы накладываются по порядку, как в Codex. Судится каждое состояние, а не только итоговое: Codex
+    останавливается на первом файле, который не смог записать или удалить, и сделанное до него
+    остаётся. Write — текст файла, который патч создал (Add File, Move to; у нового пути Move to —
+    moved_from, откуда файл пришёл) или который был пуст; Edit — Update File существующего файла
+    целиком (old_string — файл до патча, new_string — после); Delete — файл удалён (Delete File,
+    старый путь Move to): его судит только защита настроек. Патч больше
+    MAX_PATCH, в нём больше MAX_PATCH_FILES файлов, он не разобран или не накладывается — PatchError.
+    """
+    if len(patch) > MAX_PATCH:
+        raise PatchError(f'патч больше {MAX_PATCH // 1024} КБ, разбей его на части')
+    hunks = parse_patch(patch)
+    if len(hunks) > MAX_PATCH_FILES:
+        raise PatchError(f'в патче больше {MAX_PATCH_FILES} файлов, разбей его на части')
+    texts, original, created, spelled, states, moved = {}, {}, set(), {}, [], {}
+
+    def place(name):
+        path = patch_path(name, cwd)
+        real = os.path.realpath(path)  # ссылка и её файл — один файл: второй кусок видит первый
+        spelled.setdefault(real, path)
+        return path, real
+
+    def put(real, text, fresh=False):
+        texts[real] = text
+        if fresh:
+            created.add(real)
+        states.append((real, text, real in created or not original.get(real)))
+
+    for hunk in hunks:
+        path, real = place(hunk.path)
+        if hunk.kind == 'add':
+            put(real, hunk.contents, fresh=True)
+        elif hunk.kind == 'delete':
+            put(real, None)
+        else:
+            if real not in texts:
+                texts[real] = original[real] = patch_source(path)
+            if texts[real] is None:
+                raise PatchError(f'*** Update File после удаления файла: {path}')
+            after = patched_text(texts[real], hunk.chunks, path)
+            if hunk.move is None:
+                put(real, after)
+            else:  # Codex пишет новый путь, затем удаляет старый: Move to на тот же путь удаляет файл
+                _, target = place(hunk.move)
+                moved[target] = moved.get(real, path)  # откуда файл пришёл: копия из node_modules судится
+                put(target, after, fresh=True)
+                put(real, None)
+    calls = []
+    for real, text, fresh in dict.fromkeys(states):
+        path = spelled[real]
+        if text is None:
+            calls.append(('Delete', {'file_path': path}))
+        elif fresh:
+            origin = {'moved_from': moved[real]} if real in moved else {}
+            calls.append(('Write', {'file_path': path, 'content': text, **origin}))
+        else:
+            calls.append(('Edit', {'file_path': path, 'old_string': original[real], 'new_string': text}))
+    return calls
+
+
+PATCH_REFUSAL = (
+    'хук {hook} не разобрал патч apply_patch ({why}), поэтому отклонил его: патч, который хук не разобрал '
+    'или не смог наложить на файлы так, как это сделает Codex, не проходит. Проверь формат (*** Begin Patch, '
+    '*** Add File: / *** Update File: / *** Delete File:, строки с «+», «-» или пробелом, *** End Patch) и '
+    'что якорь после @@ и строки «было» совпадают со строками файла; большой патч разбей на части.'
+)
+
+
+def combined(results):
+    """Первый отказ из results (дальше не считаются) или все пометки «не уверен» одной; None — нечего
+    сказать."""
+    asks = []
+    for result in results:
+        if result and result[0] == 'deny':
+            return result
+        if result:
+            asks.append(result)
+    if not asks:
+        return None
+    reason = '\n\n'.join(dict.fromkeys(result[1] for result in asks))
+    warning = next((result[2] for result in asks if len(result) > 2 and result[2]), None)
+    return ('ask', reason, warning) if warning else ('ask', reason)
+
+
+def patch_verdict(hook_name, phases, patch, cwd):
+    """Решение по тексту патча apply_patch: каждая проверка phases по очереди судит все файлы патча
+    (codex_patch_calls), сначала первая. Первый отказ — отказ патчу; пометки «не уверен» складываются.
+    Патч не разобран, больше пределов или разбор не уложился в бюджет времени — отказ."""
+    with deny_on_timeout(PATCH_REFUSAL.format(hook=hook_name, why=f'не уложился в {BUDGET_SECONDS:g} с')):
+        try:
+            calls = codex_patch_calls(patch, cwd)
+        except PatchError as error:
+            return deny_on_timeout.settle(('deny', PATCH_REFUSAL.format(hook=hook_name, why=error.args[0])))
+        except Exception as error:  # noqa: BLE001 — сбой разбора — тоже отказ: патч не разобран
+            what = f'упал: {type(error).__name__}'
+            return deny_on_timeout.settle(('deny', PATCH_REFUSAL.format(hook=hook_name, why=what),
+                                           failure_warning(hook_name, what, 'действие отклонено')))
+    return combined(deny_on_timeout.settle(phase(tool_name, call_input, cwd))
+                    for phase in phases for tool_name, call_input in calls)
+
+
+def decide_patch(hook_name, phases, tool_input, cwd):
+    """Решение по инструменту apply_patch Codex (см. patch_verdict)."""
+    return patch_verdict(hook_name, phases, text_of(tool_input.get('command')), cwd)
+
+
 # ---------- каркас хука ----------
 
 def is_disabled(*switches):
@@ -342,6 +973,31 @@ UNCHECKED_ADVICE = (
 )
 
 
+def client():
+    """Кто запустил хук: 'codex' — по флагу --client codex из hooks/codex-hooks.json, иначе 'claude'."""
+    args = sys.argv[1:]
+    pairs = zip(args, args[1:])
+    return 'codex' if '--client=codex' in args or ('--client', 'codex') in pairs else 'claude'
+
+
+# Совет агенту в причинах написан в инструментах Claude Code; в Codex правка файла — apply_patch.
+CODEX_WORDING = (
+    (re.compile(r'\bWrite(?: или |/)Edit\b'), 'apply_patch'),
+    (re.compile(r'\bчерез (?:Edit|Write)\b'), 'через apply_patch'),
+    (re.compile(r'\bWrite вместо\b'), 'apply_patch вместо'),
+    (re.compile(r'\bвместо Write\b'), 'вместо apply_patch'),
+    (re.compile(r'\bчерез Bash\b'), 'через shell'),
+)
+
+
+def for_client(text):
+    if client() != 'codex':
+        return text
+    for pattern, replacement in CODEX_WORDING:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 def failure_warning(hook_name, what, outcome='действие выполнено без проверки'):
     """systemMessage пользователю, когда хук не сработал: иначе стабильно падающий хук молча
     перестаёт защищать. outcome — что стало с действием."""
@@ -349,10 +1005,11 @@ def failure_warning(hook_name, what, outcome='действие выполнен�
 
 
 def hook_output(decision, reason, warning=None):
-    """Ответ Claude Code. deny — отказ с причиной для агента. ask — «хук не уверен»: окна
+    """Ответ Claude Code и Codex (формат у них общий). deny — отказ с причиной для агента. ask — «хук не уверен»: окна
     подтверждения нет, действие идёт обычным порядком разрешений, причина уходит агенту
     в контекст вместе с результатом. Человек ничего не подтверждает: сторонние ресурсы ловят ревью
     и CI. warning — systemMessage пользователю (только когда хук не сработал)."""
+    reason = for_client(reason)
     if decision == 'ask':
         output = {'hookSpecificOutput': {'hookEventName': 'PreToolUse',
                                          'additionalContext': UNCHECKED_PREFIX + reason}}
@@ -511,12 +1168,13 @@ class deny_on_timeout:
         return result
 
 
-def run_hook(hook_name, decide, switches):
+def run_hook(hook_name, decide, switches, phases=None):
     """Каркас PreToolUse: decide(tool_name, tool_input, cwd) -> (решение, причина) или None.
 
-    Битый вход, ошибка проверки или проверка дольше BUDGET_SECONDS — ask с причиной для агента и
-    systemMessage пользователю (окна нет, hook_output). Без SIGALRM то же в срок выводит запасной
-    сторож и завершает процесс. Таймаут внутри deny_on_timeout или после вычисленного отказа — отказ.
+    apply_patch Codex судят phases (по умолчанию — decide), см. patch_verdict. Битый вход, ошибка
+    проверки или проверка дольше BUDGET_SECONDS — ask с причиной для агента и systemMessage
+    пользователю (окна нет, hook_output). Без SIGALRM то же в срок выводит запасной сторож и
+    завершает процесс. Таймаут внутри deny_on_timeout или после вычисленного отказа — отказ.
     """
     global _reads
     if is_disabled(*switches):
@@ -536,7 +1194,7 @@ def run_hook(hook_name, decide, switches):
 
     try:
         with time_budget(BUDGET_SECONDS, on_timeout=watchdog):
-            result = evaluate(hook_name, decide)
+            result = evaluate(hook_name, decide, phases or (decide,))
     except OverBudget as error:
         why = f' ({error.args[0]})' if error.args else ''
         result = deny_on_timeout.verdict or (
@@ -550,7 +1208,7 @@ def run_hook(hook_name, decide, switches):
         output.send(*result)
 
 
-def evaluate(hook_name, decide):
+def evaluate(hook_name, decide, phases):
     """Решение по входу из stdin; ошибка входа или проверки — ask с предупреждением пользователю."""
     try:
         payload = read_payload()
@@ -563,8 +1221,11 @@ def evaluate(hook_name, decide):
             tool_input = payload.get('tool_input') or {}
             if not isinstance(tool_input, dict):
                 raise TypeError('tool_input не объект')
-            result = deny_on_timeout.settle(decide(text_of(payload.get('tool_name')), tool_input,
-                                                   text_of(payload.get('cwd')) or os.getcwd()))
+            tool_name, cwd = text_of(payload.get('tool_name')), text_of(payload.get('cwd')) or os.getcwd()
+            if tool_name == 'apply_patch':
+                result = decide_patch(hook_name, phases, tool_input, cwd)
+            else:
+                result = deny_on_timeout.settle(decide(tool_name, tool_input, cwd))
         except Exception as error:  # noqa: BLE001 — любая ошибка проверки — ask
             what = type(error).__name__
             result = ('ask', f'хук {hook_name} упал: {what}. {UNCHECKED_ADVICE}',
@@ -628,6 +1289,11 @@ _VALUE_OPTIONS = {
     'doas': ('uC', ''), 'timeout': ('sk', '--signal --kill-after'),
     'xargs': ('adEILnPs', '--arg-file --delimiter --max-args --max-procs --max-chars --process-slot-var'),
     'stdbuf': ('ioe', '--input --output --error'),
+    'setsid': ('', ''), 'ionice': ('cnpPu', '--class --classdata --pid --pgid --uid'),
+    'chrt': ('TPD', '--sched-runtime --sched-period --sched-deadline'), 'taskset': ('', ''),
+    'unshare': ('SGRw', '--setuid --setgid --root --wd --map-user --map-group --map-users --map-groups --propagation'),
+    'flock': ('wEc', '--wait --timeout --conflict-exit-code --command'),
+    'script': ('cEOIBTm', '--command --echo --log-out --log-in --log-io --log-timing --logging-format'),
 }
 VALUE_OPTIONS = {name: (short, frozenset(long.split())) for name, (short, long) in _VALUE_OPTIONS.items()}
 URL_WITH_SCHEME = re.compile(r'^(?:https?|ftp)://', re.I)
@@ -788,12 +1454,21 @@ FILE_REDIRECTS = {'>', '>>', '>|', '&>', '&>>', '<>', '>&'}
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
 # Простая команда: слова без перенаправлений; куда пишут > и т. п.; что читают через <; куда
 # идёт не stdout (2> файл); куда дописывают (>>); после | ли; есть ли heredoc; строки <<<;
-# скобки подоболочки перед ней.
-Simple = collections.namedtuple('Simple', 'words outputs inputs streams appends piped heredoc herestrings parens')
+# скобки подоболочки перед ней; у перенаправления без своей видимой команды — команды блока (redirect_group).
+Simple = collections.namedtuple('Simple', 'words outputs inputs streams appends piped heredoc herestrings parens group',
+                                defaults=(None,))
+# Ключевые слова, которые открывают и закрывают блок: вывод всего блока уходит в перенаправление после
+# закрывающего слова (if …; fi > f, { …; } >> f, while …; done > f).
+BLOCK_OPENERS = {'{', 'if', 'while', 'until', 'for', 'select', 'case'}
+BLOCK_CLOSERS = {'}', 'fi', 'done', 'esac'}
+
+
+PROCESS_FILE = '/dev/fd/63'  # так bash называет <(…) и >(…) в слове команды
 
 
 def hide_substitutions(command):
-    """Текст, где каждая $(…) — одно слово $__SUB, и тексты подстановок по порядку.
+    """Текст, где каждая $(…) — одно слово $__SUB, <(…) и >(…) вне кавычек — PROCESS_FILE, и тексты
+    подстановок по порядку.
 
     Без этого лексер режет $(ls) на «$ ( ls )», и cp $(ls) public/x.html теряет цель. Команды
     внутри подстановки не пропадают: parse_commands разбирает их отдельно. Незакрытая $( (в том
@@ -809,9 +1484,11 @@ def hide_substitutions(command):
         elif char == '\\' and i + 1 < size:
             out.append(command[i:i + 2])
             i += 1
-        elif char == '$' and command.startswith('$(', i):
+        elif command.startswith(('$(', '<(', '>('), i) and (char == '$' or quote is None):
             end = substitution_end(command, i + 2)
-            out.append('$__SUB')  # значение неизвестно; одно имя на все — одинаковые копии схлопываются
+            # $(…): значение неизвестно; одно имя на все — одинаковые копии схлопываются. <(…) и >(…) bash
+            # заменяет путём к каналу: содержимое такого файла не видно (см. stream_source).
+            out.append('$__SUB' if char == '$' else PROCESS_FILE)
             inner.append(command[i + 2:end - 1] if end is not None else command[i + 2:])
             i = size if end is None else end
             continue
@@ -996,23 +1673,55 @@ def expand_braces(command):
     return ''.join(out)
 
 
-def shell_words(command):
-    """Слова и операторы оболочки; кавычки сняты. Незакрытая кавычка — грубое деление.
+# Метасимвол в кавычках или после \\ (find … \\;, ';', echo '>') — часть слова, а не оператор: до лексера он
+# заменяется своим знаком из частной области Unicode, parse_simple возвращает его в слова.
+LITERAL_PUNCTUATION = {ord(char): 0xF8F0 + index for index, char in enumerate(SHELL_PUNCTUATION)}
+RESTORED_PUNCTUATION = {value: key for key, value in LITERAL_PUNCTUATION.items()}
+LITERAL_SPANS = re.compile(r''''[^']*'?|"(?:[^"\\]|\\.)*"?|\\.''', re.S)  # кавычки и \\ — по правилам shlex
+# Номер дескриптора вплотную перед < или > (3<<'EOF', 0<файл, 2>/dev/null, 3>&1) — не слово команды:
+# cp /dev/fd/3 ~/.bashrc 3<<'EOF' и cp x ~/.bashrc 2>/dev/null копируют в ~/.bashrc, а не в каталог 3 или 2.
+# Внутри слова (echo a3<x) это часть слова. Номер перед >, кроме 1, становится знаком STREAM_FD: туда пишет
+# не stdout команды (parse_simple).
+DESCRIPTOR = re.compile(r'(?<![^\s;&|()])(\d+)(?=([<>]))')
+STREAM_FD = '\uF8EF'
+
+
+def without_descriptors(text):
+    """Текст без номеров дескрипторов перед < и > (DESCRIPTOR)."""
+    return DESCRIPTOR.sub(lambda match: STREAM_FD if match.group(2) == '>' and int(match.group(1)) != 1 else '',
+                          text)
+
+
+def literal_punctuation(text):
+    """Текст, где метасимволы в кавычках и после \\ заменены знаками LITERAL_PUNCTUATION."""
+    return LITERAL_SPANS.sub(lambda match: match.group(0).translate(LITERAL_PUNCTUATION), text)
+
+
+def shell_words(command, failures=None):
+    """Слова и операторы оболочки; кавычки сняты, метасимволы из кавычек и после \\ в словах — знаками
+    LITERAL_PUNCTUATION (их возвращает parse_simple). Лексер не разобрал текст (незакрытая кавычка, \\ в самом
+    конце, $'…' с \\') — грубое деление, из слов сняты кавычки и \\ ('.claude' — .claude), а текст
+    добавляется в failures (неразобранный текст: защита настроек судит по нему, см. BashText.unparsed_words).
 
     Без кавычек и обратной косой черты shlex не нужен: те же слова даёт регулярка, а shlex на
     длинной команде медленный (~5 мкс на символ).
     """
     if not re.search(r'["\'\\]', command):
-        raw = PLAIN_WORDS.findall(command)
+        raw = PLAIN_WORDS.findall(without_descriptors(command))
     else:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=SHELL_PUNCTUATION)
+        lexer = shlex.shlex(without_descriptors(literal_punctuation(command)), posix=True,
+                            punctuation_chars=SHELL_PUNCTUATION)
         lexer.whitespace = ' \t\r'
         lexer.whitespace_split = True
         lexer.commenters = ''
         try:
             raw = list(lexer)
         except ValueError:
-            raw = PLAIN_WORDS.findall(command)
+            raw = [word for word in (re.sub(r'''['"\\]''', '', token)
+                                   for token in PLAIN_WORDS.findall(without_descriptors(command)))
+                   if word]
+            if failures is not None:
+                failures.append(command)
     result = []
     for token in raw:
         if token and set(token) <= set(SHELL_PUNCTUATION):
@@ -1022,45 +1731,140 @@ def shell_words(command):
     return result
 
 
-def parse_commands(command):
+def parse_commands(command, failures=None):
     """Простые команды (Simple) по порядку; команды из подстановок $(…) — после внешних.
 
     > /dev/null, 2>&1 и >&2 — не запись в файл. 2> файл — тоже запись (для защиты .claude), но
-    не текст команды. Фигурные скобки ({a,b}, {1..3}) раскрываются до разбора слов.
+    не текст команды. Фигурные скобки ({a,b}, {1..3}) раскрываются до разбора слов. failures — см.
+    shell_words.
     """
     commands, text = [], command
     while text:  # уровень вложенности за проход: лексер запускается по разу на уровень
         text, inner = hide_substitutions(text)
-        commands += parse_simple(shell_words(expand_braces(text)))
+        commands += parse_simple(shell_words(expand_braces(text), failures))
         text = '\n'.join(inner)
     return commands
 
 
+def block_words(words):
+    """Ведущие слова команды, которые открывают или закрывают блок (BLOCK_OPENERS, BLOCK_CLOSERS), по порядку."""
+    found = []
+    for word in words:
+        if word in BLOCK_OPENERS or word in BLOCK_CLOSERS:
+            found.append(word)
+            if word in ('for', 'select', 'case'):
+                break  # дальше — имя переменной или слово, а не ключевые слова
+        elif word not in SHELL_KEYWORDS:
+            break
+    return found
+
+
+class BlockTracker:
+    """Блоки команды для parse_simple и package_manager_guard: скобки ( … ) и блоки ключевых слов ({ … },
+    if … fi, while … done, case … esac). У каждого открытого блока — список его команд (у package_manager_guard —
+    их потоков); блок без своего перенаправления входит в объемлющий вложенным списком: его вывод идёт туда же."""
+
+    def __init__(self):
+        self.frames = [('', [])]  # (вид, команды): '(' — скобки, 'kw' — ключевые слова
+        self.closed = None  # команды только что закрытых скобок: чьё перенаправление идёт следом, ещё не ясно
+
+    def settle(self):
+        if self.closed is not None:
+            self.frames[-1][1].append(self.closed)
+            self.closed = None
+
+    def open_paren(self, glued):
+        """( — новый блок; glued — сразу за словами (@(…) extglob, f()): команда перед ( входит в блок."""
+        self.settle()
+        members = [self.frames[-1][1].pop()] if glued and self.frames[-1][1] else []
+        self.frames.append(('(', members))
+
+    def close_paren(self):
+        self.settle()
+        self.closed = self.frames.pop()[1] if len(self.frames) > 1 and self.frames[-1][0] == '(' else []
+
+    def add(self, words, outputs, separator):
+        """Блок, вывод которого пишут перенаправления команды (outputs), или None; саму команду потом добавляет
+        add_member. Пустой список — вывод не виден: ) без парной (, лишнее закрывающее слово, команда на # после
+        разделителя separator, а не в начале строки (во втором прочтении — [[ x =~ x|#y ]] > f)."""
+        group = None
+        if self.closed is not None:  # команда сразу после )
+            if outputs and not words:
+                group, self.closed = self.closed, None
+            else:
+                self.settle()
+        last = None
+        for word in block_words(words):
+            if last is not None:
+                self.frames[-1][1].append(last)
+                last = None
+            if word in BLOCK_CLOSERS:
+                last = self.frames.pop()[1] if len(self.frames) > 1 and self.frames[-1][0] == 'kw' else []
+            else:
+                self.frames.append(('kw', []))
+        if last is not None:
+            if outputs and words[0] in BLOCK_CLOSERS:
+                group = last
+            else:
+                self.frames[-1][1].append(last)
+        if group is None and outputs and words and words[0].startswith('#') and separator not in (None, '\n'):
+            group = []
+        return group
+
+    def add_member(self, member):
+        self.frames[-1][1].append(member)
+
+    def drop_last(self):
+        """Вывод последней команды блока (или только что закрытых скобок) ушёл в конвейер, а не в
+        перенаправление блока."""
+        if self.closed is not None:
+            self.closed = None
+        elif self.frames[-1][1]:
+            self.frames[-1][1][-1] = None
+
+
 def parse_simple(tokens):
-    commands, parens, piped = [], '', False
+    """Простые команды из слов shell_words. Номер дескриптора перед > (STREAM_FD) отправляет запись в streams;
+    перенаправление без своей видимой команды получает блок, чей вывод оно пишет (BlockTracker)."""
+    commands, parens, piped, blocks, separator = [], '', False, BlockTracker(), None
     words, outputs, inputs, streams, appends, herestrings, heredoc = [], [], [], [], [], [], False
     i = 0
     while i <= len(tokens):
         token = tokens[i] if i < len(tokens) else ';'
         following = tokens[i + 1] if i + 1 < len(tokens) else ''
         if token in COMMAND_SEPARATORS:
-            if words or outputs or inputs:
-                commands.append(Simple(words, outputs, inputs, streams, appends, piped, heredoc, herestrings, parens))
+            pending = bool(words or outputs or inputs)
+            if pending:
+                group = blocks.add(words, outputs, separator)
+                commands.append(Simple(words, outputs, inputs, streams, appends, piped, heredoc, herestrings, parens,
+                                       group))
+                blocks.add_member(commands[-1])
                 parens = ''
-            if words or outputs or inputs or token in '()':
+            if pending or token in '()':
                 piped = token in ('|', '|&')
+            if token == '(':
+                blocks.open_paren(bool(words))
+            elif token == ')':
+                blocks.close_paren()
             if token in '()':
                 parens += token
+            separator = token
             words, outputs, inputs, streams, appends, herestrings, heredoc = [], [], [], [], [], [], False
+        elif token == STREAM_FD:
+            pass  # 2> файл: см. ниже
+        elif i + 1 >= len(tokens) and (token in FILE_REDIRECTS or token in ('<', '<<', '<<<', '<&')):
+            pass  # перенаправление без цели в конце: команда перед ним закрывается, как у ;
         elif token in FILE_REDIRECTS:
+            following = following.translate(RESTORED_PUNCTUATION)
             if not (token == '>&' and (following.isdigit() or following == '-')) and following != '/dev/null':
                 outputs.append(following)
                 if token in ('>>', '&>>'):
                     appends.append(following)
-                if words and len(words[-1]) == 1 and words[-1] in '023456789':
+                if i and tokens[i - 1] == STREAM_FD:
                     streams.append(following)  # 2> файл: туда пишет не команда, а её ошибки
             i += 1
         elif token in ('<', '<<', '<<<', '<&'):
+            following = following.translate(RESTORED_PUNCTUATION)
             if token == '<':
                 inputs.append(following)
             heredoc = heredoc or token == '<<'
@@ -1068,18 +1872,51 @@ def parse_simple(tokens):
                 herestrings.append(following)
             i += 1
         else:
-            words.append(token)
+            words.append(token.translate(RESTORED_PUNCTUATION))
         i += 1
     return commands
 
 
-# Обёртки перед настоящей командой: сколько позиционных аргументов пропустить (timeout 60 …).
-WRAPPERS = {**dict.fromkeys(COMMAND_WRAPPERS, 0), 'timeout': 1, 'xargs': 0}
+def redirect_group(simple):
+    """Команды, чей вывод пишут перенаправления простой команды без своей видимой команды (после ), }, fi, done,
+    esac; пустая во втором прочтении команда на #): список, вложенные списки — блоки внутри (group_members);
+    пустой — вывод не виден. Обычная команда — None."""
+    if simple.group is None or not simple.outputs or (simple.words and simple.words[0] not in BLOCK_CLOSERS):
+        return None
+    return simple.group
+
+
+def group_members(group):
+    """Команды блока по порядку, вложенные блоки — развёрнуто."""
+    stack = [iter(group)]
+    while stack:
+        for item in stack[-1]:
+            if isinstance(item, list):
+                stack.append(iter(item))
+                break
+            yield item
+        else:
+            stack.pop()
+
+
+# Обёртки перед настоящей командой: сколько позиционных аргументов пропустить (timeout 60 …, chrt 10 …,
+# taskset 0x3 …, flock файл …).
+WRAPPERS = {**dict.fromkeys(COMMAND_WRAPPERS, 0), 'timeout': 1, 'xargs': 0, 'chrt': 1, 'taskset': 1, 'flock': 1}
+
+
+def split_string(text):
+    """Слова строки env -S: как их делит env (кавычки, экранирование)."""
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
 
 
 def unwrap(words):
     """(обёртки, слова настоящей команды): без присваиваний, слов оболочки (if, do…) и обёрток
-    (sudo -u root, timeout -s KILL 10, nice -n 5, env -u X, xargs -n1…) с их опциями."""
+    (sudo -u root, timeout -s KILL 10, nice -n 5, env -u X, xargs -n1, setsid, ionice, chrt, taskset,
+    unshare, flock файл…) с их опциями. env -S 'строка' — слова строки и дальше; flock … -c 'код' и
+    script -c 'код' — как sh -c 'код'."""
     wrappers, args = [], list(words)
     while args:
         if ASSIGNMENT.match(args[0]):
@@ -1089,17 +1926,41 @@ def unwrap(words):
         if name in SHELL_KEYWORDS:
             args = args[1:]
             continue
-        if name not in WRAPPERS:
+        if name not in WRAPPERS and name != 'script':
             break
-        _, _, index = parse_options(args, *VALUE_OPTIONS[name], stop_at_positional=True)
+        options, _, index = parse_options(args, *VALUE_OPTIONS[name], stop_at_positional=True)
+        rest = args[index + WRAPPERS.get(name, 0):]
+        if name == 'flock' and rest[:1] in (['-c'], ['--command']):
+            options, rest = options + [('-c', rest[1] if len(rest) > 1 else '')], []
+        code = option_values(options, '-c', '--command') if name in ('flock', 'script') else []
+        if name == 'script' and not code:
+            break  # script без -c запускает интерактивную оболочку: это сама команда
         wrappers.append(name)
-        args = args[index + WRAPPERS[name]:]
+        if code:
+            args = ['sh', '-c', code[-1]]
+        elif name == 'env':
+            args = [word for value in option_values(options, '-S', '--split-string')
+                    for word in split_string(value)] + rest
+        else:
+            args = rest
     return wrappers, args
 
 
 def strip_wrappers(args):
     """Настоящая команда без присваиваний, ключевых слов оболочки и обёрток (sudo, timeout…)."""
     return unwrap(args)[1]
+
+
+def script_logs(words):
+    """Файлы, куда пишет журнал script (первый позиционный аргумент, иначе typescript), — и когда script
+    обёртка (script -qc 'код' файл), и когда это сама команда."""
+    logs = []
+    for index, word in enumerate(words):
+        if os.path.basename(word) != 'script' or unwrap(words[:index])[1]:
+            continue
+        positional = parse_options(words[index:], *VALUE_OPTIONS['script'])[1]
+        logs.append(positional[0] if positional else 'typescript')
+    return logs
 
 
 def command_name(words):
@@ -1126,18 +1987,40 @@ def shell_script(args):
 FIND_EXEC = ('-exec', '-execdir', '-ok', '-okdir')
 
 
-def find_exec(args):
-    """Команды, которые запускает find: … -exec|-execdir|-ok|-okdir команда … ; | +."""
+# Слово, которое может раскрыться в ; и закончить -exec раньше: любое слово с $ или ` ($s, "${s:-;}",
+# "${s//x/;}", ';'"$e", $'\x3b', $(…), `…`).
+MAYBE_EXEC_END = re.compile(r'[$`]')
+
+
+def exec_end(args, index):
+    """Конец аргументов действия find в args[index] (-exec…): (позиция терминатора или len(args), виден ли он).
+    Терминатор — слово ; (из \\;, ';' или ";") или + сразу после {}. Не виден — его нет или раньше стоит
+    слово, которое может раскрыться в ; (MAYBE_EXEC_END)."""
+    clear, end = True, index + 1
+    while end < len(args):
+        word = args[end]
+        if word == ';' or (word == '+' and end > index + 1 and args[end - 1] == '{}'):
+            return end, clear
+        clear = clear and not MAYBE_EXEC_END.search(word)
+        end += 1
+    return end, False
+
+
+def find_actions(args):
+    """[(команда, виден ли конец её аргументов)] действий find: … -exec|-execdir|-ok|-okdir команда … ; | {} +."""
     result, index = [], 0
     while index < len(args):
         if args[index] in FIND_EXEC:
-            end = index + 1
-            while end < len(args) and args[end] not in (';', '+'):
-                end += 1
-            result.append(args[index + 1:end])
+            end, clear = exec_end(args, index)
+            result.append((args[index + 1:end], clear))
             index = end
         index += 1
     return result
+
+
+def find_exec(args):
+    """Команды, которые запускает find (find_actions)."""
+    return [command for command, _ in find_actions(args)]
 
 
 def nested_script(words):
@@ -1197,11 +2080,13 @@ def expand_known(word, cwd, oldpwd=None):
 
 
 def expand_home(word):
-    """~, $HOME, ${HOME} и $CLAUDE_CONFIG_DIR из окружения хука (тот же пользователь, что у команды)."""
+    """~, $HOME, ${HOME}, $CLAUDE_CONFIG_DIR и $CODEX_HOME из окружения хука (тот же пользователь, что у
+    команды); не заданная или пустая переменная остаётся как есть — путь неизвестен."""
     def value(match):
         name = match.group(1) or match.group(2)
-        return os.environ.get(name, match.group(0)) if name == 'CLAUDE_CONFIG_DIR' else os.path.expanduser('~')
-    word = re.sub(r'\$\{(HOME|CLAUDE_CONFIG_DIR)\}|\$(HOME|CLAUDE_CONFIG_DIR)(?!\w)', value, word)
+        return os.path.expanduser('~') if name == 'HOME' else os.environ.get(name) or match.group(0)
+    word = re.sub(r'\$\{(HOME|CLAUDE_CONFIG_DIR|CODEX_HOME)\}|\$(HOME|CLAUDE_CONFIG_DIR|CODEX_HOME)(?!\w)',
+                  value, word)
     return os.path.expanduser(word)
 
 
@@ -1249,16 +2134,17 @@ def walk(commands, cwd):
 MAX_NESTING = 4  # bash -c 'bash -c "…"': глубже не разворачиваем
 
 
-def with_nested(commands, depth=0):
-    """Команды и сразу после каждой bash -c '…', sh -c, eval … — команды, которые она запускает.
-    Вложенные идут в своей подоболочке: cd внутри не меняет каталог снаружи."""
+def with_nested(commands, parse, depth=0):
+    """Команды и сразу после каждой bash -c '…', sh -c, eval … — команды, которые она запускает (parse —
+    разбор текста в простые команды). Вложенные идут в своей подоболочке: cd внутри не меняет каталог
+    снаружи."""
     result, closing = [], ''
     for simple in commands:
         if closing:
             simple, closing = simple._replace(parens=closing + simple.parens), ''
         result.append(simple)
         script = nested_script(simple.words) if depth < MAX_NESTING else None
-        inner = with_nested(parse_commands(script), depth + 1) if script else []
+        inner = with_nested(parse(script, known=False), parse, depth + 1) if script else []
         if inner:
             inner[0] = inner[0]._replace(parens='(' + inner[0].parens)
             result += inner
@@ -1268,10 +2154,37 @@ def with_nested(commands, depth=0):
 
 class BashText:
     """Текст Bash-команды одного вызова: тела heredoc убираются и команда разбирается один раз
-    для всех проверок."""
+    для всех проверок.
 
-    def __init__(self, command):
+    Два прочтения: comments=True — # в начале слова начинает комментарий, его текст вырезается
+    (comment_joins); comments=False (plain) — # обычный символ слова. Где # для bash не комментарий
+    ([[ x =~ (#) ]], (( 1 #)), $[ 1 #], @(#)), хук без разбора всей грамматики bash не знает, поэтому проверки
+    судят команду в обоих прочтениях и берут строжайший вердикт (readings)."""
+
+    def __init__(self, command, comments=True):
         self.command = command
+        self.comments = comments
+        self.failures = []  # тексты, которые лексер не разобрал (shell_words)
+        self.commented = False  # прочтение с комментариями вырезало текст комментария
+
+    def parse(self, text, spans=None, unparsed=None, known=True):
+        """Простые команды текста в своём прочтении; known — с метками известных подстановок. Во втором
+        прочтении команда со словом на # первым словом пуста: bash её не выполнит (это комментарий или
+        несуществующая команда). В начале строки её перенаправления — текст комментария; не в начале строки
+        ([[ x =~ x|#y ]] > f) — запись, содержимое которой не видно (BlockTracker.add)."""
+        joined, _, cut = unjoined_cuts(text, spans, unparsed, comments=True, hashes=self.comments)
+        self.commented = self.commented or cut
+        commands = parse_commands(mark_known_expansions(joined) if known else joined, self.failures)
+        if not self.comments:
+            commands = [c if not c.words or not c.words[0].startswith('#')
+                        else Simple([], [], [], [], [], c.piped, False, [], c.parens) if c.group is None
+                        else Simple([], c.outputs, [], c.streams, c.appends, c.piped, False, [], c.parens, c.group)
+                        for c in commands]
+        return commands
+
+    @functools.cached_property
+    def spans(self):
+        return heredoc_spans(self.command)
 
     @functools.cached_property
     def stripped(self):
@@ -1281,16 +2194,212 @@ class BashText:
     def commands(self):
         """Простые команды текста без тел heredoc: известные подстановки ($(pwd), $HOME…) — метками
         (см. expand_known), после bash -c '…' и eval — команды, которые они запускают."""
-        return with_nested(parse_commands(mark_known_expansions(self.stripped)))
+        return with_nested(self.parse(self.stripped, [], self.unparsed_heredoc), self.parse)
 
     @functools.cached_property
     def bodies(self):
         return heredoc_bodies(self.command)
 
     @functools.cached_property
+    def heredocs(self):
+        """(метка в кавычках ли, тело) по порядку: тело под меткой без кавычек оболочка раскрывает."""
+        return [(quoted, self.command[newline + 1:body_end]) for _, newline, body_end, _, quoted in self.spans]
+
+    @functools.cached_property
+    def unparsed_heredoc(self):
+        """Есть <<, тело которого хук не нашёл (см. unparsed_heredoc)."""
+        return unparsed_heredoc(self.command, self.spans)
+
+    @functools.cached_property
+    def comment_join_unclear(self):
+        """Склеит ли bash строку после #, который хук принял за комментарий (comment_join_unclear): в тексте
+        команды без тел heredoc, в текстах bash -c и eval и в телах, которые читает оболочка."""
+        if comment_join_unclear(self.stripped, [], self.unparsed_heredoc):
+            return True
+        scripts = [script for script in map(nested_script, (c.words for c in self.with_shell_bodies)) if script]
+        bodies = self.bodies if self.with_shell_bodies is not self.commands else []
+        return any(comment_join_unclear(text) for text in scripts + bodies)
+
+    @functools.cached_property
     def with_shell_bodies(self):
         """Команды и, если в команде есть оболочка (bash <<EOF), — команды из тел heredoc."""
         if not any(command_name(c.words)[0] in SHELLS for c in self.commands):
             return self.commands
-        return self.commands + [c for body in self.bodies
-                                for c in with_nested(parse_commands(mark_known_expansions(body)))]
+        return self.commands + [c for body in self.bodies for c in with_nested(self.parse(body), self.parse)]
+
+    @functools.cached_property
+    def plain(self):
+        """Второе прочтение (# — не комментарий) или None, если прочтение с комментариями ничего не вырезало:
+        тогда оба прочтения одинаковы."""
+        self.with_shell_bodies  # noqa: B018 — разбор всех текстов узнаёт, были ли комментарии
+        if not self.comments or not self.commented:
+            return None
+        other = BashText(self.command, comments=False)
+        for name in ('spans', 'stripped', 'bodies', 'heredocs', 'unparsed_heredoc', 'comment_join_unclear'):
+            if name in self.__dict__:  # уже вычислено: от прочтения не зависит
+                other.__dict__[name] = self.__dict__[name]
+        return other
+
+    @functools.cached_property
+    def readings(self):
+        """Прочтения команды, которые судят проверки: с комментариями и, если они есть, без них."""
+        return [self] + ([self.plain] if self.plain else [])
+
+    @functools.cached_property
+    def unparsed_words(self):
+        """Лексер не разобрал часть команды, текста bash -c, eval или тела, которое читает оболочка
+        (незакрытая кавычка, \\ в самом конце, $'…' с \\'): слова там — грубым делением (shell_words)."""
+        self.with_shell_bodies  # noqa: B018 — разбор всех текстов заполняет failures
+        return bool(self.failures)
+
+
+# ---------- apply_patch из Bash ----------
+
+APPLY_PATCH_COMMANDS = ('apply_patch', 'applypatch')
+APPLY_PATCH_FLAG = '--codex-run-as-apply-patch'
+APPLY_PATCH_HINT = re.compile(r'apply[-_]?patch', re.I)
+UNSEEN_TEXT = re.compile('[$`' + MARK + ']')  # подстановка: текста не видно
+SHELL_PATCH_UNSEEN = (
+    'Команда запускает apply_patch Codex, а текст патча хук не видит (подстановка или $ в тексте, '
+    'переменная, конвейер, файл, stdin) или не знает каталог, где он применится (в том числе когда '
+    'heredoc читают вызовы apply_patch в разных каталогах), поэтому отклоняет её: патч, который хук не '
+    'разобрал, не проходит. Передай патч инструментом apply_patch.'
+)
+SHELL_PATCH_UNMATCHED = (
+    'В команде есть текст патча apply_patch (*** Begin Patch), который хук не сопоставил с вызовом '
+    'apply_patch, который он разбирает: запуск через другую программу (strace, busybox, git alias, awk, '
+    "make…), имя команды из переменной или маски, heredoc с меткой, которую хук не разбирает (<<\\EOF, "
+    "<<E'O'P), или текст патча, собранный из кавычек и экранирования. Поэтому команда отклонена: патч, "
+    'который хук не судил, не проходит. Передай патч инструментом apply_patch; если это пример патча в '
+    'тексте, а не патч, запиши файл через Write или Edit.'
+)
+
+
+def apply_patch_args(words):
+    """Аргументы apply_patch Codex в простой команде или None: apply_patch, applypatch, codex
+    --codex-run-as-apply-patch, exec -a apply_patch …, в том числе за обёртками (sudo, env, timeout…)."""
+    args = strip_wrappers(words)
+    if not args:
+        return None
+    name = os.path.basename(args[0])
+    if name in APPLY_PATCH_COMMANDS:
+        return args[1:]
+    if name in ('codex', 'codex.exe') and APPLY_PATCH_FLAG in args:
+        return args[args.index(APPLY_PATCH_FLAG) + 1:]
+    if any(os.path.basename(a) == 'exec' and b == '-a' and c in APPLY_PATCH_COMMANDS
+           for a, b, c in zip(words, words[1:], words[2:])):
+        return args[1:]
+    return None
+
+
+def joins_lines(bash):
+    """В команде есть \\ в конце строки, которую склеит bash (unjoined), или любой \\ в конце строки в тексте,
+    который выполнит вложенная оболочка (bash -c '…', eval, тело bash <<'EOF'): там склейку делает она."""
+    if unjoined(bash.command, bash.spans)[1]:
+        return True
+    scripts = [script for script in map(nested_script, (c.words for c in bash.with_shell_bodies)) if script]
+    bodies = bash.bodies if bash.with_shell_bodies is not bash.commands else []
+    return any(LINE_JOIN in text for text in scripts + bodies)
+
+
+def shell_patches(bash, cwd):
+    """Патчи apply_patch, которые запускает Bash-команда: [(текст или None — не виден, каталог или None)].
+
+    Текст — единственный аргумент или строка <<< без подстановок и $, либо тела heredoc с *** Begin Patch
+    (под меткой без кавычек — тоже без $: его раскрывает оболочка). Тела не привязываются к своей команде:
+    каждое судится один раз в каталоге команд apply_patch, читающих heredoc; каталогов больше одного —
+    каталог неизвестен. stdin из конвейера, файла или терминала и запуск из find -exec не видны. Больше
+    одного аргумента apply_patch не принимает, поэтому вызов с несколькими словами (`cat p` разбирается в
+    два, а с IFS= даёт один аргумент) — текст не виден, как и аргумент или <<<, когда в команде есть \\
+    в конце строки, которую склеивает bash (см. unjoined): хук видит одну строку, apply_patch — другую.
+    """
+    if not patch_marks(bash.command) and not apply_patch_named(bash.command):
+        return []
+    found, fed = [], set()
+    joined = functools.lru_cache(maxsize=None)(lambda: joins_lines(bash))
+    for simple, directory in walk(bash.with_shell_bodies, cwd):
+        name, rest = command_name(simple.words)
+        if name == 'find' and any(apply_patch_args(words) is not None for words in find_exec(rest)):
+            found.append((None, directory))
+            continue
+        args = apply_patch_args(simple.words)
+        if args is None:
+            continue
+        if len(args) > 1:
+            texts = [None]
+        elif args:
+            texts = args
+        elif simple.herestrings:
+            texts = simple.herestrings[-1:]
+        elif simple.heredoc and not simple.inputs and not simple.piped:
+            fed.add(directory)
+            continue
+        else:
+            texts = [None]
+        found += [(None if text is None or UNSEEN_TEXT.search(text) or joined() else text, directory)
+                  for text in texts]
+    if fed:
+        directory = next(iter(fed)) if len(fed) == 1 else None
+        bodies = [body if quoted or not UNSEEN_TEXT.search(body) else None
+                  for quoted, body in bash.heredocs if PATCH_BEGIN in body]
+        found += [(body, directory) for body in bodies or [None]]
+    return found
+
+
+def unmatched_patch(bash, found, reads_only):
+    """В команде (кавычки и \\ не в счёт: '*** Begin '"Patch" — тоже маркер) больше *** Begin Patch, чем в
+    судимых текстах found, которые есть в ней дословно: часть патча хук не сопоставил с вызовом
+    apply_patch (другой запускатель, нераспознанный heredoc, текст из кавычек и экранирования). Не в счёт
+    команда, где все простые команды только читают или несут текст (reads_only: grep, git log,
+    git commit -m…) без записи в файл и ни одна не вызывает apply_patch (apply_patch_args: в том числе за
+    xargs). Слово apply_patch в тексте или имени файла (grep … src/apply_patch.py) исключению не мешает:
+    читающие команды своих слов не запускают; мешает, только если в команде есть то, что bash выполнит
+    внутри слова и хук отдельно не разбирает (hidden_exec: echo `apply_patch …`, cat <(apply_patch …))."""
+    total = patch_marks(bash.command)
+    if not total:
+        return False
+    if all(reads_only(c.words) and not c.outputs and apply_patch_args(c.words) is None
+           for c in bash.with_shell_bodies) \
+            and not (apply_patch_named(bash.command) and hidden_exec(bash.command, bash.spans)):
+        return False
+    texts = [text for text, _ in found if text and PATCH_BEGIN in text]
+    if len(texts) > total:
+        return True
+    return sum(text.count(PATCH_BEGIN) for text in texts if text in bash.command) < total
+
+
+def patch_marks(text):
+    """Сколько *** Begin Patch в тексте без кавычек, \\ и $ перед кавычкой ($'…'); \\ с переводом
+    строки, которые склеивает bash ("*** Begin \\⏎Patch"), сняты до подсчёта (см. unjoined)."""
+    def marks(value):
+        return re.sub(r'''['"\\]|\$(?=['"])''', '', value).count(PATCH_BEGIN)
+    count = marks(text)
+    if LINE_JOIN in text and marks(text.replace(LINE_JOIN, '')) > count:
+        count = marks(unjoined(text)[0])  # снятие всех склеек — верхняя граница: разбор, только если она больше
+    return count
+
+
+def apply_patch_named(text):
+    """В тексте есть apply_patch в любом написании (apply-patch, applypatch, a'p'ply_patch) или
+    --codex-run-as-apply-patch."""
+    return bool(APPLY_PATCH_HINT.search(re.sub(r'''['"\\]''', '', text))) or APPLY_PATCH_FLAG in text
+
+
+def shell_patch_verdict(hook_name, phases, bash, cwd):
+    """Решение по вызовам apply_patch в Bash-команде: видимый патч — как инструмент apply_patch
+    (patch_verdict); невидимый, в неизвестном каталоге или патч, не сопоставленный с вызовом
+    (unmatched_patch), — отказ, как и не уложившаяся в бюджет проверка команды с *** Begin Patch или
+    apply_patch; None — вызовов нет или все проходят. Запуск apply_patch через другую программу без
+    видимого маркера не охраняется (см. README)."""
+    def verdicts():
+        found = shell_patches(bash, cwd)
+        if any(text is None or directory is None for text, directory in found):
+            return [('deny', SHELL_PATCH_UNSEEN)]
+        from _settings_guard import reads_only  # _settings_guard сам импортирует _common
+        if unmatched_patch(bash, found, reads_only):
+            return [('deny', SHELL_PATCH_UNMATCHED)]
+        return (patch_verdict(hook_name, phases, text, directory) for text, directory in found)
+    if not patch_marks(bash.command) and not apply_patch_named(bash.command):
+        return None  # ни патча, ни apply_patch
+    with deny_on_timeout(SHELL_PATCH_UNMATCHED):
+        return deny_on_timeout.settle(combined(verdicts()))

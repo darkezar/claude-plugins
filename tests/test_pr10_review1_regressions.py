@@ -96,7 +96,7 @@ class SettingsGuardDeniesWhenUnsureTest(GuardCase):
         self.assertIn("не разбирает", self.reason(result))
 
     def test_plugin_text_without_name_is_denied_with_rephrase_hint(self):
-        result = self.bash("setsid claude plugin disable --all")
+        result = self.bash("firejail claude plugin disable --all")
         self.assertDenied(result)
         self.assertIn("перефразируй", self.reason(result))
 
