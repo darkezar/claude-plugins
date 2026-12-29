@@ -35,8 +35,8 @@ from _common import (
     CONFIG_NAME, COPIERS, FILE_TOOLS, FIND_EXEC, INTERPRETERS, MARK, MAX_READ, REMOTE_TARGET, SHELL_KEYWORDS, SHELLS,
     SUBSTITUTION_REASON, TAR_NAMES, VALUE_OPTIONS, WRITE_HINT, BashText, OverBudget, Simple, SlowRegex, TooLarge,
     applied_edit, command_name, command_options, copy_parts, curl_outputs, edit_pairs, expand_home, expand_known,
-    file_path_of, find_exec, git_subcommand, git_toplevel, hidden_substitution, nested_script, option_values,
-    parse_options, project_root,
+    file_path_of, find_exec, git_subcommand, git_toplevel, heredoc_spans, hidden_substitution, nested_script,
+    option_values, parse_options, project_root,
     read_budgeted, resolve_in, tar_extract, text_of, time_budget, unwrap, unzip_extract, walk, within, wget_outputs,
 )
 from _sed import apply_sed, perl_inplace, sed_commands, sed_reads_only, sed_script_and_files, sed_script_writes
@@ -1084,14 +1084,22 @@ class ClaudeGuard:
         return output
 
     def stdin(self, simple, cwd, inherited):
-        """Content на stdin команды: из её перенаправления дескриптора 0 (Simple.stdin) или inherited."""
+        """Content на stdin команды: из её перенаправления дескриптора 0 (Simple.stdin) или inherited.
+
+        Содержимое не видно (producer), если bash его раскрывает (строка <<< или тело heredoc без кавычек
+        у метки с $ или `, как у echo) или если тело heredoc не связать с оператором однозначно: heredoc
+        в команде больше одного (cat 3<<A <<B читает тело B)."""
         kind, value = simple.stdin or (None, None)
         if kind is None:
             return inherited
         if kind == 'heredoc':
-            return Content('text', '\n'.join(self.bash.bodies))
+            spans, bodies = heredoc_spans(self.bash.command), self.bash.bodies
+            if len(spans) != 1 or sum(c.heredoc for c in self.bash.with_shell_bodies) != 1:
+                return Content('producer', '\n'.join(bodies))
+            expands = not spans[0][3] and UNKNOWN_PART.search(bodies[0])
+            return Content('producer' if expands else 'text', bodies[0])
         if kind == 'text':
-            return Content('text', value)
+            return Content('producer' if UNKNOWN_PART.search(value) else 'text', value)
         return files_content([value], cwd) if kind == 'file' else Content('producer', 'stdin')
 
     def phrase(self, simple, name, args):

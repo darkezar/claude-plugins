@@ -127,6 +127,10 @@ class BashSemanticsTest(unittest.TestCase):
         self.assertEqual("((x))\n", run_bash('echo "((x))"', self.tmp))
 
     def test_bash_runs_substitution(self):
+        version = subprocess.run([BASH, "-c", "echo ${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"],
+                                 capture_output=True, text=True).stdout.strip()
+        if tuple(int(part) for part in version.split(".")) < (5, 1):
+            self.skipTest(f"bash {version}: формы проверялись на 5.2 (wait -p — с 5.1)")
         for form in FORMS:
             with self.subTest(form=form), tempfile.TemporaryDirectory() as tmp:
                 run_bash(form.format("touch PWNED"), tmp)

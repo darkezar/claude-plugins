@@ -72,9 +72,9 @@ try:
     from _common import (  # noqa: E402
         BLOCK_CLOSERS, BLOCK_OPENERS, FD_MARK, MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELL_KEYWORDS, SHELLS,
         STYLE_EXTENSIONS, SUBSTITUTION_REASON, VALUE_OPTIONS, BashText, CasePatterns, ancestors, command_options,
-        config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of, git_toplevel,
-        hidden_substitution, in_vendor_dir, last_value, mark_descriptors, mark_known_expansions, parse_options,
-        project_root, read_config, read_text,
+        command_word, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of, git_toplevel,
+        hidden_substitution, in_vendor_dir, keyword_token, last_value, mark_descriptors, mark_known_expansions,
+        mark_quoted_keywords, parse_options, project_root, read_config, read_text,
         run_hook, shell_script, split_operators, strip_heredocs, strip_wrappers, tar_extract, text_of,
         unzip_extract, url_host, wget_outputs, within,
     )
@@ -257,18 +257,19 @@ def shlex_tokens(line):
 def events(command):
     """Простые команды по порядку: ('cmd', слова, после | ли), ('(', [], после | ли) и (')', слова сразу
     после скобки, False) — перенаправление подоболочки ( … ) > f. Признак конвейера переходит через «(»
-    и перевод строки после |; шаблон case (x) …;;) — не скобка и не команда (CasePatterns). Номер
-    дескриптора перед < или > — слово FD_MARK+номер (mark_descriptors). Фигурные скобки ({a,b}, {1..3})
-    раскрываются до разбора слов, как в bash."""
+    и перевод строки после |; шаблон case (x) …;;) — не скобка и не команда (CasePatterns), ключевое слово
+    в кавычках — не ключевое (mark_quoted_keywords). Номер дескриптора перед < или > — слово FD_MARK+номер
+    (mark_descriptors). Фигурные скобки ({a,b}, {1..3}) раскрываются до разбора слов, как в bash."""
     command = strip_heredocs(mark_known_expansions(command))
     words, piped, closing, cases = [], False, False, CasePatterns()
     for line in logical_lines(command):
-        for token in tokens(expand_braces(mark_descriptors(line))):
-            if cases.skips(token, words):
+        for token in tokens(mark_quoted_keywords(expand_braces(mark_descriptors(line)))):
+            token, quoted = keyword_token(token)
+            if cases.skips(token, words, quoted):
                 continue
             if token not in SEPARATORS:
-                words.append(token)
-                if cases.opens(words):
+                words.append(command_word(token, quoted, words))
+                if cases.opens(words, quoted):
                     yield 'cmd', words, piped
                     words, piped, closing = [], False, False
                 continue
@@ -414,16 +415,17 @@ class BashScan:
         self.unknowns = 0
         self.stream = None  # (вид, команда-источник, пути) для следующей команды конвейера
         # Вывод составных команд ( … ), { …; }, if, for, while, case: [(вид, [(команда, поток)], (каталог,
-        # прежний) на её начале)], внешняя первой; tail — поток последней команды, если он не ушёл в файл
-        # (уйдёт в вывод составной).
-        self.groups, self.tail = [('', [], None)], None
+        # прежний) на её начале, поток на её входе)], внешняя первой; tail — поток последней команды, если он
+        # не ушёл в файл (уйдёт в вывод составной).
+        self.groups, self.tail = [('', [], None, None)], None
 
     def run(self, command):
         for kind, words, piped in events(command):
             if kind == '(':
                 self.settle(piped)
                 self.subshells.append((self.cwd, self.oldpwd, list(self.dir_stack)))
-                self.groups.append(('(', [], (self.cwd, self.oldpwd)))
+                group_input = self.stream if piped else self.groups[-1][3]
+                self.groups.append(('(', [], (self.cwd, self.oldpwd), group_input))
                 self.stream = self.stream if piped else None  # cat x | (cat > y): вход первой команды
             elif kind == ')':
                 self.settle()
@@ -448,11 +450,15 @@ class BashScan:
             return
         for word in args:
             if word in BLOCK_OPENERS:
-                self.groups.append(('keyword', [], (self.cwd, self.oldpwd)))
+                group_input = self.stream if piped else self.groups[-1][3]
+                self.groups.append(('keyword', [], (self.cwd, self.oldpwd), group_input))
             elif word not in SHELL_KEYWORDS:
                 break
         args = strip_wrappers(args)
-        inherited, self.stream = (self.stream if piped else None), None
+        # Вход конвейера в составную команду (cat x | (cd y && cat)) может прочесть любая её команда; свой
+        # stdin (cat <<< x, cat < f) его перекрывает.
+        inherited = None if stdin else self.stream if piped else self.groups[-1][3]
+        self.stream = None
         if not args:
             return
         name = os.path.basename(args[0])
@@ -461,7 +467,7 @@ class BashScan:
             self.nested(script)
             return
         handler = self.HANDLERS.get(name)
-        own = handler(self, name, args, piped, stdin, inherited) if handler else None
+        own = handler(self, name, args, piped or inherited is not None, stdin, inherited) if handler else None
         stream = own or self.passed_on(name, args, inherited)
         for target in ([stdout] if stdout else []) + (parse_options(args)[1] if name == 'tee' else []):
             self.check_write(name, target, stream)
@@ -480,7 +486,7 @@ class BashScan:
         перенаправления bash открывает до тела: путь — от каталога на начале составной, а cd внутри { … }
         действует и дальше."""
         inner = len(self.groups) > 1
-        _, outputs, opened = self.groups.pop() if inner else self.groups[0]
+        _, outputs, opened, _ = self.groups.pop() if inner else self.groups[0]
         if stdout:
             current, (self.cwd, self.oldpwd) = (self.cwd, self.oldpwd), opened or (self.cwd, self.oldpwd)
             try:
@@ -494,7 +500,7 @@ class BashScan:
     def nested(self, script):
         """bash -c '…': свой процесс, cd внутри не меняет каталог снаружи."""
         saved = self.cwd, self.oldpwd, list(self.dir_stack), list(self.subshells), self.groups
-        self.groups = [('', [], None)]
+        self.groups = [('', [], None, None)]
         self.run(script)
         self.cwd, self.oldpwd, self.dir_stack, self.subshells, self.groups = saved
         self.stream = self.tail = None
