@@ -268,17 +268,19 @@ class SandboxTest(unittest.TestCase):
         # fix-scope велит прогонять тесты: у Codex этот раздел снят явно.
         self.assertIn('регрессионный тест напиши, но не запускай', codex_executor.PREAMBLE['fix'])
 
-    def test_task_shares_copy_rules_and_leaves_decisions_to_coordinator(self):
-        # Разработчик задачи пишет код в той же копии, что fixer: те же запреты на пути и
-        # содержимое, без запуска тестов; решения, секреты и боевая база — у координатора.
+    def test_task_executes_spec_literally_and_invents_nothing(self):
+        # Исполнитель части пишет код в той же копии, что fixer: те же запреты на пути и
+        # содержимое, без запуска тестов. Решения принимает координатор: Codex исполняет готовое
+        # ТЗ буквально, на пробел в ТЗ возвращает вопрос, а не додумывает.
         task = codex_executor.PREAMBLE['task']
         self.assertIn(codex_executor.COPY_RULES, task)
         self.assertIn(codex_executor.COPY_RULES, codex_executor.PREAMBLE['fix'])
         self.assertIn('Не запускай интерпретаторы, тесты и сборку', task)
-        self.assertIn('Архитектурные решения', task)
-        self.assertIn('боевая база', task)
-        self.assertIn('верни вопрос с\n  вариантами', task)
-        self.assertIn('критерию готовности', task)
+        self.assertIn('исполнитель одной части задачи по техническому заданию', task)
+        self.assertIn('Все решения уже приняты', task)
+        self.assertIn('Ничего не придумывай сам', task)
+        self.assertIn('не выбирай и не додумывай', task)
+        self.assertIn('по каждому пункту ТЗ', task)
         self.assertNotIn('fix-scope', task)
         self.assertEqual(codex_executor.COPY_ROLES, {'fix', 'task'})
 
@@ -1572,9 +1574,9 @@ class TransferTest(FakeCodexTestCase):
 
     def test_task_works_in_copy_and_transfers_like_fix(self):
         self.config['exec'] = {'write': ['tracked.txt', 'src/new.py']}
-        code, output = self.run_codex(role='task', label='task-1')
+        code, output = self.run_codex(role='task', label='part-1')
         self.assertEqual(0, code, output)
-        self.assertIn('Codex task «task-1»', output)
+        self.assertIn('Codex task «part-1»', output)
         self.assertEqual('было\nправка\n', (self.repo / 'tracked.txt').read_text(encoding='utf-8'))
         self.assertIn('перенесено в рабочее дерево: 2', output)
         self.assertIn('  - новый: src/new.py\n  - изменён: tracked.txt\n', output)
@@ -1592,7 +1594,7 @@ class TransferTest(FakeCodexTestCase):
         self.config['exec'] = {'write': ['tracked.txt'],
                                'python': 'os.makedirs(".claude"); '
                                          'open(".claude/settings.local.json", "w")'}
-        code, output = self.run_codex(role='task', label='task-1')
+        code, output = self.run_codex(role='task', label='part-1')
         self.assert_rejected(code, output, '.claude/settings.local.json')
         self.assertEqual(before, self.tree_state())
 
