@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Исполнитель Codex для review-kit в Claude Code: ревьюер зоны или fixer, лимит Codex.
+"""Исполнитель Codex для review-kit в Claude Code: ревьюер зоны, fixer или задача, лимит Codex.
 
 Правила вызова и полная таблица кодов выхода — references/codex-executor.md, раздел «Сбой».
 Кратко: 0 — прогон завершён, 2 — неверный вызов, 3 — Codex не запускался, 4–6 — прогон
-не удался, 7 — правки fixer отклонены политикой переноса, 128+N — скрипт остановлен
+не удался, 7 — правки fixer или задачи отклонены политикой переноса, 128+N — скрипт остановлен
 сигналом N, иначе — код `codex exec`.
 """
 
@@ -42,7 +42,9 @@ from review_storage import private_directory
 
 EFFORTS = ('medium', 'high', 'xhigh', 'max')
 FAMILIES = ('sol', 'astra')
-ROLES = ('fix', 'review')
+ROLES = ('fix', 'review', 'task')
+# Роли, которые пишут код: работают в одноразовой копии дерева, правки переносит скрипт.
+COPY_ROLES = frozenset({'fix', 'task'})
 MODEL_ID = re.compile(r'gpt-(?P<version>\d+(?:\.\d+)*)-(?P<family>[a-z]+)')
 LIMIT_STOP_PERCENT = 90
 LIMIT_UNREAD = 'не прочитан'
@@ -57,7 +59,7 @@ DEFAULT_TIMEOUT = 2700
 APP_SERVER_TIMEOUT = 30.0
 MODEL_PAGES_MAX = 50
 RUN_RETENTION_SECONDS = 7 * 24 * 3600
-RUN_DIR_NAME = re.compile(r'\d{8}-\d{6}-(?:review|fix)-[a-z0-9][a-z0-9_-]*')
+RUN_DIR_NAME = re.compile(r'\d{8}-\d{6}-(?:review|fix|task)-[a-z0-9][a-z0-9_-]*')
 # Имена сравниваются после casefold: на нечувствительной к регистру ФС `Agents.md` — тот же файл.
 CODEX_INSTRUCTION_DIRS = frozenset({'.codex', '.agents'})
 CODEX_INSTRUCTION_FILES = 'agents*.md'
@@ -174,7 +176,7 @@ SANDBOX_DENIED_LINE = 'Command denied by sandbox'
 COMMAND_SUCCEEDED_MARK = ' succeeded in '
 # Профиль прав вместо `-s`: с флагом `-s` Codex 0.179 игнорирует профиль и запрет чтения.
 PERMISSION_PROFILE = 'review_kit'
-PROFILE_BASE = {'review': ':read-only', 'fix': ':workspace'}
+PROFILE_BASE = {'review': ':read-only', 'fix': ':workspace', 'task': ':workspace'}
 # Секреты домашнего каталога: закрыты всегда, даже если их пока нет (каталоги и файлы).
 SECRET_PATHS = ('.ssh', '.aws', '.gnupg', '.config/gh', '.git-credentials', '.netrc', '.docker',
                 '.kube')
@@ -227,13 +229,7 @@ PREAMBLE_COMMON = """\
   прочие несистемные каталоги корня, временные файлы сессий закрыты, кроме review-kit и
   рабочего каталога. Песочницу не обходи.
 """
-ROLE_RULES = {
-    'review': ('ревьюер одной зоны', """\
-- Только читай: ничего не меняй, не коммить, не переключай ветки, не создавай worktree.
-- Проверку, которую не удалось запустить, пиши «не прогонялось», а не «passed».
-- Отчёт — по формату ответа из чек-листа зоны, на русском, финальным сообщением.
-"""),
-    'fix': ('fixer', """\
+COPY_RULES = """\
 - Ты работаешь в одноразовой копии рабочего дерева (текущий каталог). Координатор перенесёт
   правки в настоящее дерево, только если все они допустимы, иначе отбросит прогон целиком.
 - Правь и создавай только обычные файлы, которые git не игнорирует. Не создавай симлинки,
@@ -259,10 +255,30 @@ ROLE_RULES = {
   это делает координатор.
 - Не запускай интерпретаторы, тесты и сборку: зависимостей в копии нет, а кэши отбросят
   прогон. Проверки запустит координатор.
+"""
+ROLE_RULES = {
+    'review': ('ревьюер одной зоны', """\
+- Только читай: ничего не меняй, не коммить, не переключай ветки, не создавай worktree.
+- Проверку, которую не удалось запустить, пиши «не прогонялось», а не «passed».
+- Отчёт — по формату ответа из чек-листа зоны, на русском, финальным сообщением.
+"""),
+    'fix': ('fixer', COPY_RULES + """\
 - Разделы fix-scope о запуске тестов не твои: регрессионный тест напиши, но не запускай,
   в итоге отметь «не прогонялось».
 - При существенной неоднозначности не выбирай сам: верни вопрос с вариантами.
 - Финальное сообщение: статус каждого пункта, изменённые файлы, что не сделано и почему, вопросы.
+"""),
+    'task': ('разработчик одной задачи', COPY_RULES + """\
+- Сделай ровно поручение: его цель, критерии готовности и границы. Не расширяй задачу, не
+  переделывай соседний код «заодно» и не меняй публичные интерфейсы, схему базы, зависимости
+  и конфигурацию сборки, если поручение этого прямо не требует.
+- Архитектурные решения, выбор между подходами, секреты, доступы и боевая база — не твои: при
+  такой развилке или существенной неоднозначности не выбирай сам, остановись и верни вопрос с
+  вариантами. Секреты, ключи и пароли в код не пиши, даже тестовые похожие на настоящие.
+- Следуй стилю и соглашениям проекта (AGENTS.md, CLAUDE.md, соседний код). Тесты на новое
+  поведение напиши, но не запускай: в итоге отметь «не прогонялось».
+- Финальное сообщение: что сделано по каждому критерию готовности, изменённые и новые файлы с
+  сутью правки, что не сделано и почему, в чём сомневаешься, вопросы.
 """),
 }
 PREAMBLE = {
@@ -717,7 +733,7 @@ def profile_paths(role, codex, workspace, tree, hidden=(), git_dirs=()):
             names.add(os.path.relpath(binary, real).split('/')[0])
         keep.update(os.path.join(real, name) for name in names)
     roots += outer_directories()
-    if role == 'fix':
+    if role in COPY_ROLES:
         roots.append(tree)
     shared_tmp, claude_tmp = os.path.realpath(SHARED_TMP), os.path.realpath(CLAUDE_TMP)
     if os.path.isdir(shared_tmp):
@@ -750,7 +766,7 @@ def permission_overrides(role, codex, workspace, tree, hidden=(), git_dirs=()):
                           f'не больше {PROFILE_RULES_LIMIT} — рабочий каталог лежит в каталоге с '
                           'тысячами записей (например, в /tmp)')
     access = dict.fromkeys(denied, 'none')
-    if role == 'fix':
+    if role in COPY_ROLES:
         access.update({':slash_tmp': 'read', ':tmpdir': 'read',
                        os.path.realpath(workspace): 'write'})
     table = ', '.join(f'{toml_string(path)}={toml_string(mode)}' for path, mode in access.items())
@@ -2432,7 +2448,7 @@ def command_run(args):
     copy, keep_copy = None, False
     try:
         with log:
-            if args.role == 'fix':
+            if args.role in COPY_ROLES:
                 copy = copy_path(run_dir)
             manifest = make_copy(repo, copy) if copy else None
             workspace = copy or Path(repo.work_tree)
@@ -2580,10 +2596,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='Исполнитель Codex для review-kit')
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('limits', help='остаток лимита Codex и свежесть модели по умолчанию')
-    run = commands.add_parser('run', help='прогон ревьюера зоны или fixer')
+    run = commands.add_parser('run', help='прогон ревьюера зоны, fixer или задачи')
     run.add_argument('--role', choices=ROLES, required=True)
     run.add_argument('--label', type=run_label, required=True,
-                     help='короткая метка: зона или партия (branch, security, fix-1)')
+                     help='короткая метка: зона, пачка или задача (branch, security, fix-1, task-1)')
     run.add_argument('--prompt-file', required=True)
     run.add_argument('--cwd', required=True, help='корень рабочего дерева ветки')
     run.add_argument('--base', type=commit_argument, required=True,

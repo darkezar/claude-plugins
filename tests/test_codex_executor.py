@@ -268,6 +268,20 @@ class SandboxTest(unittest.TestCase):
         # fix-scope велит прогонять тесты: у Codex этот раздел снят явно.
         self.assertIn('регрессионный тест напиши, но не запускай', codex_executor.PREAMBLE['fix'])
 
+    def test_task_shares_copy_rules_and_leaves_decisions_to_coordinator(self):
+        # Разработчик задачи пишет код в той же копии, что fixer: те же запреты на пути и
+        # содержимое, без запуска тестов; решения, секреты и боевая база — у координатора.
+        task = codex_executor.PREAMBLE['task']
+        self.assertIn(codex_executor.COPY_RULES, task)
+        self.assertIn(codex_executor.COPY_RULES, codex_executor.PREAMBLE['fix'])
+        self.assertIn('Не запускай интерпретаторы, тесты и сборку', task)
+        self.assertIn('Архитектурные решения', task)
+        self.assertIn('боевая база', task)
+        self.assertIn('верни вопрос с\n  вариантами', task)
+        self.assertIn('критерию готовности', task)
+        self.assertNotIn('fix-scope', task)
+        self.assertEqual(codex_executor.COPY_ROLES, {'fix', 'task'})
+
 
 class FakeCodexTestCase(unittest.TestCase):
     """Поддельный codex в PATH и рабочее дерево git во временном каталоге."""
@@ -442,7 +456,8 @@ class RunTest(FakeCodexTestCase):
         self.assertEqual([], self.run_dirs())
 
     def test_command_isolates_codex_from_user_config_rules_and_secrets(self):
-        for role, base in (('review', ':read-only'), ('fix', ':workspace')):
+        for role, base in (('review', ':read-only'), ('fix', ':workspace'),
+                           ('task', ':workspace')):
             with self.subTest(role=role):
                 self.record.unlink(missing_ok=True)
                 code, output = self.run_codex(role=role)
@@ -461,7 +476,7 @@ class RunTest(FakeCodexTestCase):
                 self.assertIn(f'"{Path.home() / ".ssh"}"="none"', profile)
                 workspace = self.repo if role == 'review' else Path(call['cwd'])
                 self.assertEqual(str(workspace), call['cwd'])
-                self.assertEqual(role == 'fix', f'"{workspace}"="write"' in profile)
+                self.assertEqual(role != 'review', f'"{workspace}"="write"' in profile)
 
     def profile_access(self, call):
         [profile] = [arg for arg in call['argv'] if arg.startswith('permissions.review_kit=')]
@@ -630,10 +645,11 @@ class RunTest(FakeCodexTestCase):
 
     def test_stale_runs_are_removed_only_from_default_directory(self):
         old_run = '20261201-101010-fix-fix-1-abcd1234'
+        old_task = '20261201-101010-task-task-1-abcd1234'
         kept = {'notes', '20261218-101010-review-x', '20261201-101011-review-link'}
         self.out.mkdir(parents=True, mode=0o700)
         old = time.time() - 8 * 24 * 3600
-        for name in (old_run, 'notes'):
+        for name in (old_run, old_task, 'notes'):
             (self.out / name).mkdir()
             os.utime(self.out / name, (old, old))
         (self.out / '20261218-101010-review-x').mkdir()
@@ -648,6 +664,7 @@ class RunTest(FakeCodexTestCase):
             self.assertEqual(0, self.run_codex()[0])
         names = {p.name for p in self.out.iterdir()}
         self.assertNotIn(old_run, names)
+        self.assertNotIn(old_task, names)
         self.assertLessEqual(kept, names)
 
     def test_label_cannot_escape_run_directory(self):
@@ -742,7 +759,7 @@ class CallValidationTest(FakeCodexTestCase):
 
 class CodexInstructionsTest(FakeCodexTestCase):
     def assert_refused(self, *paths):
-        for role in ('review', 'fix'):
+        for role in ('review', 'fix', 'task'):
             with self.subTest(role=role):
                 code, output = self.run_codex(role=role)
                 self.assertEqual(codex_executor.EXIT_UNAVAILABLE, code, output)
@@ -1552,6 +1569,32 @@ class TransferTest(FakeCodexTestCase):
         argv = call['argv']
         self.assertEqual(call['cwd'], argv[argv.index('-C') + 1])
         self.assert_copy_removed()
+
+    def test_task_works_in_copy_and_transfers_like_fix(self):
+        self.config['exec'] = {'write': ['tracked.txt', 'src/new.py']}
+        code, output = self.run_codex(role='task', label='task-1')
+        self.assertEqual(0, code, output)
+        self.assertIn('Codex task «task-1»', output)
+        self.assertEqual('было\nправка\n', (self.repo / 'tracked.txt').read_text(encoding='utf-8'))
+        self.assertIn('перенесено в рабочее дерево: 2', output)
+        self.assertIn('  - новый: src/new.py\n  - изменён: tracked.txt\n', output)
+        [run_dir] = self.run_dirs()
+        self.assertRegex(run_dir.name, codex_executor.RUN_DIR_NAME)
+        self.assertTrue((run_dir / codex_executor.DIFF_NAME).is_file())
+        self.assertEqual(str(run_dir / codex_executor.COPY_DIR_NAME),
+                         self.records('exec')[0]['cwd'])
+        self.assertTrue((run_dir / 'prompt.md').read_text(encoding='utf-8')
+                        .startswith(codex_executor.PREAMBLE['task']))
+        self.assert_copy_removed()
+
+    def test_task_violating_transfer_policy_transfers_nothing(self):
+        before = self.tree_state()
+        self.config['exec'] = {'write': ['tracked.txt'],
+                               'python': 'os.makedirs(".claude"); '
+                                         'open(".claude/settings.local.json", "w")'}
+        code, output = self.run_codex(role='task', label='task-1')
+        self.assert_rejected(code, output, '.claude/settings.local.json')
+        self.assertEqual(before, self.tree_state())
 
     def test_existing_mode_is_kept_and_new_file_follows_umask(self):
         (self.repo / 'tracked.txt').chmod(0o600)
