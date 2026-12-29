@@ -1,0 +1,3 @@
+interface:
+  display_name: "Тесты"
+  short_description: "Прогон тестов через точку входа проекта"

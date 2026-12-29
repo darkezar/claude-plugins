@@ -4,6 +4,8 @@ description: Проверить типы — TypeScript, PHPStan/Larastan или
 
 # Typecheck
 
+Аргументы: $ARGUMENTS
+
 Проверь типы.
 
 1. Определи команду по скиллу `detect-tooling`.

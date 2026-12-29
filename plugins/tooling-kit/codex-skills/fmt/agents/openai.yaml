@@ -1,0 +1,6 @@
+interface:
+  display_name: "Форматирование"
+  short_description: "Форматтер проекта для изменённых файлов"
+
+policy:
+  allow_implicit_invocation: false

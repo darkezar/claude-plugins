@@ -1,8 +1,8 @@
 # claude-plugins
 
-Личный каталог плагинов Claude Code и Codex. Для Codex полностью адаптирован **review-kit**,
-а в **context-kit** доступны аудит и обновление `AGENTS.md`. Остальные плагины пока работают
-в Claude Code.
+Личный каталог плагинов Claude Code и Codex. В Codex работают **review-kit**, **context-kit**,
+**tooling-kit**, **debug-kit**, **git-kit**, **upgrade-kit**, **explain-kit** и **show-kit**;
+**workflow-gate** — только в Claude Code: в Codex нет инструмента Workflow, который он закрывает.
 
 **[Памятка](CHEATSHEET.md)** — что набирать и когда. **[Изменения](CHANGELOG.md)** — что менялось.
 Ниже — как это устроено.
@@ -11,7 +11,7 @@
 |---|---|
 | **review-kit** | Ревью-агенты с чек-листами под стек проекта |
 | **tooling-kit** | Находит, как в проекте реально запускаются тесты и линтеры: `/test`, `/lint`, `/typecheck`, `/fmt` |
-| **context-kit** | Claude Code: создание и поддержка `CLAUDE.md`. Codex: аудит и обновление `AGENTS.md` |
+| **context-kit** | Claude Code: создание и поддержка `CLAUDE.md`. Codex: создание, аудит и обновление `AGENTS.md` |
 | **debug-kit** | Разбор бага от симптома до причины через историю репозитория: `/debug` |
 | **upgrade-kit** | Инвентаризация зависимостей и план обновления: `/upgrade-check` |
 | **git-kit** | Где HEAD и что подвисло, когда git-интерфейса нет: `/git-state` |
@@ -59,12 +59,18 @@ Claude Code.
 авторизованный GitHub CLI (`gh auth login`) и `python3` для локального журнала прогонов.
 Claude Code и отдельный MCP-сервер для этой версии не нужны.
 
-В терминале один раз добавь каталог и установи плагин:
+В терминале один раз добавь каталог и установи нужные плагины:
 
 ```bash
 codex plugin marketplace add darkezar/claude-plugins
 codex plugin add review-kit@darkezar
 codex plugin add context-kit@darkezar
+codex plugin add tooling-kit@darkezar
+codex plugin add debug-kit@darkezar
+codex plugin add git-kit@darkezar
+codex plugin add upgrade-kit@darkezar
+codex plugin add explain-kit@darkezar
+codex plugin add show-kit@darkezar
 ```
 
 Открой новый чат Codex в нужном проекте. Если список навыков не обновился, перезапусти клиент.
@@ -184,27 +190,70 @@ codex plugin add review-kit@darkezar
 с `--ref <ветка>`. Для локальной разработки вместо GitHub можно указать путь к этому репозиторию.
 
 Review Kit перенесён полностью. Context Kit устанавливается отдельно и предоставляет
-два навыка Codex:
+три навыка Codex:
 
 ```text
+$context-kit:context-init Создай AGENTS.md для этого проекта
 $context-kit:context-audit Проверь AGENTS.md
 $context-kit:context-refresh Обнови AGENTS.md по фактам проекта
 $context-kit:context-audit backend/AGENTS.md
 $context-kit:context-refresh backend/AGENTS.md
 ```
 
-`context-audit` возвращает отчёт без изменений; `context-refresh` сначала выполняет аудит,
-исправляет однозначные механические ошибки и согласовывает спорные правила, сокращения
-и новые инварианты. Оба работают с `AGENTS.md`, учитывают вложенные инструкции и
+`context-init` создаёт отсутствующий `AGENTS.md`: собирает черновик из кода и истории, задаёт
+вопросы о мандате и запретах и записывает файл только после ответа; существующий файл не
+перезаписывает. `context-audit` возвращает отчёт без изменений; `context-refresh` сначала
+выполняет аудит, исправляет однозначные механические ошибки и согласовывает спорные правила,
+сокращения и новые инварианты. Все три работают с `AGENTS.md`, учитывают вложенные инструкции и
 `AGENTS.override.md`; без пути выбирают ближайший `AGENTS.md` от текущего каталога до корня git.
 `tooling-kit` и `review-kit` для них не требуются. Claude Code сохраняет `/context-init`,
-`/context-refresh` и `context-audit` для `CLAUDE.md`. `context-init` в Codex не переносился;
-для отсутствующего `AGENTS.md` можно использовать встроенный `/init`.
+`/context-refresh` и `context-audit` для `CLAUDE.md`.
 
-Обновление Context Kit: `codex plugin marketplace upgrade darkezar`, затем
-`codex plugin add context-kit@darkezar` и новый чат. Остальные плагины (`tooling-kit`,
-`debug-kit`, `git-kit`, `upgrade-kit`, `explain-kit`, `show-kit`, `workflow-gate`) пока
-предназначены для Claude Code.
+Остальные шесть плагинов в Codex — те же инструкции, что в Claude Code, с поправками на
+песочницу Codex и неинтерактивный `codex exec`:
+
+```text
+$tooling-kit:test backend/tests/Unit/BookingTest.php
+$tooling-kit:lint
+$tooling-kit:typecheck
+$tooling-kit:fmt только проверь
+$debug-kit:debug После отмены брони слот не освобождается
+$git-kit:git-state
+$upgrade-kit:upgrade-check
+$explain-kit:explain 14343
+$show-kit:showme Табель после выдачи, до и после
+```
+
+| Плагин | Навыки Codex |
+|---|---|
+| tooling-kit | `detect-tooling`, `test`, `lint`, `typecheck`, `fmt` |
+| debug-kit | `debug`, `git-archaeology` |
+| git-kit | `git-state`, `git-inventory` |
+| upgrade-kit | `upgrade-check` |
+| explain-kit | `explain`, `plain-language` |
+| show-kit | `showme`, `screen-capture` |
+
+Навыки, которые в Claude Code опираются на соседний плагин (`detect-stack` из review-kit,
+`detect-tooling` из tooling-kit), в Codex вызывают его, если он установлен, а без него
+находят то же по манифестам и `Makefile`. Ссылки на команды Claude (`/ship`, `/debug`,
+`/agent-full-review`) в Codex означают навыки `$review-kit:ship`, `$debug-kit:debug` и
+`$review-kit:agent-full-review`. Прогон, который упёрся в песочницу Codex (docker-сокет, сеть),
+называется причиной «не запустилось», а не результатом проверки. `fmt`, `context-init`, `showme`,
+`agent-full-review`, `apply-fixes`, `pr-comments` и `ship` вызываются только явно: Codex не
+выбирает их сам по смыслу запроса.
+
+Обновление: `codex plugin marketplace upgrade darkezar`, затем `codex plugin add <плагин>@darkezar`
+для каждого установленного плагина и новый чат.
+
+`workflow-gate` в Codex не переносится: он закрывает инструмент Workflow Claude Code (скрипт,
+который разворачивает много агентов), а в Codex такого инструмента нет. Подагенты Codex
+(`spawn_agent`) — аналог инструмента Agent, который и в Claude Code ворота не закрывают.
+
+`showme` в Codex снимает экран тем же способом — Playwright, Docker-образ или MCP-браузер, — но
+браузер, Docker и сервер подставки запускает вне песочницы, по одобрению в этой сессии; без
+одобрения показывает текстовый вывод и говорит, почему снимка нет. Приватной страницы Artifact
+в Codex нет: та же страница собирается локальным HTML-файлом, пользователю — путь к ней и
+команда скачать.
 
 ## Что набирать
 
@@ -992,7 +1041,8 @@ evil.example.net.
 ### Codex
 
 Нативный каталог Codex — `.agents/plugins/marketplace.json`. Каталоги Codex и Claude
-ссылаются на одни и те же `plugins/review-kit` и `plugins/context-kit`. Codex читает
+ссылаются на одни и те же каталоги `plugins/<плагин>`; в Codex перечислены все плагины, кроме
+`workflow-gate`. Codex читает
 `.codex-plugin/plugin.json` и навыки из `codex-skills/`, Claude Code — `.claude-plugin/plugin.json`
 и `skills/`.
 Содержимое `agents/` и картриджей стека общее и поставляется внутри пакета: внешних ссылок
@@ -1002,8 +1052,7 @@ evil.example.net.
 
 ```bash
 codex plugin marketplace add /absolute/path/to/claude-plugins
-codex plugin add review-kit@darkezar
-codex plugin add context-kit@darkezar
+codex plugin add review-kit@darkezar   # и так для каждого плагина из каталога Codex
 codex plugin list --json
 python3 -m unittest discover -s tests -v
 ```
@@ -1011,12 +1060,23 @@ python3 -m unittest discover -s tests -v
 После изменения файлов повтори установку и открой новый чат: Codex использует установленную
 копию пакета. Правила кэша Claude из следующего раздела не следует переносить на Codex.
 Синтаксис установки сверяется с [документацией OpenAI](https://developers.openai.com/plugins/build/plugins).
-Проверка через `skills/list` app-server должна показывать все 18 навыков Review Kit
-и два навыка Context Kit из установленного `codex-skills/`, без ошибок.
+Проверка через `skills/list` app-server должна показывать все 18 навыков Review Kit,
+три навыка Context Kit и навыки остальных плагинов из установленного `codex-skills/`, без ошибок.
+Без авторизации и расхода лимита список видимых модели навыков показывает
+`codex debug prompt-input 'привет'` (навыки только для явного вызова в нём не перечисляются).
 Чек-листы Review Kit из `skills/` и `agents/` остаются
 справочниками, а не дополнительными Claude-обёртками. Тест `test_codex_package.py`
-сравнивает инвентарь Review Kit с объединением `commands/` и `skills/` Claude, проверяет
-отдельный набор Context Kit, версии манифестов и ссылки внутри обоих пакетов.
+требует Codex-пакет у каждого плагина каталога, кроме явного списка `CLAUDE_ONLY`, сравнивает
+инвентарь навыков каждого пакета с объединением `commands/` и `skills/` Claude, проверяет
+версии манифестов, ссылки внутри пакетов и `$ARGUMENTS` в каждой Claude-команде.
+
+Зачем `$ARGUMENTS`. Плагин с `.codex-plugin/plugin.json` Codex считает «унаследованным»
+форматом и при установке сам переводит короткие Claude-команды из `commands/` в навыки
+`source-command-<имя>` — рядом с нашими навыками получаются дубли (проверено на Codex 0.180:
+так появлялись `tooling-kit:source-command-test` и `context-kit:source-command-context-refresh`).
+Команду с подстановкой `$ARGUMENTS` Codex не переводит, а Claude Code подставляет в неё
+аргументы, как и раньше. Поэтому в каждой команде есть строка `Аргументы: $ARGUMENTS`,
+а Codex-навыки, читающие команду, говорят брать вместо неё текст запроса.
 
 ### Claude Code
 
