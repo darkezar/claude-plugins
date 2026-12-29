@@ -13,6 +13,8 @@ CONTEXT_PLUGIN = ROOT / "plugins/context-kit"
 # Плагины каталога без пакета Codex. Новый плагин без него тест не пропустит.
 # workflow-gate закрывает инструмент Workflow Claude Code, которого в Codex нет.
 CLAUDE_ONLY = {"workflow-gate"}
+# Навыки только для Claude Code: Claude отдаёт задачу Codex, самому Codex отдавать её некому.
+CLAUDE_ONLY_SKILLS = {"codex-task"}
 
 
 def catalog_plugins():
@@ -47,6 +49,7 @@ class CodexPackageTest(unittest.TestCase):
         for plugin in codex_plugins():
             expected = {p.parent.name for p in (plugin / "skills").glob("*/SKILL.md")}
             expected.update(p.stem for p in (plugin / "commands").glob("*.md"))
+            expected -= CLAUDE_ONLY_SKILLS
             manifest = json.loads((plugin / ".codex-plugin/plugin.json").read_text())
             skills = (plugin / manifest["skills"]).resolve()
             self.assertTrue(skills.is_relative_to(plugin))
