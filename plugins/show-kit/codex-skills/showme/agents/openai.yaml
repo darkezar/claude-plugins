@@ -1,0 +1,6 @@
+interface:
+  display_name: "Показать результат"
+  short_description: "Настоящие снимки экрана и вывод кода ветки"
+
+policy:
+  allow_implicit_invocation: false

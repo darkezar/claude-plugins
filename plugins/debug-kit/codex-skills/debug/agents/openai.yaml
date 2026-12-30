@@ -1,0 +1,3 @@
+interface:
+  display_name: "Разбор бага"
+  short_description: "От симптома до причины через воспроизведение и историю"
