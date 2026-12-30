@@ -46,7 +46,7 @@ STYLE_EXTENSIONS = ('.css', '.scss', '.sass', '.less')
 
 HOSTNAME = re.compile(r'^(?:[a-z0-9_-]+(?:\.[a-z0-9_-]+)*|[0-9a-f:.]+)$')
 # Начало heredoc; конец ищется отдельно, по строкам (см. strip_heredocs).
-HEREDOC_START = re.compile(r'''<<-?[ \t]*(['"]?)(\w+)\1''')
+HEREDOC_START = re.compile(r'''(?<!<)<<-?[ \t]*(['"]?)(\w+)\1''')  # <<< — строка, не heredoc
 HEREDOC_END = re.compile(r'^[ \t]*(\w+)[ \t]*$', re.M)
 ASSIGNMENT = re.compile(r'^[A-Za-z_]\w*=')
 # Слова оболочки и обёртки перед настоящей командой (sudo -u x curl …, if curl …).
@@ -233,7 +233,12 @@ def url_host(url):
 
 
 def heredoc_spans(command):
-    """Тела heredoc: [(начало тела, начало строки-метки, конец строки-метки, метка в кавычках ли)]. Концы
+    """Тела heredoc: [(начало тела, начало строки-метки, конец строки-метки, метка в кавычках ли)]."""
+    return [span[1:] for span in heredoc_matches(command)]
+
+
+def heredoc_matches(command):
+    """Heredoc: [(начало <<, начало тела, начало строки-метки, конец строки-метки, метка в кавычках ли)]. Концы
     ищутся по заранее собранным строкам-меткам: без регулярки с [\\s\\S]*? на каждое <<, которая на тысячах
     незакрытых heredoc перебирает команду квадратично."""
     ends = {}
@@ -249,7 +254,7 @@ def heredoc_spans(command):
         if index == len(candidates):
             continue
         position = HEREDOC_END.match(command, candidates[index]).end()
-        spans.append((newline, candidates[index], position, bool(start.group(1))))
+        spans.append((start.start(), newline, candidates[index], position, bool(start.group(1))))
     return spans
 
 
@@ -1128,6 +1133,7 @@ def parse_commands(command):
     видит оба прочтения. Второе начинается с того же состояния, что и первое (каталог, стек pushd, что записано
     раньше): метки UNIT_START и UNIT_RESTART в parens (см. walk).
     """
+    command = plain_ansi_quotes(command)
     commands = parse_levels(command)
     uncommented = without_comments(command)
     extra = parse_levels(uncommented) if uncommented is not None else []
@@ -1228,6 +1234,115 @@ def without_comments(command):
         return None
     out.append(command[last:])
     return ''.join(out)
+
+
+HEREDOC_CODE_SPECIAL = re.compile(r'''[#'"\\`()]|\$[({'\[]''')  # код: вне кавычек и внутри $(…)
+HEREDOC_QUOTED_SPECIAL = re.compile(r'''["\\`]|\$[({\[]''')  # внутри "…"
+ARITHMETIC_SPECIAL = re.compile(r'''['"\\`()\]]|\$[({'\[]''')  # внутри $(( … )), (( … )), $[ … ]: # — не комментарий
+HEREDOC_REASON = (
+    'В команде есть <<МЕТКА, которое bash не считает началом heredoc: в кавычках, в комментарии, после \\, '
+    "в ${…}, `…` или арифметике (echo '<<EOF', # see <<EOF, $((1<<E))). Хук принял бы следующие строки за тело "
+    'heredoc и не проверил бы их как команды, поэтому команда отклонена. Убери <<МЕТКА из текста или '
+    'раздели команду.'
+)
+
+
+def code_scan(command, heredocs=()):
+    """Проход по коду, как его видит bash: кавычки, комментарии, ${…}, $(…), `…` и арифметика; тела heredoc
+    (heredocs — из heredoc_matches) пропускаются. Возвращает (есть ли начало heredoc не в коде: в кавычках,
+    комментарии, после \\, в ${…}, `…` или арифметике; позиции \\' внутри $'…' в коде). Проход линейный."""
+    events = sorted([(start, False, 0) for start, _, _, _, _ in heredocs]
+                    + [(newline, True, end) for _, newline, _, end, _ in heredocs])
+    escapes, position, stack, index, body_line = [], 0, [], 0, None
+    while True:
+        context = stack[-1] if stack else ''
+        special = HEREDOC_QUOTED_SPECIAL if context == '"' else BRACE_SPECIAL if context == '{' \
+            else ARITHMETIC_SPECIAL if context in ('A', 'a', '[') else HEREDOC_CODE_SPECIAL
+        # Поиск — только до следующего heredoc: на тысячах heredoc проход не квадратичный.
+        match = special.search(command, position, events[index][0] if index < len(events) else len(command))
+        if not match and index < len(events):
+            at, body, end = events[index]
+            index += 1
+            if not body and (at < position or context not in ('', '(')):
+                return True, escapes  # << в кавычках, комментарии, после \\ или в арифметике
+            if body:
+                if at < position and at != body_line:
+                    return True, escapes  # перевод строки перед телом — в кавычках или после \\
+                body_line, position = at, max(position, end)
+            continue
+        if not match:
+            return False, escapes
+        token, start, position = match.group(), match.start(), match.end()
+        if token == '\\':
+            position += 1
+        elif token == "'":
+            end = command.find("'", position)
+            position = len(command) if end < 0 else end + 1
+        elif token == "$'":
+            position = ansi_end(command, position, escapes)
+        elif token == '`':
+            position = quoted_end(command, position, BACKTICK_SPECIAL)
+        elif token == '"':
+            stack.pop() if context == '"' else stack.append('"')
+        elif token == '$(':
+            if command.startswith('(', position):
+                stack.append('A')  # $(( … ))
+                position += 1
+            else:
+                stack.append('(')
+        elif token in ('${', '$['):
+            stack.append(token[1])
+        elif token == '(':
+            if context in ('A', 'a'):
+                stack.append('a')
+            elif command.startswith('(', position) and word_start(command, start):
+                stack.append('A')  # (( … ))
+                position += 1
+            elif context == '(':
+                stack.append('(')
+        elif token == ')':
+            if context in ('(', 'a', 'A'):
+                stack.pop()
+            if context == 'A' and command.startswith(')', position):
+                position += 1
+        elif token == '}' or token == ']':
+            if context == ('{' if token == '}' else '['):
+                stack.pop()
+        elif token == '#' and word_start(command, start):
+            end = command.find('\n', start)
+            position = len(command) if end < 0 else end
+
+
+def ansi_end(text, position, escapes):
+    """Позиция после закрывающей кавычки $'…' с началом перед position; позиции \\' в ней — в escapes."""
+    while True:
+        match = ANSI_SPECIAL.search(text, position)
+        if not match:
+            return len(text)
+        if match.group() == "'":
+            return match.end()
+        if text.startswith("'", match.end()):
+            escapes.append(match.start())
+        position = match.end() + 1
+
+
+def hidden_heredoc(command):
+    """Есть ли <<МЕТКА, которое хук считает началом heredoc (heredoc_spans), а bash — нет (см. code_scan): строки
+    «тела» хук тогда не разбирает как команды — не разобрал, отказ."""
+    heredocs = heredoc_matches(command) if '<<' in command else []
+    return bool(heredocs) and code_scan(command, heredocs)[0]
+
+
+def plain_ansi_quotes(command):
+    """Команда, где \\' внутри $'…' заменено на \\x27 — то же для bash: лексер хуков (shlex) не знает $'…' и
+    закрыл бы строку на \\' (echo $'\\''; cp …; echo \\' он читал как одну строку). Текст — без тел heredoc."""
+    if "$'" not in command or "\\'" not in command:
+        return command
+    escapes, parts, last = code_scan(command)[1], [], 0
+    for position in escapes:
+        parts += [command[last:position], '\\x27']
+        last = position + 2
+    return ''.join(parts) + command[last:]
 
 
 def parse_simple(tokens):
@@ -1574,6 +1689,7 @@ ELEMENT_INDEX = re.compile(r'\[.*?\](?=\+?=)', re.S)
 # Присваивание элементу простой командой: a[k]=v, a[k]+=v — индекс (до последней «]» перед = или +=).
 ELEMENT_ASSIGNMENT = re.compile(r'[A-Za-z_]\w*(\[.*\])\+?=', re.S)
 LITERAL_SUBSTITUTION = re.compile(r'\$\(|`')
+UNCLOSED_INDEX = re.compile(r'[A-Za-z_]\w*\[[^\]]*$')  # имя[ без «]» в том же слове
 EXPANSION = re.compile(r'[$`]')
 ANSI_ESCAPE = re.compile(r'\\(?:x([0-9a-fA-F]{1,2})|([0-7]{1,3})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8}))')
 SUBSTITUTION_REASON = (
@@ -1666,6 +1782,17 @@ def unclear_element(word):
     return word.startswith('[') and not ELEMENT_INDEX.match(word)
 
 
+def unclear_assignment(words):
+    """Присваивание элементу в начале простой команды (после x=1, do, then…), где у «[» нет «]» в том же слове:
+    индекс разбит пробелами или кавычками (a[1 + $1]=x, a[ '$(…)' ]=x), где он кончается, хук не разбирает."""
+    for word in words:
+        if UNCLOSED_INDEX.match(word):
+            return True
+        if not (ELEMENT_ASSIGNMENT.match(word) or ASSIGNMENT.match(word) or word in SHELL_KEYWORDS):
+            return False
+    return False
+
+
 def assigned_indexes(words):
     """Индексы присваиваний элементам в начале простой команды: a[$1]=x, после x=1, do, then…"""
     for word in words:
@@ -1685,8 +1812,8 @@ def hidden_substitution(bash):
     элемента a=(… [k]=v …). Если bash в команде вычисляет и значения переменных — arithmetic_text, let,
     declare/typeset/local с -i или -n, [[ … ]] с TEST_ARITHMETIC, индекс с $ в слове команды из
     INDEX_COMMANDS ("a[$p"), элемента массива или присваивания элементу (a[$1]=x), элемент a=(… [1 + …]=v …)
-    с индексом, разбитым пробелами, имя переменной из подстановки (printf -v "$1", unset "$1", см.
-    variable_names) — то и любое другое слово, строка <<< или тело heredoc read/mapfile с $( или `: текст
+    и присваивание a[1 + …]=x с индексом, разбитым пробелами, имя переменной из подстановки (printf -v "$1",
+    unset "$1", см. variable_names) — то и любое другое слово, строка <<< или тело heredoc read/mapfile с $( или `: текст
     может попасть в индекс через переменную или вывод подстановки. Текст из файлов и окружения хук не видит.
     Да и тогда, когда в тексте есть [ или арифметика, а $( или ` в кавычках лексер делит грубо
     (coarse_quoted_substitution): не разобрал — отказ.
@@ -1723,7 +1850,8 @@ def hidden_substitution(bash):
         arithmetic = arithmetic or name == 'let' or (test and not TEST_ARITHMETIC.isdisjoint(simple.words)) \
             or (name in DECLARERS and any(a.startswith('-') and ('i' in a or 'n' in a) for a in args)) \
             or (indexed and has(subscript_expansion, words)) or has(subscript_expansion, elements + assigned) \
-            or (array and has(unclear_element, simple.words)) or has(EXPANSION.search, names)
+            or (array and has(unclear_element, simple.words)) or unclear_assignment(simple.words) \
+            or has(EXPANSION.search, names)
         heredoc = heredoc or (simple.heredoc and name in STDIN_READERS)
         if not (test or name in TEST_COMMANDS):
             others += words

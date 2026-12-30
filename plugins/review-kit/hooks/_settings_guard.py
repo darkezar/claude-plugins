@@ -33,11 +33,11 @@ import time
 
 from _common import (
     CONFIG_NAME, COPIERS, FILE_TOOLS, FIND_EXEC, INTERPRETERS, MARK, MAX_READ, REMOTE_TARGET, SHELL_KEYWORDS, SHELLS,
-    SUBSTITUTION_REASON, TAR_NAMES, UNIT_RESTART, UNIT_START, VALUE_OPTIONS, WRITE_HINT, BashText, OverBudget,
-    Simple, SlowRegex, TooLarge,
+    HEREDOC_REASON, SUBSTITUTION_REASON, TAR_NAMES, UNIT_RESTART, UNIT_START, VALUE_OPTIONS, WRITE_HINT, BashText,
+    OverBudget, Simple, SlowRegex, TooLarge,
     applied_edit, command_name, command_options, copy_parts, curl_outputs, edit_pairs, expand_home, expand_known,
-    file_path_of, find_exec, git_subcommand, git_toplevel, heredoc_spans, hidden_substitution, nested_script,
-    opens_case, option_values, parse_options, project_root,
+    file_path_of, find_exec, git_subcommand, git_toplevel, heredoc_spans, hidden_heredoc, hidden_substitution,
+    nested_script, opens_case, option_values, parse_options, project_root,
     read_budgeted, resolve_in, tar_extract, text_of, time_budget, unwrap, unzip_extract, walk, within, wget_outputs,
 )
 from _sed import apply_sed, perl_inplace, sed_commands, sed_reads_only, sed_script_and_files, sed_script_writes
@@ -984,6 +984,8 @@ def settings_read_only(code):
 # видно, виден текст команды.
 Content = collections.namedtuple('Content', 'kind value')
 LATER = object()  # значение ещё не считалось
+ABSENT = object()  # записи не было (см. ClaudeGuard.remember)
+PLUGIN_WORD = re.compile(r'plugin', re.I)  # без него PLUGIN_PHRASE не совпадёт
 
 
 class ClaudeGuard:
@@ -996,6 +998,7 @@ class ClaudeGuard:
         self.user_dir = os.path.realpath(expand_home('~/.claude'))
         self.homes = [d for d in (self.user_dir, self.config_dir) if d]
         self.written = {}  # путь -> Content: что команда записала раньше (для cp/mv и sed этого файла)
+        self.undo = []  # на каждое начатое первое прочтение: путь -> прежнее в written (см. remember)
         self.verdicts = []  # (решение, вид): config, dir, mask, plugin, plugin-other, plugin-text, marketplace,
         #                     switch, remove, remove-project, find, unseen, unclear, env, unmodeled, git,
         #                     git-untracked, code, case
@@ -1023,9 +1026,11 @@ class ClaudeGuard:
         try:
             for simple, cwd in walk(commands, self.cwd):
                 if UNIT_START in simple.parens:  # второй разбор текста — с начала (см. parse_commands)
-                    units.append((in_claude, previous, list(stack), dict(self.written)))
+                    units.append((in_claude, previous, list(stack)))
+                    self.undo.append({})
                 if UNIT_RESTART in simple.parens and units:
-                    in_claude, previous, stack, self.written = units.pop()
+                    in_claude, previous, stack = units.pop()
+                    self.rollback(self.undo.pop())
                 name, args = command_name(simple.words)
                 inherited = self.command(simple, name, args, cwd, in_claude, inherited if simple.piped else None)
                 if name in ('cd', 'pushd'):
@@ -1143,17 +1148,22 @@ class ClaudeGuard:
         if name not in SHELLS and name not in ('tee', 'sponge'):
             texts += [without_prints(t) for t in simple.herestrings] if python else simple.herestrings
             if simple.heredoc:
-                self.heredoc_words.setdefault(python, []).append(texts[0])
+                self.heredoc_words.setdefault(python, []).append('\n'.join(texts))
         return plugin_phrase('\n'.join(texts), self.other_plugins)
 
     def body_phrases(self):
-        """Текстовая страховка тел heredoc вместе со словами команд, которые их читают (см. phrase): один раз
-        на команду, а не на каждую простую команду с heredoc — на тысячах heredoc проход не квадратичный."""
-        for python, words in self.heredoc_words.items():
+        """Текстовая страховка тел heredoc вместе со словами и строками <<< каждой команды, которая их читает
+        (см. phrase), — как раньше, но слова разных команд не смешиваются. Тела склеиваются один раз, а
+        каждый различный текст команды судится с ними, только если в нём или в телах есть plugin: на тысячах
+        heredoc без plugin проход не квадратичный."""
+        for python, texts in self.heredoc_words.items():
             bodies = '\n'.join(without_prints(b) for b in self.bash.bodies) if python else self.bash.joined_bodies
-            found = plugin_phrase('\n'.join(words + [bodies]), self.other_plugins)
-            if found:
-                self.verdicts.append(found)
+            named = PLUGIN_WORD.search(bodies) is not None
+            for text in dict.fromkeys(texts):
+                found = plugin_phrase(text + '\n' + bodies, self.other_plugins) \
+                    if named or PLUGIN_WORD.search(text) else None
+                if found:
+                    self.verdicts.append(found)
 
     def other_plugins(self):
         """Имена известных плагинов, кроме review-kit: из каталогов плагинов, installed_plugins.json и
@@ -1245,7 +1255,22 @@ class ClaudeGuard:
                 # sed -i по обычному файлу: что выйдет, считается, только если файл потом копируют в настройки.
                 before = self.written.get(absolute, Content('files', [absolute]))
                 content = Content('sed', content.value[:2] + (before,))
-            self.written[absolute] = content
+            self.remember(absolute, content)
+
+    def remember(self, path, content):
+        """Записать в written; в первом прочтении — с прежним значением для отката: снимок written на каждый
+        скрипт с комментарием был бы квадратичным."""
+        if self.undo and path not in self.undo[-1]:
+            self.undo[-1][path] = self.written.get(path, ABSENT)
+        self.written[path] = content
+
+    def rollback(self, undo):
+        """Вернуть written к началу первого прочтения."""
+        for path, before in undo.items():
+            if before is ABSENT:
+                self.written.pop(path, None)
+            else:
+                self.written[path] = before
 
     def claude_target(self, word, absolute, in_claude):
         """Что в .claude задевает запись: config, settings, mask, dir или None.
@@ -1316,7 +1341,7 @@ class ClaudeGuard:
                 except (SlowRegex, TooLarge):
                     after = None
                 if perl_doubtful(call, commands, current, after):
-                    self.written[path] = Content('producer', ' '.join(call.scripts))
+                    self.remember(path, Content('producer', ' '.join(call.scripts)))
                     return 'ask', 'unclear'
             unseen = ' '.join(call.scripts)
         else:
@@ -1324,9 +1349,9 @@ class ClaudeGuard:
             after = text if text is None or not append else None if current is None else current + text
             unseen = self.producer_text(content)
         if after is None:
-            self.written[path] = Content('producer', unseen)
+            self.remember(path, Content('producer', unseen))
             return ('deny', 'switch') if producer_verdict(unseen) == 'deny' else ('ask', 'unseen')
-        self.written[path] = Content('text', after)
+        self.remember(path, Content('text', after))
         return settings_change(current if current is not None else '', after, protected) or (None, None)
 
     def text(self, content, seen):
@@ -2391,13 +2416,16 @@ def guard_claude(tool_name, tool_input, cwd, bash=None):
 
     Внутренний вердикт ask («не уверен») — тоже отказ: правку .claude и ~/.claude ревью не видит,
     а пропуск без человека её бы не остановил. Вид неуверенности и выход для агента — в причине.
-    Подстановку, которую bash выполнит из индекса массива или арифметики (hidden_substitution), хук не
-    судит: отказ до разбора — поэтому third_party_guard отклоняет её раньше проверки подключений.
+    Подстановку, которую bash выполнит из индекса массива или арифметики (hidden_substitution), и <<МЕТКА,
+    которое bash не считает heredoc (hidden_heredoc), хук не судит: отказ до разбора — поэтому third_party_guard
+    отклоняет такую команду раньше проверки подключений.
     """
     if tool_name == 'Bash':
         bash = bash or BashText(text_of(tool_input.get('command')))
         if hidden_substitution(bash):
             return 'deny', SUBSTITUTION_REASON
+        if hidden_heredoc(bash.command):
+            return 'deny', HEREDOC_REASON
         verdict = ClaudeGuard(bash, cwd).verdict()
     else:
         verdict = file_verdict(tool_name, tool_input, cwd)

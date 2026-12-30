@@ -72,10 +72,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from _common import (  # noqa: E402
         BLOCK_CLOSERS, BLOCK_OPENERS, COPIERS, FD_MARK, MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELLS,
-        STYLE_EXTENSIONS, SUBSTITUTION_REASON, TAR_NAMES, VALUE_OPTIONS, BashText, ancestors, block_words,
-        command_options, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of,
-        git_toplevel, hidden_substitution, in_vendor_dir, last_value, mark_descriptors, mark_known_expansions,
-        opens_case, parse_options, project_root, read_config, read_text,
+        HEREDOC_REASON, STYLE_EXTENSIONS, SUBSTITUTION_REASON, TAR_NAMES, VALUE_OPTIONS, BashText, ancestors,
+        block_words, command_options, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of,
+        git_toplevel, hidden_heredoc, hidden_substitution, in_vendor_dir, last_value, mark_descriptors,
+        mark_known_expansions, opens_case, parse_options, plain_ansi_quotes, project_root, read_config, read_text,
         run_hook, shell_script, split_operators, strip_heredocs, strip_wrappers, tar_extract, text_of,
         unzip_extract, url_host, wget_outputs, within,
     )
@@ -281,7 +281,7 @@ def events(command):
     и перевод строки после |. Шаблоны case хук не разбирает: их «(» и «)» — тоже скобки (см. BashScan.case).
     Номер дескриптора перед < или > — слово FD_MARK+номер (mark_descriptors). Фигурные скобки ({a,b},
     {1..3}) раскрываются до разбора слов, как в bash."""
-    command = strip_heredocs(mark_known_expansions(command))
+    command = plain_ansi_quotes(strip_heredocs(mark_known_expansions(command)))
     words, piped, closing = [], False, False
     for line in logical_lines(command):
         for token in tokens(expand_braces(mark_descriptors(line))):
@@ -303,10 +303,11 @@ def events(command):
 
 
 def split_redirects(words):
-    """Слова без перенаправлений, куда уходит stdout и откуда stdin ('file' | 'text' | None).
-    Номер дескриптора — слово FD_MARK+номер (см. events): 2> файл — stderr, 3< файл — не stdin.
-    >& файл (не номер и не «-») — как &> файл: stdout и stderr в файл."""
-    args, stdout, stdin, descriptor, i = [], None, None, None, 0
+    """Слова без перенаправлений, куда уходит stdout, откуда stdin ('file' | 'text' | None) и ушёл ли stdout
+    на другой дескриптор (away: >&2, 1>&2, >&-). Номер дескриптора — слово FD_MARK+номер (см. events):
+    2> файл — stderr, 3< файл — не stdin. >& файл (не номер и не «-») — как &> файл: stdout и stderr в файл.
+    Действует последнее перенаправление stdout: > f >&2 — away, >&2 > f — файл."""
+    args, stdout, stdin, away, descriptor, i = [], None, None, False, None, 0
     while i < len(words):
         word = words[i]
         following = words[i + 1] if i + 1 < len(words) else None
@@ -317,9 +318,11 @@ def split_redirects(words):
         if word in REDIRECTS or (word == '>&' and following is not None and not following.isdigit()
                                  and following != '-'):
             if descriptor in (None, '1'):
-                stdout = following
+                stdout, away = following, False
         elif word in INPUTS:
-            if descriptor not in (None, '0') or word == '>&':
+            if word == '>&' and descriptor in (None, '1') and following != '1':
+                away = True  # >&2, >&-: вывод не идёт дальше по составной команде
+            elif descriptor not in (None, '0') or word == '>&':
                 pass  # 2>&1, >&2, 3< файл
             elif word == '<':
                 stdin = 'file'
@@ -331,7 +334,7 @@ def split_redirects(words):
             continue
         descriptor = None
         i += 2
-    return args, stdout, stdin
+    return args, stdout, stdin, away
 
 
 def is_local_url(url):
@@ -452,9 +455,9 @@ class BashScan:
                 if self.subshells:
                     self.cwd, self.oldpwd, self.dir_stack = self.subshells.pop()
                 self.stream = None
-                args, stdout, _ = split_redirects(words)
+                args, stdout, _, away = split_redirects(words)
                 if self.groups[-1][0] == '(':
-                    self.close_group(None if args else stdout)
+                    self.close_group(None if args else stdout, away and not args)
                 if args:
                     self.simple_command(words, False)  # case x in x) команда, (x) команда
             else:
@@ -462,10 +465,10 @@ class BashScan:
         return self.found
 
     def simple_command(self, words, piped):
-        args, stdout, stdin = split_redirects(words)
+        args, stdout, stdin, away = split_redirects(words)
         self.settle(piped)
         if args and args[0] in BLOCK_CLOSERS:
-            self.close_group(stdout)
+            self.close_group(stdout, away)
             self.stream = None
             return
         if stdout:
@@ -485,7 +488,9 @@ class BashScan:
         name = os.path.basename(args[0])
         script = shell_script(args) if name in SHELLS else None
         if script is not None:
-            self.emit(self.nested(script, inherited), stdout)  # вывод bash -c '…' — как вывод составной
+            outputs = self.nested(script, inherited)
+            if not away:
+                self.emit(outputs, stdout)  # вывод bash -c '…' — как вывод составной
             return
         if name in COPIERS or name in TAR_NAMES or name in ('unzip', 'curl', 'wget'):
             self.case_writes.append(name)
@@ -507,7 +512,8 @@ class BashScan:
             for each in streams:
                 self.check_write(name, target, each)
         self.stream = streams[0] if len(streams) == 1 else strongest(streams)
-        self.tail = [(name, each) for each in streams] if not stdout else []
+        # >&2 внутри составной: вывод не в её файл. По конвейеру он идёт, как и раньше (cat x >&2 |& tee y).
+        self.tail = [(name, each) for each in streams] if not stdout and not away else []
 
     def settle(self, piped=False):
         """Вывод предыдущей команды, если он не ушёл дальше по конвейеру, — в вывод составной команды. Вывод
@@ -520,12 +526,12 @@ class BashScan:
             self.groups[-1] = (kind, merged(outputs, self.tail), opened, group_input)
         self.tail = []
 
-    def close_group(self, stdout):
+    def close_group(self, stdout, away=False):
         """Конец составной команды: её перенаправление (( … ) > f, done > f) пишет вывод команд внутри,
-        без него вывод уходит во внешнюю. Вход конвейера в составную (cat x | ( … )) несёт и её вывод: какая
-        команда внутри его отдаёт, хук не разбирает. Лишняя закрывающая — как вывод всего, что было до неё.
-        Файл перенаправления bash открывает до тела: путь — от каталога на начале составной, а cd внутри
-        { … } действует и дальше."""
+        без него вывод уходит во внешнюю, а с away (} >&2) — ни туда, ни туда. Вход конвейера в составную
+        (cat x | ( … )) несёт и её вывод: какая команда внутри его отдаёт, хук не разбирает. Лишняя
+        закрывающая — как вывод всего, что было до неё. Файл перенаправления bash открывает до тела: путь —
+        от каталога на начале составной, а cd внутри { … } действует и дальше."""
         inner = len(self.groups) > 1
         _, outputs, opened, group_input = self.groups.pop() if inner else self.groups[0]
         if group_input and inner:
@@ -537,7 +543,7 @@ class BashScan:
                 self.emit(outputs, stdout)
             finally:
                 self.cwd, self.oldpwd = current
-        elif inner:
+        elif inner and not away:
             self.emit(outputs, None)
 
     def emit(self, outputs, stdout):
@@ -975,10 +981,13 @@ def reason(found):
 
 
 def decide(tool_name, tool_input, cwd):
-    """Подстановка, которую bash выполнит из индекса массива или арифметики (hidden_substitution), —
-    отказ до разбора: команду внутри неё хук не видит. Иначе — находки check."""
+    """Подстановка, которую bash выполнит из индекса массива или арифметики (hidden_substitution), и <<МЕТКА,
+    которое bash не считает heredoc (hidden_heredoc), — отказ до разбора: команду внутри хук не видит. Иначе —
+    находки check."""
     if tool_name == 'Bash' and hidden_substitution(BashText(text_of(tool_input.get('command')))):
         return 'deny', SUBSTITUTION_REASON
+    if tool_name == 'Bash' and hidden_heredoc(text_of(tool_input.get('command'))):
+        return 'deny', HEREDOC_REASON
     found = check(tool_name, tool_input, cwd)
     return ('deny', reason(found)) if found else None
 
