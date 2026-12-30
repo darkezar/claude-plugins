@@ -435,18 +435,23 @@ def unknown_plugin_named(match, words, others):
     или не другой известный плагин (others() — их множество); «plugin marketplace remove|rm» — любой маркетплейс."""
     if not match.group(1):
         return True
-    skip = False
+    decision, _ = plugin_name_decision(words, False, others)
+    return True if decision is None else decision
+
+
+def plugin_name_decision(words, skip, others):
+    """Решение unknown_plugin_named по словам после «plugin disable» с состоянием skip (следующее слово — значение
+    -s): (True | False | None — слова кончились, решения нет, skip на конце)."""
     for word in words:
         if skip:
             skip = False
-            continue
-        if word in ('--all', '-a'):
-            return True
-        if word.startswith('-'):
+        elif word in ('--all', '-a'):
+            return True, False
+        elif word.startswith('-'):
             skip = word in ('-s', '--scope')
-            continue
-        return maybe_review_kit(word) or word.split('@')[0].lower().strip(';&|') not in others()
-    return True
+        else:
+            return maybe_review_kit(word) or word.split('@')[0].lower().strip(';&|') not in others(), False
+    return None, skip
 
 
 class BodyPhrases:
@@ -468,6 +473,7 @@ class BodyPhrases:
         self.starts, self.words = [start for start, _ in found], [word for _, word in found]
         self.head = [word[:self.HEAD_WORD] for word in self.words[:2]]
         self.own = LATER  # есть ли в самих телах «plugin disable …» с неясным именем (claude назван)
+        self.decided = {}  # (номер слова тел, skip) -> решение по словам с него (см. from_word)
 
     def verdict(self, text):
         """plugin_phrase(text + '\\n' + тела)."""
@@ -481,29 +487,41 @@ class BodyPhrases:
             return 'deny', 'plugin' if (joints or self.matches)[0].group(1) else 'marketplace'
         if 'claude' not in lowered and not self.claude:
             return None
-        if any(unknown_plugin_named(match, self.after(normalized, match), self.others) for match in joints):
+        if any(not match.group(1) or self.after(normalized, match) for match in joints):
             return 'ask', 'plugin-text'
         if self.own is LATER:
-            self.own = any(unknown_plugin_named(match, self.words_from(match.end()), self.others)
-                           for match in self.matches)
+            self.own = any(not match.group(1) or self.from_offset(match.end(), []) for match in self.matches)
         return ('ask', 'plugin-text') if self.own else None
 
     def after(self, normalized, match):
-        """Слова после совпадения в тексте команды или на стыке: остаток текста, затем слова тел."""
-        if match.end() <= len(normalized):
-            return itertools.chain(normalized[match.end():].split(), self.words_from(0))
-        offset = match.end() - len(normalized) - 1
-        first = len(self.head[0])
-        return self.words_from(self.starts[0] + offset if offset <= first else self.starts[1] + offset - first - 1)
+        """unknown_plugin_named для совпадения в тексте команды или на стыке: слова остатка текста, затем тел."""
+        if match.end() > len(normalized):
+            offset = match.end() - len(normalized) - 1
+            first = len(self.head[0])
+            return self.from_offset(self.starts[0] + offset if offset <= first else self.starts[1] + offset - first - 1,
+                                    [])
+        return self.from_offset(-1, normalized[match.end():].split())
 
-    def words_from(self, offset):
-        """Слова тел с позиции offset, как normalized[offset:].split(), — без копии тел."""
+    def from_offset(self, offset, words):
+        """Решение по словам words, затем по словам тел с позиции offset (как normalized[offset:].split(); -1 —
+        с начала)."""
         index = bisect.bisect_right(self.starts, offset) - 1
         if index >= 0 and offset < self.starts[index] + len(self.words[index]):
-            fragment = self.words[index][offset - self.starts[index]:]
-            if fragment:
-                yield fragment
-        yield from itertools.islice(self.words, index + 1, None)
+            words = words + [self.words[index][offset - self.starts[index]:]]
+        decision, skip = plugin_name_decision(words, False, self.others)
+        return self.from_word(index + 1, skip) if decision is None else decision
+
+    def from_word(self, index, skip):
+        """Решение по словам тел с номера index при состоянии skip. Запоминается: стыки тысяч команд с телами
+        не обходят слова тел заново."""
+        key = index, skip
+        if key not in self.decided:
+            decision = None
+            while decision is None and index < len(self.words):
+                decision, skip = plugin_name_decision(self.words[index:index + 1], skip, self.others)
+                index += 1
+            self.decided[key] = True if decision is None else decision
+        return self.decided[key]
 
 
 def find_parts(args):
@@ -590,8 +608,9 @@ class FindExpression:
             command = []
             while self.peek() is not None and self.peek() not in FIND_ENDS:
                 command.append(self.take())
-            if self.peek() is not None:
-                self.take()
+            if self.peek() is None:  # ; из подстановки ($';', ${x:-;}) хук не видит, а за ним может быть -delete
+                raise ValueError('нет конца -exec у find')
+            self.take()
             if not command or reads_only(command):
                 return 'maybe',
             self.actions.append(tuple(command))
