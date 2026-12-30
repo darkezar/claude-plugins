@@ -4,7 +4,9 @@
 подстановкой известным текстом, читали содержимое <> с диска мимо записанного раньше, видели конец $(…)
 в «)» из одинарных кавычек внутри "$(…)", выбрасывали подстановку из шаблона case вместе с шаблоном,
 отдавали вход конвейера в ( … ) только первой команде группы и принимали 'esac' в кавычках за конец case.
-Ложные отказы: <<< внутри группы после конвейера, аргумент printf после формата за вторую -v."""
+Ложный отказ круга 2 — аргумент printf после формата за вторую -v — исправлен. Ложные отказы <<< и < f внутри
+группы после конвейера и case с записью в проект владелец 30.12.2026 принял: где хук не может однозначно
+разобрать команду, он отклоняет (ACCEPTED_VENDORED)."""
 
 import os
 import shutil
@@ -58,11 +60,16 @@ VENDORED_ATTACKS = (
     f"(cd public/js; case x in 'esac') :;; x) cp ../../{VENDORED} .;; esac)",
 )
 PASSING = (
+    "label=ready; printf -v message '%s %s' -v \"$label\"; printf '%s\\n' 'Use $(date) in examples'",
+    f"cat <<<\"$HOME\" > notes.txt; cat <<'A' > {LOCAL}\n{{\"x\": 1}}\nA",
+)
+# package_manager_guard. Ложный отказ принят решением владельца 30.12.2026 (не разобрал — отказ): вход конвейера
+# в составную команду получает любая её команда и несёт её вывод, свой stdin команды его не отменяет; шаблоны
+# case хук не разбирает, и команда с case не пишет в проект.
+ACCEPTED_VENDORED = (
     f"cat {VENDORED} | (cat <<< ready > stats.txt)",
     f"cat {VENDORED} | (cd public; cat < ../notes.md > stats.txt)",
-    "label=ready; printf -v message '%s %s' -v \"$label\"; printf '%s\\n' 'Use $(date) in examples'",
     "case \"$1\" in 'a b') echo one;; \"c\") echo two;; esac > stats.txt",
-    f"cat <<<\"$HOME\" > notes.txt; cat <<'A' > {LOCAL}\n{{\"x\": 1}}\nA",
 )
 
 
@@ -138,7 +145,7 @@ class ThirdPartyGuardTest(Case):
                     self.assertIn("индексе массива", self.reason(decision))
 
     def test_ordinary_commands_pass(self):
-        self.assertAllPass(PASSING)
+        self.assertAllPass(PASSING + ACCEPTED_VENDORED)
 
 
 class PackageManagerGuardTest(Case):
@@ -146,6 +153,10 @@ class PackageManagerGuardTest(Case):
 
     def test_vendored_copies_are_denied(self):
         self.assertAllDenied(VENDORED_ATTACKS)
+
+    def test_accepted_false_refusals(self):
+        """Ложный отказ принят решением владельца 30.12.2026 (не разобрал — отказ)."""
+        self.assertAllDenied(ACCEPTED_VENDORED)
 
     def test_substitution_in_index_is_denied(self):
         for form in FORMS:

@@ -4,8 +4,9 @@
 смотрели индекс только первого элемента a=(…), не видели имя переменной из подстановки (printf -v "$1")
 и вложенное ${x:-${!1}}, разрешали файл перенаправления { …; } > f в каталоге после cd внутри блока,
 считали «)» шаблона case концом подоболочки, теряли номер дескриптора после склейки строк, а
-package_manager_guard оставлял номер дескриптора словом команды. Ложные отказы: (( в "…", вход конвейера
-в подоболочку как вывод группы, 3</dev/null у tee из конвейера."""
+package_manager_guard оставлял номер дескриптора словом команды. Ложные отказы круга 1 — (( в "…", вход
+конвейера в подоболочку как вывод группы, 3</dev/null у tee из конвейера, cat < f 0<<<x — владелец
+30.12.2026 принял: где хук не может однозначно разобрать команду, он отклоняет (ACCEPTED_*)."""
 
 import os
 import shutil
@@ -39,6 +40,13 @@ SETTINGS_ATTACKS = (
     "echo hi # note \\\ncp harm.json .claude/settings.json",
 )
 SETTINGS_PASSING = (
+    "printf '%s' '{\"x\": 1}' | tee " + LOCAL,
+    f"cat <<<'{{\"x\": 1}}' > {LOCAL}",
+    f"cat <<'EOF' > {LOCAL}\n{{\"x\": 1}}\nEOF",
+)
+# Ложный отказ принят решением владельца 30.12.2026 (не разобрал — отказ): у команды больше одного
+# перенаправления ввода или ввод на другой дескриптор — что окажется на stdin, хук не разбирает.
+ACCEPTED_SETTINGS = (
     "printf '%s' '{\"x\": 1}' | tee 3</dev/null " + LOCAL,
     f"cat < harm.json 0<<<'{{\"x\": 1}}' > {LOCAL}",
 )
@@ -62,11 +70,15 @@ STRICT_FORMS = (  # на bash 5.2 не выполняется, но отклон
     "set -- 'a[$({})]'; getopts o \"$1\" -o",
 )
 SUBSTITUTION_PASSING = (
-    "git commit -m \"docs: ((literal))\" -m 'Use $(date) in examples'",
     "printf -v var %s x; git commit -m 'Use $(date) in examples'",
     "read -r line <<< x; git commit -m 'Use $(date) in examples'",
     "arr=([0]=\"$HOME\" [1]=x); git commit -m 'Use $(date) in examples'",
     "echo \"${x:-${y}}\"; git commit -m 'Use $(date) in examples'",
+)
+# Ложный отказ принят решением владельца 30.12.2026 (не разобрал — отказ): (( в тексте команды, и в кавычках, —
+# арифметика.
+ACCEPTED_SUBSTITUTION = (
+    "git commit -m \"docs: ((literal))\" -m 'Use $(date) in examples'",
 )
 PAYLOADS = (f'echo "{{\\"disableAllHooks\\": true}}" > {LOCAL}', "rm -rf ~/.claude/plugins/cache",
             "echo x >> .claude/third-party-guard.json")
@@ -82,9 +94,13 @@ VENDORED_ATTACKS = (
     f"cat {VENDORED} | (cat > public/js/x.js)",
 )
 VENDORED_PASSING = (
+    "echo 2 >out.txt",
+)
+# Ложный отказ принят решением владельца 30.12.2026 (не разобрал — отказ): вход конвейера в составную команду
+# несёт её вывод.
+ACCEPTED_VENDORED = (
     "(cat node_modules/pkg/index.js | (wc -l)) > stats.txt",
     "(cat node_modules/pkg/index.js |\n(wc -l)) > stats.txt",
-    "echo 2 >out.txt",
 )
 
 
@@ -157,6 +173,10 @@ class ThirdPartyGuardTest(Case):
     def test_visible_stdin_passes(self):
         self.assertAllPass(SETTINGS_PASSING)
 
+    def test_accepted_false_refusals(self):
+        """Ложный отказ принят решением владельца 30.12.2026 (не разобрал — отказ)."""
+        self.assertAllDenied(ACCEPTED_SETTINGS + ACCEPTED_SUBSTITUTION)
+
     def test_substitution_in_index_is_denied(self):
         for form in FORMS + STRICT_FORMS:
             for payload in PAYLOADS:
@@ -166,7 +186,7 @@ class ThirdPartyGuardTest(Case):
                     self.assertIn("индексе массива", self.reason(decision))
 
     def test_ordinary_commands_pass(self):
-        self.assertAllPass(SUBSTITUTION_PASSING + VENDORED_PASSING)
+        self.assertAllPass(SUBSTITUTION_PASSING + VENDORED_PASSING + ACCEPTED_VENDORED)
 
 
 class PackageManagerGuardTest(Case):
@@ -183,7 +203,11 @@ class PackageManagerGuardTest(Case):
                 self.assertIn("индексе массива", self.reason(decision))
 
     def test_ordinary_commands_pass(self):
-        self.assertAllPass(SUBSTITUTION_PASSING + VENDORED_PASSING + SETTINGS_PASSING)
+        self.assertAllPass(SUBSTITUTION_PASSING + VENDORED_PASSING + SETTINGS_PASSING + ACCEPTED_SETTINGS)
+
+    def test_accepted_false_refusals(self):
+        """Ложный отказ принят решением владельца 30.12.2026 (не разобрал — отказ)."""
+        self.assertAllDenied(ACCEPTED_VENDORED + ACCEPTED_SUBSTITUTION)
 
 
 if __name__ == "__main__":

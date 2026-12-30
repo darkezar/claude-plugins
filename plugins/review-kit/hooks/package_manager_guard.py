@@ -17,6 +17,7 @@ lock; в Yii2 — asset-packagist: npm-asset/*, bower-asset/*). Тогда ве�
   - Bash: *.min.*, текст которого агент вводит сам (echo, printf, cat/tee с heredoc);
   - Bash: $(…) или `…` в кавычках там, где bash вычисляет индекс массива или арифметику
     ([[ 'a[$(…)]' -eq 0 ]], printf -v, read…): команду внутри хук не видит (_common.hidden_substitution);
+  - Bash: case, если команда пишет в проект, копирует или скачивает: шаблоны case хук не разбирает;
   - Write/Edit/MultiEdit: минифицированный бандл (*.min.js, строки длиннее ~1000 символов
     кода) или файл с лицензионной шапкой чужой библиотеки вне node_modules/vendor.
 
@@ -70,11 +71,11 @@ def _fallback(error):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from _common import (  # noqa: E402
-        BLOCK_CLOSERS, BLOCK_OPENERS, FD_MARK, MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELL_KEYWORDS, SHELLS,
-        STYLE_EXTENSIONS, SUBSTITUTION_REASON, VALUE_OPTIONS, BashText, CasePatterns, ancestors, command_options,
-        command_word, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of, git_toplevel,
-        hidden_substitution, in_vendor_dir, keyword_token, last_value, mark_descriptors, mark_known_expansions,
-        mark_quoted_keywords, parse_options, project_root, read_config, read_text,
+        BLOCK_CLOSERS, BLOCK_OPENERS, COPIERS, FD_MARK, MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELL_KEYWORDS,
+        SHELLS, STYLE_EXTENSIONS, SUBSTITUTION_REASON, TAR_NAMES, VALUE_OPTIONS, BashText, ancestors,
+        command_options, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of,
+        git_toplevel, hidden_substitution, in_vendor_dir, last_value, mark_descriptors, mark_known_expansions,
+        opens_case, parse_options, project_root, read_config, read_text,
         run_hook, shell_script, split_operators, strip_heredocs, strip_wrappers, tar_extract, text_of,
         unzip_extract, url_host, wget_outputs, within,
     )
@@ -128,6 +129,8 @@ MAX_DEPTH = 200
 # Маска сверяется со скачанным в своём каталоге; если его там больше, маска считается задевающей
 # скачанное: перебор не растёт квадратично на тысячах curl и cp с масками.
 GLOB_LIMIT = 64
+# Находка для команды с case, которая пишет, копирует или скачивает (BashScan.unparsed_case).
+CASE_FINDING = 'case: хук не разбирает шаблоны'
 
 
 # ---------- пути ----------
@@ -257,21 +260,15 @@ def shlex_tokens(line):
 def events(command):
     """Простые команды по порядку: ('cmd', слова, после | ли), ('(', [], после | ли) и (')', слова сразу
     после скобки, False) — перенаправление подоболочки ( … ) > f. Признак конвейера переходит через «(»
-    и перевод строки после |; шаблон case (x) …;;) — не скобка и не команда (CasePatterns), ключевое слово
-    в кавычках — не ключевое (mark_quoted_keywords). Номер дескриптора перед < или > — слово FD_MARK+номер
-    (mark_descriptors). Фигурные скобки ({a,b}, {1..3}) раскрываются до разбора слов, как в bash."""
+    и перевод строки после |. Шаблоны case хук не разбирает: их «(» и «)» — тоже скобки (см. BashScan.case).
+    Номер дескриптора перед < или > — слово FD_MARK+номер (mark_descriptors). Фигурные скобки ({a,b},
+    {1..3}) раскрываются до разбора слов, как в bash."""
     command = strip_heredocs(mark_known_expansions(command))
-    words, piped, closing, cases = [], False, False, CasePatterns()
+    words, piped, closing = [], False, False
     for line in logical_lines(command):
-        for token in tokens(mark_quoted_keywords(expand_braces(mark_descriptors(line)))):
-            token, quoted = keyword_token(token)
-            if cases.skips(token, words, quoted):
-                continue
+        for token in tokens(expand_braces(mark_descriptors(line))):
             if token not in SEPARATORS:
-                words.append(command_word(token, quoted, words))
-                if cases.opens(words, quoted):
-                    yield 'cmd', words, piped
-                    words, piped, closing = [], False, False
+                words.append(token)
                 continue
             if words or closing:
                 yield (')', words, False) if closing else ('cmd', words, piped)
@@ -415,9 +412,12 @@ class BashScan:
         self.unknowns = 0
         self.stream = None  # (вид, команда-источник, пути) для следующей команды конвейера
         # Вывод составных команд ( … ), { …; }, if, for, while, case: [(вид, [(команда, поток)], (каталог,
-        # прежний) на её начале, поток на её входе)], внешняя первой; tail — поток последней команды, если он
-        # не ушёл в файл (уйдёт в вывод составной).
-        self.groups, self.tail = [('', [], None, None)], None
+        # прежний) на её начале, поток на её входе)], внешняя первой; tail — потоки последней команды, если они
+        # не ушли в файл (уйдут в вывод составной).
+        self.groups, self.tail = [('', [], None, None)], []
+        # Шаблоны case хук не разбирает: есть ли в команде case и что она пишет в проект, копирует или
+        # скачивает (см. unparsed_case).
+        self.case, self.case_writes = False, []
 
     def run(self, command):
         for kind, words, piped in events(command):
@@ -448,6 +448,7 @@ class BashScan:
             self.close_group(stdout)
             self.stream = None
             return
+        self.case = self.case or opens_case(args)
         for word in args:
             if word in BLOCK_OPENERS:
                 group_input = self.stream if piped else self.groups[-1][3]
@@ -455,9 +456,9 @@ class BashScan:
             elif word not in SHELL_KEYWORDS:
                 break
         args = strip_wrappers(args)
-        # Вход конвейера в составную команду (cat x | (cd y && cat)) может прочесть любая её команда; свой
-        # stdin (cat <<< x, cat < f) его перекрывает.
-        inherited = None if stdin else self.stream if piped else self.groups[-1][3]
+        # Вход конвейера в составную команду (cat x | (cd y && cat)) получает любая её команда, и свой stdin
+        # (cat <<< x, cat < f) его не отменяет: какой из источников она прочтёт, хук не разбирает.
+        inherited = self.stream if piped else self.groups[-1][3]
         self.stream = None
         if not args:
             return
@@ -466,30 +467,41 @@ class BashScan:
         if script is not None:
             self.nested(script)
             return
+        if name in COPIERS or name in TAR_NAMES or name in ('unzip', 'curl', 'wget'):
+            self.case_writes.append(name)
         handler = self.HANDLERS.get(name)
         own = handler(self, name, args, piped or inherited is not None, stdin, inherited) if handler else None
         stream = own or self.passed_on(name, args, inherited)
+        # Свой heredoc или <<< у cat и tee — текст, который вводит агент, и после | тоже.
+        typed = ('agent', name, ()) if stdin == 'text' and name in ('cat', 'tee') else None
+        streams = [s for s in (stream, typed if typed != stream else None) if s]
         for target in ([stdout] if stdout else []) + (parse_options(args)[1] if name == 'tee' else []):
-            self.check_write(name, target, stream)
-        self.stream = stream
-        self.tail = (name, stream) if stream and not stdout else None
+            self.note_write(target)
+            for each in streams:
+                self.check_write(name, target, each)
+        self.stream = stream or typed
+        self.tail = [(name, each) for each in streams] if not stdout else []
 
     def settle(self, piped=False):
         """Вывод предыдущей команды, если он не ушёл дальше по конвейеру, — в вывод составной команды."""
-        if self.tail and not piped:
-            self.groups[-1][1].append(self.tail)
-        self.tail = None
+        if not piped:
+            self.groups[-1][1].extend(self.tail)
+        self.tail = []
 
     def close_group(self, stdout):
         """Конец составной команды: её перенаправление (( … ) > f, done > f) пишет вывод команд внутри,
-        без него вывод уходит во внешнюю. Лишняя закрывающая — как вывод всего, что было до неё. Файл
-        перенаправления bash открывает до тела: путь — от каталога на начале составной, а cd внутри { … }
-        действует и дальше."""
+        без него вывод уходит во внешнюю. Вход конвейера в составную (cat x | ( … )) несёт и её вывод: какая
+        команда внутри его отдаёт, хук не разбирает. Лишняя закрывающая — как вывод всего, что было до неё.
+        Файл перенаправления bash открывает до тела: путь — от каталога на начале составной, а cd внутри
+        { … } действует и дальше."""
         inner = len(self.groups) > 1
-        _, outputs, opened, _ = self.groups.pop() if inner else self.groups[0]
+        _, outputs, opened, group_input = self.groups.pop() if inner else self.groups[0]
+        if group_input:
+            outputs = outputs + [('( … )', group_input)]
         if stdout:
             current, (self.cwd, self.oldpwd) = (self.cwd, self.oldpwd), opened or (self.cwd, self.oldpwd)
             try:
+                self.note_write(stdout)
                 for name, stream in outputs:
                     self.check_write(name, stdout, stream)
             finally:
@@ -503,7 +515,24 @@ class BashScan:
         self.groups = [('', [], None, None)]
         self.run(script)
         self.cwd, self.oldpwd, self.dir_stack, self.subshells, self.groups = saved
-        self.stream = self.tail = None
+        self.stream, self.tail = None, []
+
+    def note_write(self, target):
+        """Запомнить цель записи в проекте или в неизвестном каталоге — для отказа при case. Временные
+        каталоги (/tmp, /dev/null…) вне проекта не в счёт."""
+        absolute = self.target(target) if target else None
+        if absolute and (is_unknown(absolute)
+                         or in_project(absolute, self.root_of(absolute), self.session_root, self.zones)):
+            self.case_writes.append(target)
+
+    def unparsed_case(self):
+        """Находка, если в команде есть case и она пишет в проект, копирует или скачивает:
+        шаблоны case хук не разбирает (их «(» и «)» — тоже скобки подоболочки), откуда берётся записанное,
+        не видно."""
+        if not self.case or not self.case_writes:
+            return []
+        shown = list(dict.fromkeys(self.case_writes))
+        return [(CASE_FINDING, ', '.join(shown[:5]) + (' …' if len(shown) > 5 else ''))]
 
     @staticmethod
     def passed_on(name, args, inherited):
@@ -865,7 +894,9 @@ def file_findings(tool_name, tool_input, cwd):
 
 def check(tool_name, tool_input, cwd):
     if tool_name == 'Bash':
-        return BashScan(os.path.realpath(cwd)).run(text_of(tool_input.get('command')))
+        scan = BashScan(os.path.realpath(cwd))
+        found = scan.run(text_of(tool_input.get('command')))
+        return found + scan.unparsed_case()
     if tool_name in ('Write', 'Edit', 'MultiEdit'):
         return file_findings(tool_name, tool_input, cwd)
     return []
@@ -873,6 +904,13 @@ def check(tool_name, tool_input, cwd):
 
 def reason(found):
     lines = '\n'.join(f'  - {kind}: {where}' for kind, where in found[:5])
+    if all(kind == CASE_FINDING for kind, _ in found):
+        return (
+            'В команде есть case, и она пишет в проект, копирует или скачивает:\n' + lines + '\n\n'
+            'Шаблоны case хук не разбирает (их «(» и «)» лексер принимает за скобки подоболочки), поэтому '
+            'не видит, не кладёт ли команда в проект сторонний код в обход npm или composer, и отклоняет её. '
+            'Запиши проверку без case (if, [[ … ]]) или вынеси запись, копию и загрузку в отдельную команду.'
+        )
     return (
         'Действие кладёт сторонний код в репозиторий в обход пакетного менеджера:\n' + lines + '\n\n'
         'Библиотеки, шрифты и SDK подключаются только через npm или composer. У скачанного или '
