@@ -33,9 +33,10 @@ import time
 
 from _common import (
     CONFIG_NAME, COPIERS, FILE_TOOLS, FIND_EXEC, INTERPRETERS, MARK, MAX_READ, REMOTE_TARGET, SHELL_KEYWORDS, SHELLS,
-    TAR_NAMES, VALUE_OPTIONS, WRITE_HINT, BashText, OverBudget, Simple, SlowRegex, TooLarge, applied_edit,
-    command_name, command_options, copy_parts, curl_outputs, edit_pairs, expand_home, expand_known, file_path_of,
-    find_exec, git_subcommand, git_toplevel, nested_script, option_values, parse_options, project_root,
+    SUBSTITUTION_REASON, TAR_NAMES, VALUE_OPTIONS, WRITE_HINT, BashText, OverBudget, Simple, SlowRegex, TooLarge,
+    applied_edit, command_name, command_options, copy_parts, curl_outputs, edit_pairs, expand_home, expand_known,
+    file_path_of, find_exec, git_subcommand, git_toplevel, heredoc_spans, hidden_substitution, nested_script,
+    opens_case, option_values, parse_options, project_root,
     read_budgeted, resolve_in, tar_extract, text_of, time_budget, unwrap, unzip_extract, walk, within, wget_outputs,
 )
 from _sed import apply_sed, perl_inplace, sed_commands, sed_reads_only, sed_script_and_files, sed_script_writes
@@ -979,6 +980,7 @@ def settings_read_only(code):
 # ('sed', (вызов sed, команды[, что было в файле до sed])), ('producer', текст команды) — содержимое не
 # видно, виден текст команды.
 Content = collections.namedtuple('Content', 'kind value')
+LATER = object()  # значение ещё не считалось
 
 
 class ClaudeGuard:
@@ -993,18 +995,23 @@ class ClaudeGuard:
         self.written = {}  # путь -> Content: что команда записала раньше (для cp/mv и sed этого файла)
         self.verdicts = []  # (решение, вид): config, dir, mask, plugin, plugin-other, plugin-text, marketplace,
         #                     switch, remove, remove-project, find, unseen, unclear, env, unmodeled, git,
-        #                     git-untracked, code
+        #                     git-untracked, code, case
         self.guarded = None  # настройки, где сейчас включён review-kit: путь -> ключи
         self.others = None  # имена других известных плагинов (для текстовой страховки)
+        self.heredoc_body = LATER  # тело единственного heredoc или None (см. lone_heredoc)
 
     def verdict(self):
         commands = self.bash.with_shell_bodies
         lowered = self.bash.command.lower()
         vocabulary = ' '.join(w for c in commands for w in c.words + c.outputs + c.inputs + c.herestrings).lower()
-        if not any(word in lowered or word in vocabulary for word in KEYWORDS) \
-                and not any(command_name(c.words)[0] in TOUCHING for c in commands) \
-                and not inside_claude_dir(self.cwd) and not any(within(self.cwd, home) for home in self.homes):
+        named = any(word in lowered or word in vocabulary for word in KEYWORDS) \
+            or inside_claude_dir(self.cwd) or any(within(self.cwd, home) for home in self.homes)
+        if not named and not any(command_name(c.words)[0] in TOUCHING for c in commands):
             return None  # ни .claude, ни настроек, ни плагинов, ни удаления, ни файла исключений
+        # Шаблоны case хук не разбирает: их «)» лексер принимает за конец подоболочки. Не разобрал — отказ,
+        # если команда называет защищаемое.
+        if named and any(opens_case(c.words) for c in commands):
+            self.verdicts.append(('ask', 'case'))
         if (CONFIG_NAME in lowered or CONFIG_NAME in vocabulary) \
                 and not all(reads_only(c.words) and not c.outputs for c in commands):
             self.verdicts.append(('deny', 'config'))
@@ -1040,13 +1047,16 @@ class ClaudeGuard:
         stdin = Content('text', '\n'.join(self.bash.bodies)) if simple.heredoc \
             else Content('text', '\n'.join(simple.herestrings)) if simple.herestrings \
             else files_content(simple.inputs, cwd) if simple.inputs else inherited
-        output = self.output(name, args, stdin, simple, cwd)
+        # Что окажется на stdin, видно только в простых случаях (stdin). Коду интерпретатора — все тела и
+        # строки, как раньше (python3 /dev/fd/3 3<<EOF).
+        passed = self.stdin(simple, cwd, inherited)
+        output = self.output(name, args, passed, simple, cwd)
         for target in simple.outputs:
             content = Content('producer', 'stderr') if target in simple.streams else output
             self.write(target, cwd, in_claude, content, append=target in simple.appends)
         if name in ('tee', 'sponge'):
             for target in parse_options([name] + args)[1]:
-                self.write(target, cwd, in_claude, stdin or Content('producer', name), append='-a' in args)
+                self.write(target, cwd, in_claude, passed or Content('producer', name), append='-a' in args)
         elif name in INPLACE_EDITORS and inplace_flag(args):
             self.inplace(name, args, cwd, in_claude)
         elif name in COPIERS:
@@ -1078,6 +1088,36 @@ class ClaudeGuard:
             self.interpreter(name, args, stdin, cwd, in_claude)
         self.unmodeled(simple, name, args, cwd)
         return output
+
+    def stdin(self, simple, cwd, inherited):
+        """Content на stdin команды. Перенаправлений ввода нет — inherited (конвейер). Иначе содержимое
+        видно, только если перенаправление ввода у команды одно среди всех дескрипторов и это < файл, строка
+        <<< без $ и ` или heredoc — единственный в команде, с меткой в кавычках или без $ и ` в теле. Что
+        хук не разбирает — несколько источников (cat 0<<<x < f), ввод на другой дескриптор (3< f, 3<<<x),
+        <>, <&, 0>x, — не видно (producer): не разобрал — отказ."""
+        if not simple.sources:
+            return inherited
+        descriptor, operator, word = simple.sources[0]
+        if len(simple.sources) > 1 or descriptor not in (None, '0'):
+            return Content('producer', 'stdin')
+        if operator == '<':
+            return files_content([word], cwd)
+        if operator == '<<<':
+            return Content('producer' if UNKNOWN_PART.search(word) else 'text', word)
+        if operator == '<<':
+            body = self.lone_heredoc()
+            return Content('producer', '\n'.join(self.bash.bodies)) if body is None else Content('text', body)
+        return Content('producer', 'stdin')
+
+    def lone_heredoc(self):
+        """Тело heredoc, если он в команде один и bash его текст не раскрывает (метка в кавычках или нет $ и
+        `), иначе None. Считается один раз на команду: на тысячах heredoc проход не квадратичный."""
+        if self.heredoc_body is LATER:
+            bodies, self.heredoc_body = self.bash.bodies, None
+            if len(bodies) == 1 and sum(c.heredoc for c in self.bash.with_shell_bodies) == 1:
+                quoted = heredoc_spans(self.bash.command)[0][3]
+                self.heredoc_body = bodies[0] if quoted or not UNKNOWN_PART.search(bodies[0]) else None
+        return self.heredoc_body
 
     def phrase(self, simple, name, args):
         """Текстовая страховка (см. plugin_phrase) для простой команды, которую хук не узнал как Claude
@@ -1476,7 +1516,7 @@ class ClaudeGuard:
         """find … -exec команда {} на охраняемом path: та же команда с path вместо {}."""
         words = [word.replace('{}', path) for word in command]
         name, args = command_name(words)
-        self.command(Simple(words, [], [], [], [], False, False, [], ''), name, args, cwd, in_claude, None)
+        self.command(Simple(words, [], [], [], [], False, False, [], '', []), name, args, cwd, in_claude, None)
 
     def guarded_under(self, start):
         """({путь: вид} охраняемого в start или самого start, переполнение ли перечня review-kit)."""
@@ -2299,12 +2339,18 @@ CODE_REASON = (
     'настройках, и отклоняет команду. Правку настроек делай через Write или Edit — их хук проверяет '
     'целиком; если код пишет только текст (описание PR, документацию), запиши его файлом через Write.'
 )
+CASE_REASON = (
+    'В команде есть case, а она называет .claude, настройки Claude Code, плагины или файл исключений: шаблоны '
+    'case хук не разбирает (их «)» и «(» лексер принимает за скобки подоболочки, и каталог и цели записей '
+    'становятся неясны), поэтому команда отклонена. Запиши проверку без case (if, [[ … ]]) или вынеси '
+    'действие с этими файлами в отдельную команду; правку настроек делай через Write или Edit.'
+)
 REASONS = {'dir': DIR_REASON, 'mask': MASK_REASON, 'switch': SWITCH_REASON, 'unclear': SWITCH_ASK_REASON,
            'unseen': UNSEEN_REASON, 'plugin': PLUGIN_REASON, 'plugin-other': PLUGIN_ASK_REASON,
            'marketplace': MARKETPLACE_REASON, 'remove': REMOVE_REASON, 'remove-unseen': REMOVE_ASK_REASON,
            'remove-project': REMOVE_PROJECT_REASON, 'find': FIND_REASON, 'plugin-text': PLUGIN_TEXT_REASON,
            'env': ENV_REASON, 'unmodeled': UNMODELED_REASON, 'git': GIT_REASON,
-           'git-untracked': GIT_UNTRACKED_REASON, 'code': CODE_REASON}
+           'git-untracked': GIT_UNTRACKED_REASON, 'code': CODE_REASON, 'case': CASE_REASON}
 
 
 def guard_claude(tool_name, tool_input, cwd, bash=None):
@@ -2312,9 +2358,13 @@ def guard_claude(tool_name, tool_input, cwd, bash=None):
 
     Внутренний вердикт ask («не уверен») — тоже отказ: правку .claude и ~/.claude ревью не видит,
     а пропуск без человека её бы не остановил. Вид неуверенности и выход для агента — в причине.
+    Подстановку, которую bash выполнит из индекса массива или арифметики (hidden_substitution), хук не
+    судит: отказ до разбора — поэтому third_party_guard отклоняет её раньше проверки подключений.
     """
     if tool_name == 'Bash':
         bash = bash or BashText(text_of(tool_input.get('command')))
+        if hidden_substitution(bash):
+            return 'deny', SUBSTITUTION_REASON
         verdict = ClaudeGuard(bash, cwd).verdict()
     else:
         verdict = file_verdict(tool_name, tool_input, cwd)

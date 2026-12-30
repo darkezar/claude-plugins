@@ -3,7 +3,8 @@
 Каркас PreToolUse (вход, решение, вывод, бюджет времени), корень проекта и файл исключений,
 чтение файлов, применение Edit/MultiEdit, разбор адресов, таблица опций команд и их разбор (curl,
 wget, cp, tar, unzip, git), обёртки (sudo, timeout, xargs…), bash -c и eval, известные подстановки
-($(pwd), $PWD, $HOME…), лексер Bash для third_party_guard и защиты настроек.
+($(pwd), $PWD, $HOME…), лексер Bash для third_party_guard и защиты настроек, отказ обоих хуков для
+подстановки, которую bash выполнит из индекса массива или арифметики (hidden_substitution).
 
 Модуль лежит рядом с хуками: hooks.json запускает python3 <каталог>/<хук>.py, и каталог скрипта
 уже в sys.path. Если модуль не загрузился, хук пропускает действие с причиной для агента и
@@ -50,6 +51,9 @@ HEREDOC_END = re.compile(r'^[ \t]*(\w+)[ \t]*$', re.M)
 ASSIGNMENT = re.compile(r'^[A-Za-z_]\w*=')
 # Слова оболочки и обёртки перед настоящей командой (sudo -u x curl …, if curl …).
 SHELL_KEYWORDS = {'do', 'then', 'else', 'elif', '!', '{', 'if', 'while', 'until'}
+# Составные команды: начало (первым словом, после SHELL_KEYWORDS), конец — первым словом.
+BLOCK_OPENERS = frozenset({'{', 'if', 'for', 'while', 'until', 'case', 'select'})
+BLOCK_CLOSERS = frozenset({'}', 'fi', 'done', 'esac'})
 COMMAND_WRAPPERS = {'sudo', 'doas', 'command', 'builtin', 'nohup', 'exec', 'time', 'env', 'nice', 'stdbuf'}
 COPIERS = {'mv', 'cp', 'rsync', 'ln', 'install'}
 TAR_NAMES = {'tar', 'bsdtar', 'gtar'}
@@ -229,9 +233,9 @@ def url_host(url):
 
 
 def heredoc_spans(command):
-    """Тела heredoc: [(начало тела, конец строки-метки)]. Концы ищутся по заранее собранным
-    строкам-меткам: без регулярки с [\\s\\S]*? на каждое <<, которая на тысячах незакрытых heredoc
-    перебирает команду квадратично."""
+    """Тела heredoc: [(начало тела, начало строки-метки, конец строки-метки, метка в кавычках ли)]. Концы
+    ищутся по заранее собранным строкам-меткам: без регулярки с [\\s\\S]*? на каждое <<, которая на тысячах
+    незакрытых heredoc перебирает команду квадратично."""
     ends = {}
     for match in HEREDOC_END.finditer(command):
         ends.setdefault(match.group(1), []).append(match.start())
@@ -245,14 +249,14 @@ def heredoc_spans(command):
         if index == len(candidates):
             continue
         position = HEREDOC_END.match(command, candidates[index]).end()
-        spans.append((newline, candidates[index], position))
+        spans.append((newline, candidates[index], position, bool(start.group(1))))
     return spans
 
 
 def strip_heredocs(command):
     """Команда без тел heredoc: остаётся строка с <<МЕТКА, тело и строка с меткой убираются."""
     parts, position = [], 0
-    for newline, _, end in heredoc_spans(command):
+    for newline, _, end, _ in heredoc_spans(command):
         parts.append(command[position:newline])
         position = end
     parts.append(command[position:])
@@ -261,7 +265,7 @@ def strip_heredocs(command):
 
 def heredoc_bodies(command):
     """Тексты тел heredoc по порядку."""
-    return [command[newline + 1:body_end] for newline, body_end, _ in heredoc_spans(command)]
+    return [command[newline + 1:body_end] for newline, body_end, _, _ in heredoc_spans(command)]
 
 
 # ---------- вход инструментов ----------
@@ -786,10 +790,20 @@ FILE_REDIRECTS = {'>', '>>', '>|', '&>', '&>>', '<>', '>&'}
 
 
 SHELLS = {'bash', 'sh', 'zsh', 'dash', 'ksh'}
-# Простая команда: слова без перенаправлений; куда пишут > и т. п.; что читают через <; куда
-# идёт не stdout (2> файл); куда дописывают (>>); после | ли; есть ли heredoc; строки <<<;
-# скобки подоболочки перед ней.
-Simple = collections.namedtuple('Simple', 'words outputs inputs streams appends piped heredoc herestrings parens')
+# Простая команда: слова без перенаправлений; куда пишут > и т. п.; что читают через < (на любой
+# дескриптор); куда идёт не stdout (2> файл); куда дописывают (>>); после | ли; сколько в ней heredoc
+# (<<, на любой дескриптор); строки <<<; скобки подоболочки перед ней; sources — все перенаправления ввода
+# любого дескриптора по порядку: (номер или None, оператор, слово) для <, <<, <<<, <&, <> и для записи
+# в дескриптор 0 (0>x). Какой из них окажется на stdin, хук не выбирает (см. ClaudeGuard.stdin).
+Simple = collections.namedtuple('Simple', 'words outputs inputs streams appends piped heredoc herestrings parens '
+                                          'sources')
+# Номер дескриптора перед < или > (2>x, 3<&0): отдельное слово FD_MARK+номер (см. mark_descriptors).
+FD_MARK = '\x01'
+DESCRIPTOR_HINT = re.compile(r'\d[<>]')
+CONTINUATION = '\\\n'
+# Перенаправление после составной команды ( … ) > f пишет её вывод: слово вместо пустой команды,
+# содержимое такой записи не видно.
+COMPOUND_OUTPUT = ')'
 
 
 def hide_substitutions(command):
@@ -823,6 +837,65 @@ def hide_substitutions(command):
             out.append(char)
         i += 1
     return ''.join(out), inner
+
+
+def mark_descriptors(command):
+    """Текст, где номер дескриптора перед < или > (2>/dev/null, 3>&1, 7>x.log) — слово FD_MARK+номер.
+
+    Как в bash: только цифры вне кавычек вплотную перед < или >, в начале слова (в начале текста,
+    после пробела или ;&|()) и не цель другого перенаправления. a2>x, '2'>x, \\2>x, x=2>y и 2 >x —
+    слово команды. Склейку строк (\\ и перевод строки) вне одинарных кавычек bash убирает до разбора
+    слов: убирается и здесь. В строке, где может начаться комментарий (# в начале слова), \\ остаётся
+    без склейки: перевод строки сохраняется, и следующая строка — отдельная команда. Свои FD_MARK из
+    текста убираются: подделать номер ими нельзя.
+    """
+    command = command.replace(FD_MARK, '')
+    if not DESCRIPTOR_HINT.search(command) and CONTINUATION not in command:
+        return command
+    out, i, size, quote, comment = [], 0, len(command), None, False
+    boundary, redirected = True, False  # начало слова; после < или > (и > &) без слова между
+    while i < size:
+        char = command[i]
+        if quote != "'" and command.startswith(CONTINUATION, i):
+            if comment and not quote:
+                out.append('\n')
+                comment, boundary, redirected = False, True, False
+            i += 2
+            continue
+        if not quote:
+            comment = (comment or (char == '#' and boundary)) and char != '\n'
+        if quote:
+            quote = None if char == quote else quote
+            if char == '\\' and quote == '"' and i + 1 < size:
+                out.append(char)
+                i += 1
+                char = command[i]
+        elif char == '\\' and i + 1 < size:
+            out.append(command[i:i + 2])
+            i, boundary, redirected = i + 2, False, False
+            continue
+        elif char in '\'"':
+            quote, boundary, redirected = char, False, False
+        elif char.isdigit() and boundary and not redirected:
+            end = i
+            while end < size and command[end].isdigit():
+                end += 1
+            if end < size and command[end] in '<>':
+                out.append(FD_MARK + command[i:end] + ' ')
+                i, boundary = end, False
+                continue
+            boundary = False
+        elif char in ' \t\r\n;|()':
+            boundary, redirected = True, redirected and char in ' \t\r'
+        elif char in '<>':
+            boundary, redirected = True, True
+        elif char == '&':
+            boundary, redirected = True, out[-1:] in (['<'], ['>'])
+        else:
+            boundary, redirected = False, False
+        out.append(char)
+        i += 1
+    return ''.join(out)
 
 
 def substitution_end(command, position):
@@ -996,23 +1069,39 @@ def expand_braces(command):
     return ''.join(out)
 
 
+def shlex_words(command):
+    """Слова shlex с кавычками, как у bash; незакрытая кавычка — None."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=SHELL_PUNCTUATION)
+    lexer.whitespace = ' \t\r'
+    lexer.whitespace_split = True
+    lexer.commenters = ''
+    try:
+        return list(lexer)
+    except ValueError:
+        return None
+
+
+def coarse_quoted_substitution(command):
+    """Есть ли на каком-то уровне подстановок $( или ` в кавычках там, где лексер делит слова грубо (незакрытая
+    кавычка, в том числе после #: x 'a[$(cmd)]' #'). Слово с ними тогда режется, и hidden_substitution его не
+    видит: не разобрал — отказ."""
+    text = command
+    while text:
+        text, inner = hide_substitutions(text)
+        if LITERAL_SUBSTITUTION.search(text) and shlex_words(text) is None:
+            return True
+        text = '\n'.join(inner)
+    return False
+
+
 def shell_words(command):
     """Слова и операторы оболочки; кавычки сняты. Незакрытая кавычка — грубое деление.
 
     Без кавычек и обратной косой черты shlex не нужен: те же слова даёт регулярка, а shlex на
     длинной команде медленный (~5 мкс на символ).
     """
-    if not re.search(r'["\'\\]', command):
-        raw = PLAIN_WORDS.findall(command)
-    else:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=SHELL_PUNCTUATION)
-        lexer.whitespace = ' \t\r'
-        lexer.whitespace_split = True
-        lexer.commenters = ''
-        try:
-            raw = list(lexer)
-        except ValueError:
-            raw = PLAIN_WORDS.findall(command)
+    raw = None if not re.search(r'["\'\\]', command) else shlex_words(command)
+    raw = PLAIN_WORDS.findall(command) if raw is None else raw
     result = []
     for token in raw:
         if token and set(token) <= set(SHELL_PUNCTUATION):
@@ -1026,51 +1115,78 @@ def parse_commands(command):
     """Простые команды (Simple) по порядку; команды из подстановок $(…) — после внешних.
 
     > /dev/null, 2>&1 и >&2 — не запись в файл. 2> файл — тоже запись (для защиты .claude), но
-    не текст команды. Фигурные скобки ({a,b}, {1..3}) раскрываются до разбора слов.
+    не текст команды; номер дескриптора перед < или > — не слово команды (mark_descriptors).
+    Перенаправление после ( … ) — запись вывода подоболочки: её команда — слово COMPOUND_OUTPUT.
+    Фигурные скобки ({a,b}, {1..3}) раскрываются до разбора слов.
     """
     commands, text = [], command
     while text:  # уровень вложенности за проход: лексер запускается по разу на уровень
         text, inner = hide_substitutions(text)
-        commands += parse_simple(shell_words(expand_braces(text)))
+        commands += parse_simple(shell_words(expand_braces(mark_descriptors(text))))
         text = '\n'.join(inner)
     return commands
 
 
 def parse_simple(tokens):
-    commands, parens, piped = [], '', False
+    commands, parens, piped, closed = [], '', False, False
     words, outputs, inputs, streams, appends, herestrings, heredoc = [], [], [], [], [], [], False
+    descriptor, sources = None, []  # номер перед следующим < или > ('2' из 002>); перенаправления ввода
     i = 0
     while i <= len(tokens):
         token = tokens[i] if i < len(tokens) else ';'
         following = tokens[i + 1] if i + 1 < len(tokens) else ''
+        if token[:1] == FD_MARK and token[1:].isdigit():
+            descriptor = token[1:].lstrip('0') or '0'
+            i += 1
+            continue
         if token in COMMAND_SEPARATORS:
             if words or outputs or inputs:
-                commands.append(Simple(words, outputs, inputs, streams, appends, piped, heredoc, herestrings, parens))
+                commands.append(Simple(words, outputs, inputs, streams, appends, piped, heredoc, herestrings, parens,
+                                       sources))
                 parens = ''
             if words or outputs or inputs or token in '()':
                 piped = token in ('|', '|&')
             if token in '()':
                 parens += token
+            closed = token == ')'
             words, outputs, inputs, streams, appends, herestrings, heredoc = [], [], [], [], [], [], False
+            sources = []
         elif token in FILE_REDIRECTS:
             if not (token == '>&' and (following.isdigit() or following == '-')) and following != '/dev/null':
                 outputs.append(following)
                 if token in ('>>', '&>>'):
                     appends.append(following)
-                if words and len(words[-1]) == 1 and words[-1] in '023456789':
+                if descriptor not in (None, '1'):
                     streams.append(following)  # 2> файл: туда пишет не команда, а её ошибки
+                if closed and not words:
+                    words.append(COMPOUND_OUTPUT)
+            if token == '<>' or descriptor == '0':
+                sources.append((descriptor, token, following))  # <> читают и пишут; 0>x, 0>&1
             i += 1
         elif token in ('<', '<<', '<<<', '<&'):
             if token == '<':
                 inputs.append(following)
-            heredoc = heredoc or token == '<<'
+            heredoc += token == '<<'
             if token == '<<<':
                 herestrings.append(following)
+            sources.append((descriptor, token, following))
             i += 1
         else:
             words.append(token)
+        descriptor = None
         i += 1
     return commands
+
+
+def opens_case(words):
+    """Слова простой команды начинают case (и после then, do, {…): шаблоны case хук не разбирает — их «)»
+    и «(» лексер принимает за скобки подоболочки, поэтому разбор такой команды неясен."""
+    for word in words:
+        if word == 'case':
+            return True
+        if word not in SHELL_KEYWORDS:
+            return False
+    return False
 
 
 # Обёртки перед настоящей командой: сколько позиционных аргументов пропустить (timeout 60 …).
@@ -1224,15 +1340,26 @@ def walk(commands, cwd):
     """(простая команда, каталог, в котором она выполняется) по порядку.
 
     cd, pushd/popd и подоболочка ( … ) меняют каталог. Каталог None — неизвестен: cd "$X",
-    cd - без известного прежнего.
+    cd - без известного прежнего. Конец составной команды ({ …; } > f, fi > f, done > f, esac > f)
+    выполняется в каталоге её начала: файл перенаправления bash открывает до тела, а cd внутри
+    { … } действует дальше.
     """
-    oldpwd, stack, saved = None, [], []
+    oldpwd, stack, saved, blocks = None, [], [], []
     for simple in commands:
         for paren in simple.parens:
             if paren == '(':
-                saved.append((cwd, oldpwd, list(stack)))
+                saved.append((cwd, oldpwd, list(stack), len(blocks)))
             elif saved:
-                cwd, oldpwd, stack = saved.pop()
+                cwd, oldpwd, stack, opened = saved.pop()
+                del blocks[opened:]
+        if simple.words[:1] and simple.words[0] in BLOCK_CLOSERS:
+            yield simple, blocks.pop() if blocks else cwd
+            continue
+        for word in simple.words:
+            if word in BLOCK_OPENERS:
+                blocks.append(cwd)
+            elif word not in SHELL_KEYWORDS:
+                break
         yield simple, cwd
         name, args = command_name(simple.words)
         operands = [a for a in args if a == '-' or not a.startswith(('-', '+'))]
@@ -1294,3 +1421,170 @@ class BashText:
             return self.commands
         return self.commands + [c for body in self.bodies
                                 for c in with_nested(parse_commands(mark_known_expansions(body)))]
+
+
+# ---------- подстановка, которую bash выполнит из текста в кавычках ----------
+# Индекс массива bash вычисляет арифметически и раскрывает в нём $(…) и `…` даже из текста в одинарных
+# кавычках: [[ 'a[$(cmd)]' -eq 0 ]], test -v, printf -v, read, let, declare, unset, (( … )), a['$(cmd)']=1,
+# ${a['$(cmd)']}. Так же он вычисляет значение переменной, попавшей в арифметику ([[ $x -eq 0 ]], $((x)),
+# ${!x}), а ${x@P} раскрывает значение как приглашение. Лексер видит там строку, а не команду; разбирать
+# это хук не берётся: такая команда — отказ (hidden_substitution).
+
+# Команды, которые вычисляют индекс в своих словах (bash 5.2: [ и test — с -v, printf — с -v). export,
+# readonly, mapfile, readarray и getopts на 5.2 индекс не вычисляют, но берут имя переменной — строже.
+INDEX_COMMANDS = frozenset({'[[', '[', 'test', 'let', 'declare', 'typeset', 'local', 'readonly', 'export',
+                            'unset', 'read', 'mapfile', 'readarray', 'wait', 'getopts'})
+# Где bash вычисляет и значения переменных (см. hidden_substitution), в команде подозрителен любой текст с $(
+# или ` — кроме слов самих [[, [ и test: [[ $x == '$(foo)' ]] — сравнение строк.
+DECLARERS = frozenset({'declare', 'typeset', 'local'})  # с -i или -n значения дальше вычисляются
+STDIN_READERS = frozenset({'read', 'mapfile', 'readarray'})  # тело heredoc — значение переменной
+TEST_COMMANDS = frozenset({'[[', '[', 'test'})
+TEST_ARITHMETIC = frozenset({'-eq', '-ne', '-lt', '-le', '-gt', '-ge', '-v'})  # [[ … ]] с ними — арифметика
+# Тело ${…} с арифметикой или раскрытием значения: ${a[…]}, ${#a[…]}, ${!x}, ${s:offset}, ${x@P}
+# (${x:-y}, ${x:=y}, ${x:+y}, ${x:?y} — не арифметика).
+PARAMETER_ARITHMETIC = re.compile(r'!|[^:]*\[|#?\w+:(?![-=+?])|.*@P$', re.S)
+UNESCAPED_BRACKET = re.compile(r'(?<!\\)\[')
+# Опции со значением у команд, которые берут имя переменной: (буквы со значением, буквы, чьё значение — имя).
+NAME_OPTIONS = {'read': ('adinNptu', 'a'), 'mapfile': ('dnOsuCc', ''), 'readarray': ('dnOsuCc', ''),
+                'printf': ('v', 'v'), 'wait': ('p', 'p')}
+# Присваивание массиву целиком: a=(…), a+=(…), declare -a a=(…) — слово перед «(».
+ARRAY_ASSIGNMENT = re.compile(r'^[A-Za-z_]\w*\+?=$')
+ELEMENT_INDEX = re.compile(r'\[.*?\](?=\+?=)', re.S)
+LITERAL_SUBSTITUTION = re.compile(r'\$\(|`')
+EXPANSION = re.compile(r'[$`]')
+ANSI_ESCAPE = re.compile(r'\\(?:x([0-9a-fA-F]{1,2})|([0-7]{1,3})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8}))')
+SUBSTITUTION_REASON = (
+    'В команде есть $(…) или `…` в кавычках там, где bash вычисляет индекс массива или арифметику '
+    "([[ 'a[$(…)]' -eq 0 ]], test -v, printf -v, read, let, declare, unset, (( … )), $(( … )), a['$(…)']=1, "
+    '${a[…]}, переменная со значением a[$(…)] в арифметике, ${x@P}): bash выполнит подстановку в индексе '
+    'массива, а хук её не судит, поэтому команда отклонена. Запиши действие явной командой, без подстановки '
+    'внутри индекса или арифметики.'
+)
+
+
+def ansi_decoded(word):
+    """Слово, где \\xHH, \\nnn, \\uHHHH и \\UHHHHHHHH раскрыты, как в $'…' (shlex их не раскрывает)."""
+    def char(match):
+        digits = next(group for group in match.groups() if group)
+        value = int(digits, 8 if match.group(2) else 16)
+        return chr(value) if value < 0x110000 else match.group(0)
+    return ANSI_ESCAPE.sub(char, word)
+
+
+def in_subscript(word, pattern):
+    """Есть ли в слове после «[» (не \\[) совпадение pattern. Без регулярки с .*: на слове из тысяч «[»
+    она перебирала бы его квадратично."""
+    bracket = UNESCAPED_BRACKET.search(word)
+    return bool(bracket and pattern.search(word, bracket.end()))
+
+
+def subscript_substitution(word):
+    """Индекс с $( или ` в слове: [[ 'a[$(cmd)]' -eq 0 ]]."""
+    return in_subscript(word, LITERAL_SUBSTITUTION)
+
+
+def subscript_expansion(word):
+    """Индекс с $ или ` в слове: printf -v "a[$p" — значение p bash раскроет в индексе."""
+    return in_subscript(word, EXPANSION)
+
+
+def arithmetic_text(text):
+    """Есть ли в тексте ((, $[ или ${…} с арифметикой (PARAMETER_ARITHMETIC), в том числе вложенное: ${x:-${!y}}.
+    Ищется где угодно, и в кавычках: где кончаются кавычки внутри "$(…)", хук не разбирает (не разобрал —
+    отказ). Тело каждого ${ кончается на ближайшей «}» или следующем ${, и каждая «}» ищется один раз:
+    проход линейный."""
+    if '((' in text or '$[' in text:
+        return True
+    starts = [match.start() for match in re.finditer(r'\$\{', text)]
+    close = -1
+    for index, start in enumerate(starts):
+        if close < start:
+            close = text.find('}', start)
+            close = len(text) if close < 0 else close
+        end = min(close, starts[index + 1]) if index + 1 < len(starts) else close
+        if PARAMETER_ARITHMETIC.match(text, start + 2, end):
+            return True
+    return False
+
+
+def evaluates(name, args):
+    """Вычисляет ли команда индекс в своих словах: INDEX_COMMANDS, printf — только с -v."""
+    if name == 'printf':
+        return bool(args) and args[0].startswith('-v')
+    return name in INDEX_COMMANDS
+
+
+def variable_names(name, args):
+    """Слова, которые команда берёт как имя переменной (в нём bash вычисляет индекс): операнды read,
+    unset, declare…, значение printf -v, read -a, wait -p, слово после -v у test и [, имя getopts.
+    У присваивания (declare x=1) — часть до «=»."""
+    if name in ('test', '['):
+        return [word for option, word in zip(args, args[1:]) if option == '-v']
+    if name == 'getopts':
+        return args[1:2]
+    short, named = NAME_OPTIONS.get(name, ('', ''))
+    # У printf и wait опции кончаются на первом операнде (формате): printf -v x '%s' -v — не вторая -v.
+    options, positional, _ = parse_options([name] + args, short, stop_at_positional=name in ('printf', 'wait'))
+    names = [value for option, value in options if value is not None and option[1:] in named]
+    if name in ('printf', 'wait'):
+        return names
+    return names + [word.split('=', 1)[0] for word in positional]
+
+
+def element_index(word):
+    """Индекс элемента составного присваивания ([k]=v, [k]+=v) или ''."""
+    match = ELEMENT_INDEX.match(word)
+    return match.group(0) if match else ''
+
+
+def hidden_substitution(bash):
+    """Выполнит ли bash подстановку, которую хук не видит: $( или ` из текста в кавычках там, где bash
+    вычисляет индекс массива или арифметику.
+
+    Да, если слово с индексом, где $( или ` (после снятия кавычек и раскрытия $'…'), — присваивание или
+    обёртка перед командой, имя команды, слово команды из INDEX_COMMANDS или внутри [[ … ]], индекс любого
+    элемента a=(… [k]=v …). Если bash в команде вычисляет и значения переменных — arithmetic_text, let,
+    declare/typeset/local с -i или -n, [[ … ]] с TEST_ARITHMETIC, индекс с $ в слове команды из
+    INDEX_COMMANDS ("a[$p") или элемента массива, имя переменной из подстановки (printf -v "$1", unset
+    "$1", см. variable_names) — то и любое другое
+    слово, строка <<< или тело heredoc read/mapfile с $( или `: текст может попасть в индекс через
+    переменную или вывод подстановки. Текст из файлов и окружения хук не видит. Да и тогда, когда в тексте
+    есть [ или арифметика, а $( или ` в кавычках лексер делит грубо (coarse_quoted_substitution): не
+    разобрал — отказ.
+    """
+    commands = bash.with_shell_bodies
+    decode = ansi_decoded if "$'" in bash.command else (lambda word: word)
+
+    def has(check, words):
+        return any(check(word) or check(decode(word)) for word in words)
+
+    shell_bodies = bash.bodies if commands is not bash.commands else []
+    texts = [bash.stripped] + shell_bodies + [s for s in (nested_script(c.words) for c in commands) if s]
+    arithmetic = any(arithmetic_text(text) for text in texts)
+    # Индекс ([) или арифметика при словах, которые лексер поделил грубо: не разобрал — отказ.
+    if any(('[' in text or arithmetic) and coarse_quoted_substitution(text) for text in texts):
+        return True
+    others, inside_test, heredoc, previous, array = [], False, False, [], False
+    for simple in commands:
+        wrappers_and_name = len(simple.words) - len(strip_wrappers(simple.words)) + 1
+        name, args = command_name(simple.words)
+        test = inside_test or name == '[['
+        inside_test = test and ']]' not in simple.words
+        words = simple.words + simple.outputs + simple.inputs + simple.herestrings
+        indexed = test or evaluates(name, args)
+        if simple.parens:  # элементы a=(… [k]=v …) идут до «)», и по нескольким строкам
+            array = simple.parens.endswith('(') and bool(previous) and bool(ARRAY_ASSIGNMENT.match(previous[-1]))
+        previous = simple.words
+        elements = [element_index(word) for word in simple.words] if array else []
+        if has(subscript_substitution, (words if indexed else simple.words[:wrappers_and_name]) + elements):
+            return True
+        # Имя из подстановки (printf -v "$1", unset "$1"): индекс в нём хук не видит.
+        names = variable_names(name, args) if indexed and not test else []
+        arithmetic = arithmetic or name == 'let' or (test and not TEST_ARITHMETIC.isdisjoint(simple.words)) \
+            or (name in DECLARERS and any(a.startswith('-') and ('i' in a or 'n' in a) for a in args)) \
+            or (indexed and has(subscript_expansion, words)) or has(subscript_expansion, elements) \
+            or has(EXPANSION.search, names)
+        heredoc = heredoc or (simple.heredoc and name in STDIN_READERS)
+        if not (test or name in TEST_COMMANDS):
+            others += words
+    return arithmetic and has(LITERAL_SUBSTITUTION.search, others + (bash.bodies if heredoc else []))
