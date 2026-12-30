@@ -71,6 +71,7 @@ ZIP_VALUE_OPTIONS = {'-b', '-n', '-t', '-tt', '-P', '-Z', '-s', '-sp', '-ds', '-
                      '-TT', '--unzip-command', '-x', '-i', '--temp-path', '--suffixes', '--password'}
 SORT_WRITE_OPTIONS = {'-o', '--output', '--compress-program'}
 FIND_ACTIONS = ('-exec', '-execdir', '-ok', '-okdir', '-delete', '-fls', '-fprint')  # -fprint0, -fprintf тоже
+FIND_WRITES = ('-fprint', '-fprint0', '-fprintf', '-fls')  # действие find, которое само пишет файл (следующее слово)
 FIND_FILTERS = ('-name', '-iname', '-path', '-ipath', '-wholename', '-iwholename', '-regex', '-iregex')
 INPLACE_EDITORS = {'sed', 'perl'}
 GIT_RESTORERS = {'checkout', 'restore', 'apply', 'stash', 'reset'}
@@ -1612,6 +1613,9 @@ class ClaudeGuard:
         до действия доходит только через условие, которое хук не вычисляет (-mtime, -size, -regex…),
         отказ становится вопросом ('find'). В каталоге плагинов остальное — ask. Выражение, которое не
         разобралось, или стартовый путь, который не виден, — как удаление стартового пути."""
+        for option, target in zip(args, args[1:]):
+            if option in FIND_WRITES:  # find сам пишет файл: что окажется в нём, хук не видит
+                self.write(target, cwd, in_claude, Content('producer', 'find'))
         starts, expression = find_parts(args)
         execs = find_exec(expression)
         if '-delete' not in expression and all(reads_only(inner) for inner in execs):

@@ -328,7 +328,8 @@ class BraceLimitsTest(HookTestCase):
         command = "echo " + " ".join(["x{1..255}"] * 370)
         with self.assertRaises(common.TooComplex):
             common.expand_braces(command)
-        for module, expected in ((guard, "deny"), (pm_guard, "ask")):
+        # С ревью №8 PR #16 и package_manager_guard: не разобрал — отказ.
+        for module, expected in ((guard, "deny"), (pm_guard, "deny")):
             with self.subTest(hook=module.__name__):
                 self.guard = module
                 result = self.bash(command)

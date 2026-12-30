@@ -79,7 +79,8 @@ class OverBudget(BaseException):
 
 class TooComplex(OverBudget):
     """Команду не разобрать в пределах (args[0] — почему): раскрытие фигурных скобок больше
-    BRACE_OUTPUT. Хук сразу отвечает ask (в защите настроек — отказ)."""
+    BRACE_OUTPUT, вложенность $( … ) глубже MAX_LEVELS. Хук отвечает ask; в защите настроек и в проверках «не
+    разобрал» package_manager_guard (deny_on_timeout) — отказ."""
 
 
 # ---------- файлы, корень проекта, конфиг ----------
@@ -229,6 +230,22 @@ def url_host(url):
         return None
     host = host.rstrip('.')
     return host if HOSTNAME.match(host) else None
+
+
+def index_after(items, opened):
+    """Есть ли в ожидающих heredoc строки (начало <<, …) ещё один после того, что начат в opened."""
+    return any(item[0] > opened for item in items)
+
+
+def joins_word(command, position):
+    """Склеивает ли \\⏎ в позиции position слово (буква с буквой: ca\\⏎se) или $, < и > со скобкой и кавычкой
+    ($\\⏎(, <\\⏎(): bash склеивает строки до разбора слов, а проход хука видит две части."""
+    before, after = command[position - 1:position], command[position + 2:position + 3]
+    if not before or not after:
+        return False
+    if before in '$<>' and after in '({[\'"':
+        return True
+    return before not in WORD_BOUNDARY and after not in WORD_BOUNDARY
 
 
 def first_line(lines, after):
@@ -1131,9 +1148,15 @@ def parse_commands(command):
     return commands + extra
 
 
+MAX_LEVELS = 100  # уровней $( … ) в одной команде: каждый уровень разбирается проходом по вложенному тексту
+
+
 def parse_levels(command):
-    commands, text = [], command
+    commands, text, levels = [], command, 0
     while text:  # уровень вложенности за проход: лексер запускается по разу на уровень
+        levels += 1
+        if levels > MAX_LEVELS:
+            raise TooComplex(f'вложенность подстановок $( … ) глубже {MAX_LEVELS}')
         text, inner = hide_substitutions(text)
         commands += parse_simple(shell_words(expand_braces(mark_descriptors(text))))
         text = '\n'.join(inner)
@@ -1146,7 +1169,7 @@ QUOTED_SPECIAL = re.compile(r'''["\\`]|\$[({]''')  # внутри "…"
 BRACE_SPECIAL = re.compile(r'''[}'"\\`]|\$[({']''')  # внутри ${…}
 BACKTICK_SPECIAL = re.compile(r'[`\\]')
 ANSI_SPECIAL = re.compile(r"['\\]")
-WORD_START = frozenset(' \t\r\n;&|()<>')
+WORD_START = frozenset(' \t\n;&|(<>')  # не «)» ($(echo)#x — одно слово) и не \r: так считает bash
 
 
 def word_start(text, position):
@@ -1222,11 +1245,12 @@ def without_comments(command):
     return ''.join(out)
 
 
-HEREDOC_CODE_SPECIAL = re.compile(r'''[#'"\\`()\n]|\$[({'\[]''')  # код: вне кавычек и внутри $(…)
+# Код: вне кавычек и внутри $(…); case — ключевое слово (рядом с heredoc внутри $( … ) — не разбираю).
+HEREDOC_CODE_SPECIAL = re.compile(r'''[#'"\\`()\n]|\$[({'\[]|(?<![\w-])case(?=[ \t\n])''')
 HEREDOC_QUOTED_SPECIAL = re.compile(r'''["\\`]|\$[({\[]''')  # внутри "…"
+HEREDOC_BRACE_SPECIAL = re.compile(r'''[}'"\\`;&|<>()]|\$[({']''')  # внутри ${…}: и знаки операторов
+WORD_BOUNDARY = frozenset(' \t\n;&|()<>')  # кончают слово для bash (см. joins_word)
 ARITHMETIC_SPECIAL = re.compile(r'''['"\\`()\]]|\$[({'\[]''')  # внутри $(( … )), (( … )), $[ … ]: # — не комментарий
-SUBSTITUTION_OPEN = re.compile(r'[$<>]\(')
-CASE_WORD = re.compile(r'(?<![\w-])case(?![\w-])')
 HEREDOC_REASON = (
     'В команде есть то, где хук не видит границ слов и команд: heredoc с меткой из подстановки (<<$(echo EOF)), '
     '$(( … ), закрытая одной скобкой (это $( ( … ) … ), а не арифметика), ${…} со знаками ;&|()<> внутри '
@@ -1280,11 +1304,12 @@ def joined_end(command, position, delimiter, dash):
     while position <= size:
         stop = command.find('\n', position)
         stop = size if stop < 0 else stop
-        line = command[position:stop].lstrip('\t') if dash else command[position:stop]
+        line = command[position:stop]
         if (len(line) - len(line.rstrip('\\'))) % 2:
             parts.append(line[:-1])
         else:
-            if ''.join(parts) + line == delimiter:
+            joined = ''.join(parts) + line
+            if (joined.lstrip('\t') if dash else joined) == delimiter:  # у <<- табы — в начале склеенной строки
                 return first, stop
             parts, first = [], stop + 1
         position = stop + 1
@@ -1339,10 +1364,10 @@ def heredoc_scan(command):
     ends, closers = delimiter_lines(command, starts) if starts else ({}, {})
     heredocs, escapes, pending, hidden, position, stack, index = [], [], {}, False, 0, [], 0
     marks, substitutions = [], 0  # куда вставить OPERATOR_MARK; сколько открыто $( и <(; pending — по их числу
-    braces = []  # начала ${ и в коде ли они открыты
+    braces, case_inside, size = [], False, len(command)  # начала ${ и в коде ли; case внутри $( … )
     while True:
         context = stack[-1] if stack else ''
-        special = HEREDOC_QUOTED_SPECIAL if context == '"' else BRACE_SPECIAL if context == '{' \
+        special = HEREDOC_QUOTED_SPECIAL if context == '"' else HEREDOC_BRACE_SPECIAL if context == '{' \
             else ARITHMETIC_SPECIAL if context in ('A', 'a', '[') else HEREDOC_CODE_SPECIAL
         match = special.search(command, position, starts[index][0] if index < len(starts) else len(command))
         if not match and index < len(starts):
@@ -1358,28 +1383,38 @@ def heredoc_scan(command):
                 position = max(position, start)
             continue
         if not match:
+            hidden = hidden or (case_inside and bool(heredocs))
             return tuple(heredocs), hidden, tuple(escapes), tuple(marks)
         token, start, position = match.group(), match.start(), match.end()
         code = context in ('', '(', '$')
         if token == '\n':  # тела heredoc снаружи $( … ) — после конца внешней строки (pending другой глубины)
             line_end = start
-            for opened, delimiter, quoted, dash in pending.pop(substitutions, ()):
+            pending_now = pending.pop(substitutions, [])
+            for opened, delimiter, quoted, dash in pending_now:
                 span = first_line(ends.get((delimiter, dash), ()), line_end)
                 closer = first_line(closers.get((delimiter, dash), ()), line_end) if substitutions else None
-                if span and not quoted and command.find('\\\n', line_end + 1, span[0]) >= 0:
-                    span = joined_end(command, line_end + 1, delimiter, dash)  # None: тело до конца, как у bash
+                if not quoted and command.find('\\\n', line_end + 1, span[0] if span else size) >= 0:
+                    # Склейка строк тела: конец — по склеенным строкам; нет его — тело до конца команды, как у
+                    # bash, и команд дальше нет (разбор кончается: без этого каждый heredoc искал бы до конца).
+                    span = joined_end(command, line_end + 1, delimiter, dash) or (size, size)
                     hidden = hidden or bool(substitutions)  # склейка внутри $( … ): где конец, не разбираю
                 if closer and (not span or closer[0] < span[0]):
                     heredocs.append((opened, line_end) + closer + (quoted,))
                     line_end = closer[1]
-                    break  # E) кончает и подстановку: остальные heredoc этой строки bash отбрасывает
+                    # E) кончает подстановку; тело следующего heredoc той же строки bash читает дальше — не разбираю
+                    hidden = hidden or index_after(pending_now, opened)
+                    break
                 if span:
                     heredocs.append((opened, line_end) + span + (quoted,))
                     line_end = span[1]
             position = max(position, line_end)  # << внутри тел остаётся позади: не heredoc
         if code and token in ('\\', "'", '"') and word_start(command, start) and operator_word(command, start):
             marks.append(start)  # ';' \; ';'\| — слово, а не оператор
+        if context == '{' and token in OPERATOR_CHARS and braces[-1]:
+            hidden = True  # ${x:-;} в коде: лексер (shlex) режет слово по ; — где оно кончается, не разобрал
         if token == '\\':
+            if command.startswith('\n', position) and joins_word(command, start):
+                hidden = True  # $\⏎(, ca\⏎se: bash склеит слово до разбора, хук — нет
             position += 1
         elif token == "'":
             end = command.find("'", position)
@@ -1400,7 +1435,7 @@ def heredoc_scan(command):
         elif token in ('${', '$['):
             stack.append(token[1])
             if token == '${':
-                braces.append((position, code))
+                braces.append(code)
         elif token == '(':
             if context in ('A', 'a'):
                 stack.append('a')
@@ -1416,7 +1451,9 @@ def heredoc_scan(command):
             if context in ('(', '$', 'a', 'A'):
                 stack.pop()
             if context == '$':
-                pending.pop(substitutions, None)  # heredoc без перевода строки внутри $( … ): bash его отбрасывает
+                # heredoc в $( … ), закрытой до перевода строки: тело bash читает после внешней строки и в своём
+                # порядке — не разбираю
+                hidden = hidden or bool(pending.pop(substitutions, None))
                 substitutions -= 1
             if context == 'A':
                 if command.startswith(')', position):
@@ -1426,9 +1463,10 @@ def heredoc_scan(command):
         elif token == '}' or token == ']':
             if context == ('{' if token == '}' else '['):
                 stack.pop()
-                opened, in_code = braces.pop() if token == '}' else (start, False)
-                # ${x:-;}: лексер (shlex) режет слово по ; — где оно кончается, не разобрал
-                hidden = hidden or (in_code and not OPERATOR_CHARS.isdisjoint(command[opened:start]))
+                if token == '}':
+                    braces.pop()
+        elif token == 'case':
+            case_inside = case_inside or bool(substitutions and word_start(command, start))
         elif token == '#' and word_start(command, start):
             end = command.find('\n', start)
             position = len(command) if end < 0 else end
@@ -1449,15 +1487,12 @@ def ansi_end(text, position, escapes):
 
 def hidden_heredoc(command):
     """Есть ли в команде то, где хук не видит границ слов и команд (см. heredoc_scan): heredoc с меткой из
-    подстановки (<<$(…)), $(( … ), закрытая одной скобкой, ${…} со знаками операторов в коде, heredoc рядом с case
-    внутри $( … ) («)» шаблона проход принимает за конец подстановки и ищет тело не там) — не разобрал, отказ."""
-    if not any(mark in command for mark in ('<<', '$((', '${')):
+    подстановки (<<$(…)), (( … ), закрытая одной скобкой, ${…} со знаками операторов в коде, heredoc рядом с case
+    внутри $( … ) («)» шаблона проход принимает за конец подстановки и ищет тело не там), heredoc в $( … ),
+    закрытой до перевода строки, склейка \\⏎ посреди слова ($\\⏎(, ca\\⏎se) — не разобрал, отказ."""
+    if not any(mark in command for mark in ('<<', '((', '${', '\\\n')):
         return False
-    heredocs, hidden = heredoc_scan(command)[:2]
-    if hidden or not heredocs:
-        return hidden
-    text = strip_heredocs(command)
-    return bool(SUBSTITUTION_OPEN.search(text) and CASE_WORD.search(text))
+    return heredoc_scan(command)[1]
 
 
 def operator_word(command, position):
@@ -1468,7 +1503,9 @@ def operator_word(command, position):
         char = command[position]
         if char == '\\':
             text, position = command[position + 1:position + 2], position + 2
-            if text in ('', '\n'):
+            if text == '\n':
+                continue  # склейка строк — слово продолжается
+            if not text:
                 return False
         elif char in '\'"':
             end = command.find(char, position + 1)

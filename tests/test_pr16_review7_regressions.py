@@ -40,7 +40,8 @@ JOINED = (
     "cat <<EX\nE\\\nX\n{}\nEX",
 )
 # Ревью безопасности того же круга ({} — команда, которую bash выполняет): heredoc в $( … ), закрытой на той же
-# строке, bash отбрасывает (на 6d255e7 его подхватывала следующая $( — регрессия); E) внутри $( … ) кончает тело;
+# строке, на 6d255e7 подхватывала следующая $( (регрессия; с ревью №8 — отказ: тело bash читает после внешней
+# строки); E) внутри $( … ) кончает тело;
 # $(( … ), закрытая одной скобкой, — подстановка с подоболочкой; слово из кусков-операторов (''\;); ; в ${…}.
 SECURITY_FORMS = (
     "echo $(:<<E)\nE\nx=$(\n{}\nE\n)",
@@ -74,7 +75,8 @@ class BashSemanticsTest(unittest.TestCase):
         self.assertEqual("E)\ntouch P\n", run_bash("cat <<E\nE)\ntouch P\nE"))
         for form in JOINED + SECURITY_FORMS + CASE_FORMS:
             with self.subTest(form=form):
-                self.assertIn("P", run_bash(form.format("touch P") + "\nls"), "bash не выполнил команду")
+                result = run_bash(form.format("touch P") + "\ntest -f P && echo CREATED")
+                self.assertIn("CREATED", result, "bash не выполнил команду")
         self.assertEqual("A\n", run_bash("cp a P # restore\ncat P"))
         for word in OPERATOR_PIECES:
             with self.subTest(word=word):

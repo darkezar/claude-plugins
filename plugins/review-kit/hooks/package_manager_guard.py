@@ -77,7 +77,7 @@ try:
         git_toplevel, hidden_heredoc, hidden_substitution, in_vendor_dir, last_value, mark_descriptors,
         lexer_text, mark_known_expansions, opens_case, parse_options, project_root, read_config, read_text,
         run_hook, shell_script, split_operators, strip_heredocs, strip_wrappers, tar_extract, text_of,
-        unzip_extract, url_host, wget_outputs, within,
+        unzip_extract, url_host, wget_outputs, within, deny_on_timeout, BUDGET_SECONDS, TooComplex,
     )
 except Exception as _error:  # noqa: BLE001 — без общего модуля проверить нечем: _fallback
     if __name__ != '__main__':
@@ -239,7 +239,7 @@ def logical_lines(command):
         elif char in '"\'':
             quote = char
             current.append(char)
-        elif char == '#' and (not current or current[-1] in (' ', '\t', ';', '&', '|', '(', ')')):
+        elif char == '#' and (not current or current[-1] in (' ', '\t', ';', '&', '|', '(')):  # $(echo)#x — слово
             while i + 1 < size and command[i + 1] != '\n':
                 i += 1
         elif char == '\n':
@@ -980,14 +980,26 @@ def reason(found):
     )
 
 
+UNPARSED_REASON = (
+    'Команду не удалось разобрать в пределах хука ({}): что она копирует и куда пишет, не видно, поэтому она '
+    'отклонена. Раздели команду на части.'
+)
+
+
 def decide(tool_name, tool_input, cwd):
     """Подстановка, которую bash выполнит из индекса массива или арифметики (hidden_substitution), и heredoc с
     меткой, которую хук не разбирает (hidden_heredoc), — отказ до разбора: команду внутри хук не видит. Иначе —
     находки check."""
-    if tool_name == 'Bash' and hidden_substitution(BashText(text_of(tool_input.get('command')))):
-        return 'deny', SUBSTITUTION_REASON
-    if tool_name == 'Bash' and hidden_heredoc(text_of(tool_input.get('command'))):
-        return 'deny', HEREDOC_REASON
+    if tool_name == 'Bash':
+        # Не разобрать в пределах (вложенность, фигурные скобки, бюджет времени) — тоже отказ, а не ask.
+        try:
+            with deny_on_timeout(UNPARSED_REASON.format(f'не уложилась в {BUDGET_SECONDS:g} с')):
+                if hidden_substitution(BashText(text_of(tool_input.get('command')))):
+                    return deny_on_timeout.settle(('deny', SUBSTITUTION_REASON))
+                if hidden_heredoc(text_of(tool_input.get('command'))):
+                    return deny_on_timeout.settle(('deny', HEREDOC_REASON))
+        except TooComplex as error:
+            return deny_on_timeout.settle(('deny', UNPARSED_REASON.format(error.args[0])))
     found = check(tool_name, tool_input, cwd)
     return ('deny', reason(found)) if found else None
 
