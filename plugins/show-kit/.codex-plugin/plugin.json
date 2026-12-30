@@ -1,0 +1,21 @@
+{
+  "name": "show-kit",
+  "version": "0.2.0",
+  "description": "Show Kit для Codex: показывает результат так, как его увидит человек, — настоящие снимки экрана из кода ветки в настоящем браузере на вымышленных данных или настоящий вывод программы, собранные в одну локальную страницу. Общие инструкции с Claude Code.",
+  "author": {
+    "name": "darkezar"
+  },
+  "repository": "https://github.com/darkezar/claude-plugins",
+  "requires_local_executor": true,
+  "skills": "./codex-skills/",
+  "interface": {
+    "displayName": "Show Kit",
+    "shortDescription": "Настоящие снимки экрана и вывод кода ветки",
+    "longDescription": "Два навыка: showme снимает настоящий экран из рабочего дерева ветки или показывает настоящий вывод программы и собирает их в одну страницу с подписями, screen-capture — рецепты браузера, подставной страницы, съёмки и проверки. Макеты не рисует, стенд и бой не трогает.",
+    "developerName": "darkezar",
+    "category": "Productivity",
+    "capabilities": ["Read", "Write"],
+    "websiteURL": "https://github.com/darkezar/claude-plugins",
+    "defaultPrompt": ["Покажи результат с помощью Show Kit"]
+  }
+}

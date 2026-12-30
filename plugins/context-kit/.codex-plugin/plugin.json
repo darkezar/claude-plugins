@@ -1,7 +1,7 @@
 {
   "name": "context-kit",
-  "version": "0.2.2",
-  "description": "Аудит и обновление AGENTS.md в Codex: проверка путей, команд и правил проекта. Поддержка CLAUDE.md в Claude Code сохраняется отдельно.",
+  "version": "0.3.0",
+  "description": "Создание, аудит и обновление AGENTS.md в Codex: проверка путей, команд и правил проекта. Поддержка CLAUDE.md в Claude Code сохраняется отдельно.",
   "author": {
     "name": "darkezar"
   },
@@ -10,7 +10,7 @@
   "skills": "./codex-skills/",
   "interface": {
     "displayName": "Context Kit",
-    "shortDescription": "Проверка и обновление инструкций проекта в AGENTS.md",
+    "shortDescription": "Создание, проверка и обновление инструкций проекта в AGENTS.md",
     "developerName": "darkezar",
     "category": "Productivity",
     "capabilities": ["Read", "Write"],

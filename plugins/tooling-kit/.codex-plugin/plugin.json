@@ -1,0 +1,21 @@
+{
+  "name": "tooling-kit",
+  "version": "0.2.0",
+  "description": "Tooling Kit для Codex: находит, как в проекте на самом деле запускаются тесты, линтер, проверка типов и форматирование, и запускает их через эту точку входа. Общие инструкции с Claude Code.",
+  "author": {
+    "name": "darkezar"
+  },
+  "repository": "https://github.com/darkezar/claude-plugins",
+  "requires_local_executor": true,
+  "skills": "./codex-skills/",
+  "interface": {
+    "displayName": "Tooling Kit",
+    "shortDescription": "Тесты, линтер, типы и формат через точку входа проекта",
+    "longDescription": "Пять навыков: detect-tooling находит точку входа (Makefile, скрипты composer/npm, контейнер, Sail или прямые бинари), test, lint, typecheck и fmt запускают через неё проверки и форматирование. Не выдают непрогнанное за прошедшее.",
+    "developerName": "darkezar",
+    "category": "Productivity",
+    "capabilities": ["Read", "Write"],
+    "websiteURL": "https://github.com/darkezar/claude-plugins",
+    "defaultPrompt": ["Прогони тесты проекта с помощью Tooling Kit"]
+  }
+}

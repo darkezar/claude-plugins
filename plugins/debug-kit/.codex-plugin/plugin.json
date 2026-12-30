@@ -1,0 +1,21 @@
+{
+  "name": "debug-kit",
+  "version": "0.2.0",
+  "description": "Debug Kit для Codex: разбор бага от симптома до причины — воспроизведение, локализация и поиск по истории репозитория, когда допущение перестало быть верным. Общие инструкции с Claude Code.",
+  "author": {
+    "name": "darkezar"
+  },
+  "repository": "https://github.com/darkezar/claude-plugins",
+  "requires_local_executor": true,
+  "skills": "./codex-skills/",
+  "interface": {
+    "displayName": "Debug Kit",
+    "shortDescription": "Разбор бага от симптома до причины",
+    "longDescription": "Два навыка: debug ведёт разбор от симптома через воспроизведение и историю к причине и вариантам починки, git-archaeology даёт приёмы поиска по истории (-S/-G, -L, blame, bisect, две линии времени). Ничего не чинит по ходу разбора.",
+    "developerName": "darkezar",
+    "category": "Productivity",
+    "capabilities": ["Read", "Write"],
+    "websiteURL": "https://github.com/darkezar/claude-plugins",
+    "defaultPrompt": ["Разбери баг с помощью Debug Kit"]
+  }
+}

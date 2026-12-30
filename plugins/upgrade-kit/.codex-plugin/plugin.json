@@ -1,0 +1,21 @@
+{
+  "name": "upgrade-kit",
+  "version": "0.2.0",
+  "description": "Upgrade Kit для Codex: инвентаризация зависимостей, версии без поддержки и ломающие изменения, которые реально задевают этот код, плюс порядок обновления. Общие инструкции с Claude Code.",
+  "author": {
+    "name": "darkezar"
+  },
+  "repository": "https://github.com/darkezar/claude-plugins",
+  "requires_local_executor": true,
+  "skills": "./codex-skills/",
+  "interface": {
+    "displayName": "Upgrade Kit",
+    "shortDescription": "Что отстало и в каком порядке обновлять",
+    "longDescription": "Навык upgrade-check: читает манифесты и лок-файлы, делит обновления по риску, проецирует ломающие изменения мажоров на код проекта и составляет план шагов с проверками и откатом. Сам ничего не обновляет.",
+    "developerName": "darkezar",
+    "category": "Productivity",
+    "capabilities": ["Read", "Write"],
+    "websiteURL": "https://github.com/darkezar/claude-plugins",
+    "defaultPrompt": ["Проверь зависимости с помощью Upgrade Kit"]
+  }
+}
