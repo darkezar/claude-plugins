@@ -33,7 +33,8 @@ import time
 
 from _common import (
     CONFIG_NAME, COPIERS, FILE_TOOLS, FIND_EXEC, INTERPRETERS, MARK, MAX_READ, REMOTE_TARGET, SHELL_KEYWORDS, SHELLS,
-    SUBSTITUTION_REASON, TAR_NAMES, VALUE_OPTIONS, WRITE_HINT, BashText, OverBudget, Simple, SlowRegex, TooLarge,
+    SUBSTITUTION_REASON, TAR_NAMES, UNIT_RESTART, UNIT_START, VALUE_OPTIONS, WRITE_HINT, BashText, OverBudget,
+    Simple, SlowRegex, TooLarge,
     applied_edit, command_name, command_options, copy_parts, curl_outputs, edit_pairs, expand_home, expand_known,
     file_path_of, find_exec, git_subcommand, git_toplevel, heredoc_spans, hidden_substitution, nested_script,
     opens_case, option_values, parse_options, project_root,
@@ -78,6 +79,8 @@ GIT_PLUGIN_CHANGERS = {'checkout', 'switch', 'reset', 'restore', 'stash', 'apply
 REMOVERS = {'rm', 'rmdir', 'unlink', 'shred', 'truncate'}
 UNKNOWN_NAME = set('*?[{$`' + MARK)  # имя по маске или из подстановки
 UNKNOWN_PART = re.compile('[$`' + MARK + ']')
+# Тело heredoc без кавычек у метки bash меняет: раскрывает подстановки и снимает \ (\⏎ склеивает строки, \$ — $).
+UNEXPANDED_BODY = re.compile(r'[$`\\' + MARK + ']')
 GLOB = re.compile(r'[*?\[{]')
 GIT_GLOB = re.compile(r'[*?\[]')  # маска в путях git: «{» — часть ревизии (@{-1}, HEAD@{1}, x^{commit})
 SETTINGS_NAME = 'settings*.json'
@@ -999,6 +1002,7 @@ class ClaudeGuard:
         self.guarded = None  # настройки, где сейчас включён review-kit: путь -> ключи
         self.others = None  # имена других известных плагинов (для текстовой страховки)
         self.heredoc_body = LATER  # тело единственного heredoc или None (см. lone_heredoc)
+        self.heredoc_words = {}  # python ли -> слова команд, которые читают heredoc (см. body_phrases)
 
     def verdict(self):
         commands = self.bash.with_shell_bodies
@@ -1015,9 +1019,13 @@ class ClaudeGuard:
         if (CONFIG_NAME in lowered or CONFIG_NAME in vocabulary) \
                 and not all(reads_only(c.words) and not c.outputs for c in commands):
             self.verdicts.append(('deny', 'config'))
-        in_claude, previous, stack, inherited = False, False, [], None
+        in_claude, previous, stack, inherited, units = False, False, [], None, []
         try:
             for simple, cwd in walk(commands, self.cwd):
+                if UNIT_START in simple.parens:  # второй разбор текста — с начала (см. parse_commands)
+                    units.append((in_claude, previous, list(stack), dict(self.written)))
+                if UNIT_RESTART in simple.parens and units:
+                    in_claude, previous, stack, self.written = units.pop()
                 name, args = command_name(simple.words)
                 inherited = self.command(simple, name, args, cwd, in_claude, inherited if simple.piped else None)
                 if name in ('cd', 'pushd'):
@@ -1028,6 +1036,7 @@ class ClaudeGuard:
                     previous, in_claude = in_claude, previous if target == '-' else enters_claude_dir(target, in_claude)
                 elif name == 'popd':
                     previous, in_claude = in_claude, stack.pop() if stack else False
+            self.body_phrases()
         except (Exception, OverBudget):  # noqa: BLE001 — предел дальше станет отказом, сбой — ask
             # Не успели, не смогли прочитать всё или проверка упала: уже найденное — по-прежнему отказ
             # со своей причиной (guard_claude отклоняет и ask).
@@ -1044,7 +1053,7 @@ class ClaudeGuard:
         phrase = None if disabled else self.phrase(simple, name, args)
         if disabled or phrase:
             self.verdicts.append(('deny', disabled) if disabled else phrase)
-        stdin = Content('text', '\n'.join(self.bash.bodies)) if simple.heredoc \
+        stdin = Content('text', self.bash.joined_bodies) if simple.heredoc \
             else Content('text', '\n'.join(simple.herestrings)) if simple.herestrings \
             else files_content(simple.inputs, cwd) if simple.inputs else inherited
         # Что окажется на stdin, видно только в простых случаях (stdin). Коду интерпретатора — все тела и
@@ -1106,17 +1115,18 @@ class ClaudeGuard:
             return Content('producer' if UNKNOWN_PART.search(word) else 'text', word)
         if operator == '<<':
             body = self.lone_heredoc()
-            return Content('producer', '\n'.join(self.bash.bodies)) if body is None else Content('text', body)
+            return Content('producer', self.bash.joined_bodies) if body is None else Content('text', body)
         return Content('producer', 'stdin')
 
     def lone_heredoc(self):
-        """Тело heredoc, если он в команде один и bash его текст не раскрывает (метка в кавычках или нет $ и
-        `), иначе None. Считается один раз на команду: на тысячах heredoc проход не квадратичный."""
+        """Тело heredoc, если он в команде один и bash его текст не меняет: метка в кавычках или в теле нет $, `
+        и \\ (без кавычек у метки bash раскрывает подстановки и снимает \\ с переводом строки), иначе None.
+        Считается один раз на команду: на тысячах heredoc проход не квадратичный."""
         if self.heredoc_body is LATER:
             bodies, self.heredoc_body = self.bash.bodies, None
             if len(bodies) == 1 and sum(c.heredoc for c in self.bash.with_shell_bodies) == 1:
                 quoted = heredoc_spans(self.bash.command)[0][3]
-                self.heredoc_body = bodies[0] if quoted or not UNKNOWN_PART.search(bodies[0]) else None
+                self.heredoc_body = bodies[0] if quoted or not UNEXPANDED_BODY.search(bodies[0]) else None
         return self.heredoc_body
 
     def phrase(self, simple, name, args):
@@ -1128,12 +1138,22 @@ class ClaudeGuard:
         if name in TEXT_CARRIERS or runs_claude(simple.words) or nested_script(simple.words) is not None \
                 or (name == 'sed' and sed_runs_nothing(args)) or (name == 'perl' and perl_inplace(args)):
             return None
-        texts = [' '.join(simple.words)]
-        if (simple.heredoc or simple.herestrings) and name not in SHELLS and name not in ('tee', 'sponge'):
-            texts += simple.herestrings + (self.bash.bodies if simple.heredoc else [])
-        if name in ('python', 'python3'):
-            texts = [' '.join(without_prints(word) for word in simple.words)] + [without_prints(t) for t in texts[1:]]
+        python = name in ('python', 'python3')
+        texts = [' '.join(without_prints(word) for word in simple.words) if python else ' '.join(simple.words)]
+        if name not in SHELLS and name not in ('tee', 'sponge'):
+            texts += [without_prints(t) for t in simple.herestrings] if python else simple.herestrings
+            if simple.heredoc:
+                self.heredoc_words.setdefault(python, []).append(texts[0])
         return plugin_phrase('\n'.join(texts), self.other_plugins)
+
+    def body_phrases(self):
+        """Текстовая страховка тел heredoc вместе со словами команд, которые их читают (см. phrase): один раз
+        на команду, а не на каждую простую команду с heredoc — на тысячах heredoc проход не квадратичный."""
+        for python, words in self.heredoc_words.items():
+            bodies = '\n'.join(without_prints(b) for b in self.bash.bodies) if python else self.bash.joined_bodies
+            found = plugin_phrase('\n'.join(words + [bodies]), self.other_plugins)
+            if found:
+                self.verdicts.append(found)
 
     def other_plugins(self):
         """Имена известных плагинов, кроме review-kit: из каталогов плагинов, installed_plugins.json и
@@ -1198,9 +1218,10 @@ class ClaudeGuard:
             text = ' '.join(a for a in args if a not in ('-n', '-e', '-E'))
             return Content('producer', text) if UNKNOWN_PART.search(text) else Content('text', text)
         if name in ('cat', 'head', 'tail', 'tac', 'tee', 'sponge'):
-            files = [f for f in command_options(name, [name] + args)[1] if f != '-']
+            operands = command_options(name, [name] + args)[1]
+            files = [f for f in operands if f != '-']
             if name in ('cat', 'head', 'tail', 'tac') and files:
-                return files_content(files, cwd)
+                return files_content(files, cwd) if '-' not in operands else with_stdin(operands, stdin, cwd, simple)
             return stdin
         if name in ('true', ':', ''):
             return Content('text', '')
@@ -1804,6 +1825,18 @@ class ClaudeGuard:
 def files_content(words, cwd):
     """Content из файлов: пути разрешаются от каталога, где выполняется команда."""
     return Content('files', [resolve_in(word, cwd) for word in words])
+
+
+def with_stdin(operands, stdin, cwd, simple):
+    """Вывод cat - f (и head, tail, tac): операнд «-» — stdin. Видно, только если stdin — файлы и «-» один:
+    тогда это файлы по порядку операндов (cat - /dev/null < f — содержимое f). Иначе (текст, конвейер
+    неизвестного, несколько «-») — содержимое не видно."""
+    if stdin is None or stdin.kind != 'files' or operands.count('-') != 1:
+        return Content('producer', ' '.join(simple.words))
+    paths = []
+    for operand in operands:
+        paths += stdin.value if operand == '-' else [resolve_in(operand, cwd)]
+    return Content('files', paths)
 
 
 def expand_mask(pattern):

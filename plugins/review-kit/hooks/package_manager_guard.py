@@ -71,8 +71,8 @@ def _fallback(error):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     from _common import (  # noqa: E402
-        BLOCK_CLOSERS, BLOCK_OPENERS, COPIERS, FD_MARK, MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELL_KEYWORDS,
-        SHELLS, STYLE_EXTENSIONS, SUBSTITUTION_REASON, TAR_NAMES, VALUE_OPTIONS, BashText, ancestors,
+        BLOCK_CLOSERS, BLOCK_OPENERS, COPIERS, FD_MARK, MARK, REMOTE_TARGET, SCRIPT_EXTENSIONS, SHELLS,
+        STYLE_EXTENSIONS, SUBSTITUTION_REASON, TAR_NAMES, VALUE_OPTIONS, BashText, ancestors, block_words,
         command_options, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of,
         git_toplevel, hidden_substitution, in_vendor_dir, last_value, mark_descriptors, mark_known_expansions,
         opens_case, parse_options, project_root, read_config, read_text,
@@ -201,6 +201,24 @@ def has_glob(path):
     return any(char in path for char in '*?[')
 
 
+# Какой поток опаснее, если команде достаётся один из нескольких (вывод составной команды по конвейеру).
+STREAM_RANK = {'download': 0, 'vendored': 1, 'fetched': 2, 'drop': 3, 'agent': 4}
+
+
+def strongest(streams):
+    """Самый опасный поток из streams (по STREAM_RANK) или None."""
+    return min((s for s in streams if s), key=lambda s: STREAM_RANK.get(s[0], len(STREAM_RANK)), default=None)
+
+
+def merged(first, second):
+    """Списки потоков вместе: меньший дописывается в больший, и тот возвращается. Порядок потоков не важен, а
+    вложенные составные команды так не копируют накопленное на каждом уровне."""
+    if len(first) < len(second):
+        first, second = second, first
+    first.extend(second)
+    return first
+
+
 # ---------- разбор команды ----------
 
 def logical_lines(command):
@@ -286,7 +304,8 @@ def events(command):
 
 def split_redirects(words):
     """Слова без перенаправлений, куда уходит stdout и откуда stdin ('file' | 'text' | None).
-    Номер дескриптора — слово FD_MARK+номер (см. events): 2> файл — stderr, 3< файл — не stdin."""
+    Номер дескриптора — слово FD_MARK+номер (см. events): 2> файл — stderr, 3< файл — не stdin.
+    >& файл (не номер и не «-») — как &> файл: stdout и stderr в файл."""
     args, stdout, stdin, descriptor, i = [], None, None, None, 0
     while i < len(words):
         word = words[i]
@@ -295,7 +314,8 @@ def split_redirects(words):
             descriptor = word[1:].lstrip('0') or '0'
             i += 1
             continue
-        if word in REDIRECTS:
+        if word in REDIRECTS or (word == '>&' and following is not None and not following.isdigit()
+                                 and following != '-'):
             if descriptor in (None, '1'):
                 stdout = following
         elif word in INPUTS:
@@ -448,13 +468,13 @@ class BashScan:
             self.close_group(stdout)
             self.stream = None
             return
+        if stdout:
+            self.note_write(stdout)  # до ранних выходов: > f без команды, bash -c '…' > f
         self.case = self.case or opens_case(args)
-        for word in args:
+        for word in block_words(args):
             if word in BLOCK_OPENERS:
                 group_input = self.stream if piped else self.groups[-1][3]
                 self.groups.append(('keyword', [], (self.cwd, self.oldpwd), group_input))
-            elif word not in SHELL_KEYWORDS:
-                break
         args = strip_wrappers(args)
         # Вход конвейера в составную команду (cat x | (cd y && cat)) получает любая её команда, и свой stdin
         # (cat <<< x, cat < f) его не отменяет: какой из источников она прочтёт, хук не разбирает.
@@ -465,27 +485,39 @@ class BashScan:
         name = os.path.basename(args[0])
         script = shell_script(args) if name in SHELLS else None
         if script is not None:
-            self.nested(script)
+            self.emit(self.nested(script, inherited), stdout)  # вывод bash -c '…' — как вывод составной
             return
         if name in COPIERS or name in TAR_NAMES or name in ('unzip', 'curl', 'wget'):
             self.case_writes.append(name)
         handler = self.HANDLERS.get(name)
         own = handler(self, name, args, piped or inherited is not None, stdin, inherited) if handler else None
-        stream = own or self.passed_on(name, args, inherited)
+        passed = self.passed_on(name, args, inherited)
+        # cat - f читает и вход (cat x | cat - /dev/null > y): поток входа идёт вместе со своим.
+        mixed = passed if own and name in PASS_THROUGH and '-' in command_options(name, args)[1] else None
         # Свой heredoc или <<< у cat и tee — текст, который вводит агент, и после | тоже.
         typed = ('agent', name, ()) if stdin == 'text' and name in ('cat', 'tee') else None
-        streams = [s for s in (stream, typed if typed != stream else None) if s]
-        for target in ([stdout] if stdout else []) + (parse_options(args)[1] if name == 'tee' else []):
+        streams = []
+        for each in (own or passed, mixed, typed):
+            if each and each not in streams:
+                streams.append(each)
+        copies = parse_options(args)[1] if name == 'tee' else []
+        for target in copies:
             self.note_write(target)
+        for target in ([stdout] if stdout else []) + copies:
             for each in streams:
                 self.check_write(name, target, each)
-        self.stream = stream or typed
+        self.stream = streams[0] if len(streams) == 1 else strongest(streams)
         self.tail = [(name, each) for each in streams] if not stdout else []
 
     def settle(self, piped=False):
-        """Вывод предыдущей команды, если он не ушёл дальше по конвейеру, — в вывод составной команды."""
-        if not piped:
-            self.groups[-1][1].extend(self.tail)
+        """Вывод предыдущей команды, если он не ушёл дальше по конвейеру, — в вывод составной команды. Вывод
+        закрытой составной (( … ) | tee x) по конвейеру — её самый опасный поток (strongest)."""
+        if piped:
+            if self.stream is None and self.tail:
+                self.stream = strongest(stream for _, stream in self.tail)
+        elif self.tail:
+            kind, outputs, opened, group_input = self.groups[-1]
+            self.groups[-1] = (kind, merged(outputs, self.tail), opened, group_input)
         self.tail = []
 
     def close_group(self, stdout):
@@ -496,26 +528,39 @@ class BashScan:
         { … } действует и дальше."""
         inner = len(self.groups) > 1
         _, outputs, opened, group_input = self.groups.pop() if inner else self.groups[0]
-        if group_input:
-            outputs = outputs + [('( … )', group_input)]
+        if group_input and inner:
+            outputs.append(('( … )', group_input))
         if stdout:
             current, (self.cwd, self.oldpwd) = (self.cwd, self.oldpwd), opened or (self.cwd, self.oldpwd)
             try:
                 self.note_write(stdout)
-                for name, stream in outputs:
-                    self.check_write(name, stdout, stream)
+                self.emit(outputs, stdout)
             finally:
                 self.cwd, self.oldpwd = current
         elif inner:
-            self.groups[-1][1].extend(outputs)
+            self.emit(outputs, None)
 
-    def nested(self, script):
-        """bash -c '…': свой процесс, cd внутри не меняет каталог снаружи."""
+    def emit(self, outputs, stdout):
+        """Вывод составной команды или bash -c '…': в файл stdout, иначе — как вывод последней команды (tail):
+        дальше по конвейеру или в вывод внешней составной (см. settle)."""
+        if stdout:
+            for name, stream in outputs:
+                self.check_write(name, stdout, stream)
+        else:
+            self.tail = outputs
+
+    def nested(self, script, inherited):
+        """bash -c '…': свой процесс, cd внутри не меняет каталог снаружи. Вход конвейера (inherited) получает
+        любая команда внутри и несёт и вывод скрипта. Возвращает вывод скрипта: [(команда, поток)]."""
         saved = self.cwd, self.oldpwd, list(self.dir_stack), list(self.subshells), self.groups
-        self.groups = [('', [], None, None)]
+        self.groups, self.stream, self.tail = [('', [], None, inherited)], None, []
         self.run(script)
+        outputs = merged(self.groups[0][1], self.tail)
+        if inherited:
+            outputs.append(('( … )', inherited))
         self.cwd, self.oldpwd, self.dir_stack, self.subshells, self.groups = saved
         self.stream, self.tail = None, []
+        return outputs
 
     def note_write(self, target):
         """Запомнить цель записи в проекте или в неизвестном каталоге — для отказа при case. Временные
@@ -541,8 +586,9 @@ class BashScan:
             return None
         if inherited[0] == 'download':
             return inherited  # скачанное остаётся скачанным до конца конвейера
-        if name == 'tee' or (name in PASS_THROUGH and set(command_options(name, args)[1]) <= {'-'}):
-            return inherited
+        operands = command_options(name, args)[1]
+        if name == 'tee' or (name in PASS_THROUGH and (not operands or '-' in operands)):
+            return inherited  # cat, cat -, cat - f: «-» — вход
         return None
 
     # Пути
@@ -776,7 +822,7 @@ class BashScan:
         drops = [p for f, p in zip(files, paths)
                  if not is_unknown(p) and (has_ext(f, ASSET_EXTENSIONS) or has_glob(f))]
         if drops:
-            return 'drop', name, drops  # временный ли это каталог, решает корень цели записи
+            return 'drop', name, tuple(drops)  # временный ли это каталог, решает корень цели записи
         if name == 'cat' and not files and not piped and stdin != 'file':
             return 'agent', name, ()  # cat > файл <<EOF — текст вводит агент
         return None
