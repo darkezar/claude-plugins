@@ -75,7 +75,7 @@ try:
         HEREDOC_REASON, STYLE_EXTENSIONS, SUBSTITUTION_REASON, TAR_NAMES, VALUE_OPTIONS, BashText, ancestors,
         block_words, command_options, config_list, copy_parts, curl_outputs, edit_pairs, expand_braces, file_path_of,
         git_toplevel, hidden_heredoc, hidden_substitution, in_vendor_dir, last_value, mark_descriptors,
-        mark_known_expansions, opens_case, parse_options, plain_ansi_quotes, project_root, read_config, read_text,
+        lexer_text, mark_known_expansions, opens_case, parse_options, project_root, read_config, read_text,
         run_hook, shell_script, split_operators, strip_heredocs, strip_wrappers, tar_extract, text_of,
         unzip_extract, url_host, wget_outputs, within,
     )
@@ -281,7 +281,7 @@ def events(command):
     и перевод строки после |. Шаблоны case хук не разбирает: их «(» и «)» — тоже скобки (см. BashScan.case).
     Номер дескриптора перед < или > — слово FD_MARK+номер (mark_descriptors). Фигурные скобки ({a,b},
     {1..3}) раскрываются до разбора слов, как в bash."""
-    command = plain_ansi_quotes(strip_heredocs(mark_known_expansions(command)))
+    command = lexer_text(strip_heredocs(mark_known_expansions(command)))
     words, piped, closing = [], False, False
     for line in logical_lines(command):
         for token in tokens(expand_braces(mark_descriptors(line))):
@@ -981,8 +981,8 @@ def reason(found):
 
 
 def decide(tool_name, tool_input, cwd):
-    """Подстановка, которую bash выполнит из индекса массива или арифметики (hidden_substitution), и <<МЕТКА,
-    которое bash не считает heredoc (hidden_heredoc), — отказ до разбора: команду внутри хук не видит. Иначе —
+    """Подстановка, которую bash выполнит из индекса массива или арифметики (hidden_substitution), и heredoc с
+    меткой, которую хук не разбирает (hidden_heredoc), — отказ до разбора: команду внутри хук не видит. Иначе —
     находки check."""
     if tool_name == 'Bash' and hidden_substitution(BashText(text_of(tool_input.get('command')))):
         return 'deny', SUBSTITUTION_REASON

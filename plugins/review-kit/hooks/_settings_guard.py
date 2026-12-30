@@ -20,6 +20,7 @@
 похожая на опцию (--output=файл), в git не уходит — сразу ask.
 """
 import ast
+import bisect
 import collections
 import fnmatch
 import glob
@@ -32,9 +33,9 @@ import subprocess
 import time
 
 from _common import (
-    CONFIG_NAME, COPIERS, FILE_TOOLS, FIND_EXEC, INTERPRETERS, MARK, MAX_READ, REMOTE_TARGET, SHELL_KEYWORDS, SHELLS,
-    HEREDOC_REASON, SUBSTITUTION_REASON, TAR_NAMES, UNIT_RESTART, UNIT_START, VALUE_OPTIONS, WRITE_HINT, BashText,
-    OverBudget, Simple, SlowRegex, TooLarge,
+    CONFIG_NAME, COPIERS, FILE_TOOLS, FIND_ENDS, FIND_EXEC, INTERPRETERS, MARK, MAX_READ, REMOTE_TARGET, SHELL_KEYWORDS,
+    SHELLS, HEREDOC_REASON, SUBSTITUTION_REASON, TAR_NAMES, UNIT_RESTART, UNIT_START, VALUE_OPTIONS, WRITE_HINT,
+    BashText, OverBudget, Simple, SlowRegex, TooLarge,
     applied_edit, command_name, command_options, copy_parts, curl_outputs, edit_pairs, expand_home, expand_known,
     file_path_of, find_exec, git_subcommand, git_toplevel, heredoc_spans, hidden_heredoc, hidden_substitution,
     nested_script, opens_case, option_values, parse_options, project_root,
@@ -412,29 +413,97 @@ def plugin_phrase(text, others):
     (wp, yarn, asdf, docker, helm…). Кавычки, скобки и запятые кода — как пробелы."""
     normalized = CODE_PUNCTUATION.sub(' ', text)
     lowered = normalized.lower()
-    for match in PLUGIN_PHRASE.finditer(normalized):
-        if PLUGIN_NAME in lowered:
+    return phrase_verdict(PLUGIN_PHRASE.finditer(normalized), PLUGIN_NAME in lowered, 'claude' in lowered,
+                          lambda match: normalized[match.end():].split(), others)
+
+
+def phrase_verdict(matches, named, claude, words_after, others):
+    """Решение plugin_phrase по совпадениям PLUGIN_PHRASE по порядку: named — назван ли review-kit, claude — назван
+    ли claude, words_after(совпадение) — слова текста после него."""
+    for match in matches:
+        if named:
             return 'deny', 'plugin' if match.group(1) else 'marketplace'
-        if 'claude' not in lowered:
-            continue
-        if not match.group(1):
+        if not claude:
+            return None
+        if unknown_plugin_named(match, words_after(match), others):
             return 'ask', 'plugin-text'
-        words, skip = normalized[match.end():].split(), False
-        for word in words:
-            if skip:
-                skip = False
-                continue
-            if word in ('--all', '-a'):
-                return 'ask', 'plugin-text'
-            if word.startswith('-'):
-                skip = word in ('-s', '--scope')
-                continue
-            if maybe_review_kit(word) or word.split('@')[0].lower().strip(';&|') not in others():
-                return 'ask', 'plugin-text'
-            break
-        else:
-            return 'ask', 'plugin-text'  # имени нет: alias x='claude plugin disable'
     return None
+
+
+def unknown_plugin_named(match, words, others):
+    """Что выключает «plugin disable …» рядом с claude: --all, ничего (alias x='claude plugin disable'), review-kit
+    или не другой известный плагин (others() — их множество); «plugin marketplace remove|rm» — любой маркетплейс."""
+    if not match.group(1):
+        return True
+    skip = False
+    for word in words:
+        if skip:
+            skip = False
+            continue
+        if word in ('--all', '-a'):
+            return True
+        if word.startswith('-'):
+            skip = word in ('-s', '--scope')
+            continue
+        return maybe_review_kit(word) or word.split('@')[0].lower().strip(';&|') not in others()
+    return True
+
+
+class BodyPhrases:
+    """Текстовая страховка тел heredoc вместе с текстом каждой команды, которая их читает: то же, что
+    plugin_phrase(текст + '\\n' + тела), но тела нормализуются и разбираются один раз, а на команду — её текст
+    и стык с телами (команда кончается на plugin, тела начинаются с disable)."""
+
+    # Совпадение PLUGIN_PHRASE со стыком берёт из тел не больше двух слов (marketplace remove), и каждое — не
+    # длиннее 11 символов: на стыке хватает начала двух первых слов.
+    HEAD_WORD = 13
+
+    def __init__(self, bodies, others):
+        self.others = others
+        self.normalized = CODE_PUNCTUATION.sub(' ', bodies)
+        lowered = self.normalized.lower()
+        self.named, self.claude = PLUGIN_NAME in lowered, 'claude' in lowered
+        self.matches = list(PLUGIN_PHRASE.finditer(self.normalized))
+        found = [(word.start(), word.group()) for word in re.finditer(r'\S+', self.normalized)]
+        self.starts, self.words = [start for start, _ in found], [word for _, word in found]
+        self.head = [word[:self.HEAD_WORD] for word in self.words[:2]]
+        self.own = LATER  # есть ли в самих телах «plugin disable …» с неясным именем (claude назван)
+
+    def verdict(self, text):
+        """plugin_phrase(text + '\\n' + тела)."""
+        normalized = CODE_PUNCTUATION.sub(' ', text)
+        lowered = normalized.lower()
+        joined = normalized + '\n' + ' '.join(self.head)
+        joints = [match for match in PLUGIN_PHRASE.finditer(joined) if match.start() < len(normalized)]
+        if not joints and not self.matches:
+            return None
+        if PLUGIN_NAME in lowered or self.named:
+            return 'deny', 'plugin' if (joints or self.matches)[0].group(1) else 'marketplace'
+        if 'claude' not in lowered and not self.claude:
+            return None
+        if any(unknown_plugin_named(match, self.after(normalized, match), self.others) for match in joints):
+            return 'ask', 'plugin-text'
+        if self.own is LATER:
+            self.own = any(unknown_plugin_named(match, self.words_from(match.end()), self.others)
+                           for match in self.matches)
+        return ('ask', 'plugin-text') if self.own else None
+
+    def after(self, normalized, match):
+        """Слова после совпадения в тексте команды или на стыке: остаток текста, затем слова тел."""
+        if match.end() <= len(normalized):
+            return itertools.chain(normalized[match.end():].split(), self.words_from(0))
+        offset = match.end() - len(normalized) - 1
+        first = len(self.head[0])
+        return self.words_from(self.starts[0] + offset if offset <= first else self.starts[1] + offset - first - 1)
+
+    def words_from(self, offset):
+        """Слова тел с позиции offset, как normalized[offset:].split(), — без копии тел."""
+        index = bisect.bisect_right(self.starts, offset) - 1
+        if index >= 0 and offset < self.starts[index] + len(self.words[index]):
+            fragment = self.words[index][offset - self.starts[index]:]
+            if fragment:
+                yield fragment
+        yield from itertools.islice(self.words, index + 1, None)
 
 
 def find_parts(args):
@@ -519,7 +588,7 @@ class FindExpression:
     def primary(self, token):
         if token in FIND_EXEC:
             command = []
-            while self.peek() not in (None, ';', '+'):
+            while self.peek() is not None and self.peek() not in FIND_ENDS:
                 command.append(self.take())
             if self.peek() is not None:
                 self.take()
@@ -985,7 +1054,6 @@ def settings_read_only(code):
 Content = collections.namedtuple('Content', 'kind value')
 LATER = object()  # значение ещё не считалось
 ABSENT = object()  # записи не было (см. ClaudeGuard.remember)
-PLUGIN_WORD = re.compile(r'plugin', re.I)  # без него PLUGIN_PHRASE не совпадёт
 
 
 class ClaudeGuard:
@@ -1153,15 +1221,14 @@ class ClaudeGuard:
 
     def body_phrases(self):
         """Текстовая страховка тел heredoc вместе со словами и строками <<< каждой команды, которая их читает
-        (см. phrase), — как раньше, но слова разных команд не смешиваются. Тела склеиваются один раз, а
-        каждый различный текст команды судится с ними, только если в нём или в телах есть plugin: на тысячах
-        heredoc без plugin проход не квадратичный."""
+        (см. phrase), — как раньше, но слова разных команд не смешиваются. Тела склеиваются и разбираются один
+        раз (BodyPhrases), а каждый различный текст команды судится с ними по своим словам и стыку: на тысячах
+        heredoc проход не квадратичный."""
         for python, texts in self.heredoc_words.items():
             bodies = '\n'.join(without_prints(b) for b in self.bash.bodies) if python else self.bash.joined_bodies
-            named = PLUGIN_WORD.search(bodies) is not None
+            phrases = BodyPhrases(bodies, self.other_plugins)
             for text in dict.fromkeys(texts):
-                found = plugin_phrase(text + '\n' + bodies, self.other_plugins) \
-                    if named or PLUGIN_WORD.search(text) else None
+                found = phrases.verdict(text)
                 if found:
                     self.verdicts.append(found)
 
@@ -2416,8 +2483,8 @@ def guard_claude(tool_name, tool_input, cwd, bash=None):
 
     Внутренний вердикт ask («не уверен») — тоже отказ: правку .claude и ~/.claude ревью не видит,
     а пропуск без человека её бы не остановил. Вид неуверенности и выход для агента — в причине.
-    Подстановку, которую bash выполнит из индекса массива или арифметики (hidden_substitution), и <<МЕТКА,
-    которое bash не считает heredoc (hidden_heredoc), хук не судит: отказ до разбора — поэтому third_party_guard
+    Подстановку, которую bash выполнит из индекса массива или арифметики (hidden_substitution), и heredoc с
+    меткой, которую хук не разбирает (hidden_heredoc), хук не судит: отказ до разбора — поэтому third_party_guard
     отклоняет такую команду раньше проверки подключений.
     """
     if tool_name == 'Bash':

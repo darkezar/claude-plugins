@@ -46,7 +46,8 @@ HEREDOC_FORMS = (
     'echo "$(echo "<<E")"\n{}\nE',
     "echo ${{x/<<E/}}\n{}\nE",
 )
-# Склейка строки после <<МЕТКА: bash продолжает команду, а хук принимал следующую строку за тело ({} — файл).
+# Склейка строки после <<МЕТКА: bash продолжает команду, а хук принимал следующую строку за тело ({} — файл). С
+# ревью №6 хук ищет тело, как bash, и судит запись по содержимому, а не по <<МЕТКА.
 CONTINUED = ("cat <<E \\\n> {}\n{{\"disableAllHooks\": true}}\nE",)
 # Остальные формы, где bash выполняет команду ({}), а хук её не видел.
 OTHER_FORMS = (
@@ -61,9 +62,9 @@ PASSING = (
     "cat <<EOF | grep -c x\nx $(date)\nEOF", "x=\"$(cat <<EOF\n$HOME\nEOF\n)\"; echo \"$x\"",
     "echo 'see <<EOF in docs'", "a[1]=x; a[2]+=y; echo ${a[1]}", "cat <<< ready",
 )
-# Ложный отказ принят решением владельца 30.12.2026 (не разобрал — отказ): <<МЕТКА в кавычках или арифметике
-# и строка-метка ниже.
-ACCEPTED = ("echo '<<EOF'\nls\nEOF", "echo $((1<<E))\nls\nE")
+# Был ложным отказом (принят владельцем 30.12.2026). С ревью №6 хук читает << в кавычках и арифметике, как bash:
+# не heredoc, строки ниже — команды.
+NOT_HEREDOC = ("echo '<<EOF'\nls\nEOF", "echo $((1<<E))\nls\nE")
 
 
 def run_bash(script, cwd):
@@ -118,8 +119,8 @@ class ThirdPartyGuardTest(Case):
         self.assertDeniedFor(INDEX_FORMS, HARMFUL, "индексе массива")
 
     def test_heredoc_start_outside_code_is_denied(self):
-        self.assertDeniedFor(HEREDOC_FORMS, HARMFUL, "<<МЕТКА")
-        self.assertDeniedFor(CONTINUED, LOCAL, "<<МЕТКА")
+        self.assertDeniedFor(HEREDOC_FORMS, HARMFUL, None)
+        self.assertDeniedFor(CONTINUED, LOCAL, None)
 
     def test_other_hidden_commands_are_denied(self):
         self.assertDeniedFor(OTHER_FORMS, HARMFUL, None)
@@ -127,9 +128,8 @@ class ThirdPartyGuardTest(Case):
     def test_ordinary_commands_pass(self):
         self.assertAllPass(PASSING)
 
-    def test_accepted_false_refusals(self):
-        """Ложный отказ принят решением владельца 30.12.2026 (не разобрал — отказ)."""
-        self.assertAllDenied(ACCEPTED)
+    def test_heredoc_start_outside_code_is_not_heredoc(self):
+        self.assertAllPass(NOT_HEREDOC)
 
     def test_heredoc_commands_are_judged_separately(self):
         """Слова одной команды с heredoc текстовая страховка не судит вместе со словами другой."""
@@ -156,8 +156,8 @@ class PackageManagerGuardTest(Case):
         self.assertDeniedFor(INDEX_FORMS, COPY, "индексе массива")
 
     def test_heredoc_start_outside_code_is_denied(self):
-        self.assertDeniedFor(HEREDOC_FORMS, COPY, "<<МЕТКА")
-        self.assertDeniedFor(CONTINUED, "public/js/app.min.js", "<<МЕТКА")
+        self.assertDeniedFor(HEREDOC_FORMS, COPY, None)
+        self.assertDeniedFor(CONTINUED, "public/js/app.min.js", None)
 
     def test_other_hidden_commands_are_denied(self):
         self.assertDeniedFor(OTHER_FORMS, COPY, None)
@@ -174,9 +174,8 @@ class PackageManagerGuardTest(Case):
                               f"cat {VENDORED} >&2 |& tee public/js/x.js",
                               f"bash -c 'cat {VENDORED}' >&2 > public/js/x.js"))
 
-    def test_accepted_false_refusals(self):
-        """Ложный отказ принят решением владельца 30.12.2026 (не разобрал — отказ)."""
-        self.assertAllDenied(ACCEPTED)
+    def test_heredoc_start_outside_code_is_not_heredoc(self):
+        self.assertAllPass(NOT_HEREDOC)
 
 
 if __name__ == "__main__":
